@@ -71,11 +71,11 @@ class CarSpecificEventsSP:
         if self.CP.minEnableSpeed >= 14.5 and CS.gearShifter != GearShifter.drive:
           self.low_speed_alert = True
       elif self.chrysler_steer_hysteresis.enabled:
-        # remove belowSteerSpeed event from CarSpecificEvents so the alert matches
-        # HIGHER_MIN_STEERING_SPEED hysteresis (engage > minSteerSpeed, hold down to drop_speed)
+        # Suppress belowSteerSpeed alert completely (no chime, no banner, no Screen Off wake);
+        # controlsd still enforces the 39.1 -> 32.9 mph lateral hysteresis independently.
         if events.has(EventName.belowSteerSpeed):
           events.remove(EventName.belowSteerSpeed)
-        self.low_speed_alert = self.chrysler_steer_hysteresis.update(CS)
+        self.low_speed_alert = False
       if self.low_speed_alert:
         events.add(EventName.belowSteerSpeed)
 
