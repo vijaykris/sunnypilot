@@ -4,6 +4,16 @@ on:
   schedule:
     - cron: '17 7 * * *'
   workflow_dispatch:
+    inputs:
+      action:
+        description: 'sync (stage new upstream), test_replay (exercise replay onto staging), or promote (staging -> pacifica-mici)'
+        required: true
+        default: 'sync'
+        type: choice
+        options:
+          - sync
+          - test_replay
+          - promote
 
 permissions:
   contents: write
@@ -20,41 +30,76 @@ jobs:
           fetch-depth: 1
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Sync pacifica-mici onto latest upstream release-mici
+      - name: Run pacifica-mici staging sync or promotion
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTION: ${{ github.event.inputs.action || 'sync' }}
         run: |
           set -euo pipefail
 
           git config user.name "pacifica-mici-sync[bot]"
           git config user.email "pacifica-mici-sync[bot]@users.noreply.github.com"
 
+          if [ "$ACTION" = "promote" ]; then
+            echo "Promoting pacifica-mici-staging -> pacifica-mici..."
+            git fetch --no-tags origin \
+              +refs/heads/pacifica-mici-staging:refs/remotes/origin/pacifica-mici-staging \
+              +refs/heads/upstream-release-mici-staging:refs/remotes/origin/upstream-release-mici-staging
+
+            git checkout -B pacifica-mici-staging refs/remotes/origin/pacifica-mici-staging
+            test -f prebuilt
+            if [ -f tools/pacifica_tests.py ]; then
+              python3 tools/pacifica_tests.py
+            fi
+
+            git push --atomic --force origin \
+              refs/remotes/origin/pacifica-mici-staging:refs/heads/pacifica-mici \
+              refs/remotes/origin/upstream-release-mici-staging:refs/heads/upstream-release-mici
+
+            NEW_BASE=$(git rev-parse --short refs/remotes/origin/upstream-release-mici-staging)
+            NEW_TIP=$(git rev-parse --short refs/remotes/origin/pacifica-mici-staging)
+            echo "Promoted pacifica-mici to ${NEW_TIP} (base ${NEW_BASE}) atomically!"
+            exit 0
+          fi
+
           git fetch --no-tags origin \
             +refs/heads/upstream-release-mici:refs/remotes/origin/upstream-release-mici \
             +refs/heads/pacifica-mici:refs/remotes/origin/pacifica-mici
+
+          git fetch --no-tags origin \
+            +refs/heads/upstream-release-mici-staging:refs/remotes/origin/upstream-release-mici-staging || true
 
           git fetch --no-tags --depth=1 https://github.com/sunnypilot/sunnypilot.git \
             +refs/heads/release-mici:refs/remotes/upstream/release-mici
 
           OLD_UPSTREAM=$(git rev-parse origin/upstream-release-mici)
+          STAGED_UPSTREAM=$(git rev-parse --verify refs/remotes/origin/upstream-release-mici-staging 2>/dev/null || echo "")
           NEW_UPSTREAM=$(git rev-parse refs/remotes/upstream/release-mici)
           NEW_MSG=$(git log -1 --format=%s refs/remotes/upstream/release-mici)
 
-          echo "Current base : $OLD_UPSTREAM"
-          echo "Latest origin: $NEW_UPSTREAM ($NEW_MSG)"
+          echo "Current live base   : $OLD_UPSTREAM"
+          echo "Current staged base : ${STAGED_UPSTREAM:-none}"
+          echo "Latest upstream     : $NEW_UPSTREAM ($NEW_MSG)"
 
-          if [ "$OLD_UPSTREAM" = "$NEW_UPSTREAM" ]; then
-            echo "pacifica-mici is already up to date with sunnypilot/release-mici."
-            exit 0
+          if [ "$ACTION" != "test_replay" ]; then
+            if [ "$OLD_UPSTREAM" = "$NEW_UPSTREAM" ]; then
+              echo "pacifica-mici is already up to date with sunnypilot/release-mici."
+              exit 0
+            fi
+            if [ "$STAGED_UPSTREAM" = "$NEW_UPSTREAM" ]; then
+              echo "pacifica-mici-staging already staged $NEW_UPSTREAM; waiting for human promotion."
+              exit 0
+            fi
           fi
 
           PATCHES=$(git rev-list --reverse origin/upstream-release-mici..origin/pacifica-mici)
-          echo "Replaying custom patches:"
+          echo "Replaying custom patches onto staging:"
           git log --oneline origin/upstream-release-mici..origin/pacifica-mici
 
-          git checkout -B pacifica-mici refs/remotes/upstream/release-mici
+          git checkout -B pacifica-mici-staging refs/remotes/upstream/release-mici
 
           CONFLICT_COMMIT=""
+          CONFLICT_FILES=""
           for sha in $PATCHES; do
             SUBJECT=$(git log -1 --format=%s "$sha")
             echo "Cherry-picking $sha: $SUBJECT"
@@ -67,13 +112,13 @@ jobs:
           done
 
           if [ -n "$CONFLICT_COMMIT" ]; then
-            TITLE="pacifica-mici auto-sync conflict on ${NEW_UPSTREAM:0:8} (${NEW_MSG})"
+            TITLE="pacifica-mici sync conflict on ${NEW_UPSTREAM:0:8} (${NEW_MSG})"
             EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE" --json number --jq 'length')
             if [ "${EXISTING:-0}" = "0" ]; then
               gh issue create --repo "$GITHUB_REPOSITORY" \
                 --title "$TITLE" \
                 --body "$(cat <<EOF
-          Automatic rebase of \`pacifica-mici\` onto upstream \`sunnypilot/release-mici\` (\`${NEW_UPSTREAM:0:8}\` — \`${NEW_MSG}\`) stopped safely due to a merge conflict. Your comma four branch was **not** modified.
+          Staging rebase of \`pacifica-mici\` onto upstream \`sunnypilot/release-mici\` (\`${NEW_UPSTREAM:0:8}\` — \`${NEW_MSG}\`) stopped safely due to a merge conflict. Neither \`pacifica-mici\` nor \`pacifica-mici-staging\` was modified.
 
           - **Conflicting commit:** \`${CONFLICT_COMMIT}\`
           - **Conflicting files:**
@@ -89,7 +134,7 @@ jobs:
             exit 1
           fi
 
-          # Sanity checks: prebuilt marker intact + all modified Python files compile cleanly
+          # Verification gates: prebuilt marker + py_compile + semantic regression suite
           test -f prebuilt
           MODIFIED_PY=$(git diff --name-only refs/remotes/upstream/release-mici..HEAD -- '*.py' || true)
           if [ -n "$MODIFIED_PY" ]; then
@@ -98,6 +143,64 @@ jobs:
             python3 -m py_compile $MODIFIED_PY
           fi
 
-          git push --force origin pacifica-mici:refs/heads/pacifica-mici
-          git push --force origin refs/remotes/upstream/release-mici:refs/heads/upstream-release-mici
-          echo "Successfully synced pacifica-mici onto $NEW_UPSTREAM ($NEW_MSG)!"
+          if [ -f tools/pacifica_tests.py ]; then
+            echo "Running pacifica-mici regression test suite:"
+            if ! TEST_OUT=$(python3 tools/pacifica_tests.py 2>&1); then
+              echo "$TEST_OUT"
+              TITLE="pacifica-mici staging tests FAILED on ${NEW_UPSTREAM:0:8} (${NEW_MSG})"
+              EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE" --json number --jq 'length')
+              if [ "${EXISTING:-0}" = "0" ]; then
+                gh issue create --repo "$GITHUB_REPOSITORY" \
+                  --title "$TITLE" \
+                  --body "$(cat <<EOF
+          Cherry-pick onto \`sunnypilot/release-mici\` (\`${NEW_UPSTREAM:0:8}\` — \`${NEW_MSG}\`) succeeded, but \`tools/pacifica_tests.py\` **failed**. Neither \`pacifica-mici\` nor \`pacifica-mici-staging\` was updated.
+
+          \`\`\`
+          ${TEST_OUT}
+          \`\`\`
+          EOF
+          )"
+              fi
+              echo "::error::pacifica_tests.py failed on rebased snapshot"
+              exit 1
+            fi
+            echo "$TEST_OUT"
+          fi
+
+          # Atomic push to staging branches only — never auto-push live pacifica-mici
+          git push --atomic --force origin \
+            pacifica-mici-staging:refs/heads/pacifica-mici-staging \
+            refs/remotes/upstream/release-mici:refs/heads/upstream-release-mici-staging
+
+          REPLAYED=$(git log --oneline refs/remotes/upstream/release-mici..HEAD)
+          echo "Staged commits:"
+          echo "$REPLAYED"
+
+          if [ "$ACTION" != "test_replay" ]; then
+            TITLE="Review & promote pacifica-mici-staging (${NEW_UPSTREAM:0:8} — ${NEW_MSG})"
+            EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE" --json number --jq 'length')
+            if [ "${EXISTING:-0}" = "0" ]; then
+              gh issue create --repo "$GITHUB_REPOSITORY" \
+                --title "$TITLE" \
+                --body "$(cat <<EOF
+          Upstream \`sunnypilot/release-mici\` updated to \`${NEW_UPSTREAM:0:8}\` (\`${NEW_MSG}\`).
+
+          All patches replayed cleanly onto \`pacifica-mici-staging\`, \`prebuilt\` is intact, \`py_compile\` passed, and \`tools/pacifica_tests.py\` passed. Your live \`pacifica-mici\` branch has **not** been modified yet.
+
+          ### Replayed Commits
+          \`\`\`
+          ${REPLAYED}
+          \`\`\`
+
+          ### Review & Promote
+          1. Inspect diff: https://github.com/${GITHUB_REPOSITORY}/compare/upstream-release-mici-staging...pacifica-mici-staging
+          2. Promote to live \`pacifica-mici\` (atomically) via Actions UI (**Run workflow → \`promote\`**) or CLI:
+          \`\`\`bash
+          gh workflow run sync-pacifica-mici.yml --repo ${GITHUB_REPOSITORY} -f action=promote
+          \`\`\`
+          EOF
+          )"
+            fi
+          fi
+
+          echo "Successfully staged pacifica-mici-staging onto $NEW_UPSTREAM ($NEW_MSG)!"
