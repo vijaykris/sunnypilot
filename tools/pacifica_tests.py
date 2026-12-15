@@ -478,6 +478,38 @@ def test_curve_pre_saturation_logic():
   assert not any(sim([(8.0, 1.2, 0.9, 0.96, True, False)] * 80))
 
 
+def test_exceptional_only_alerts():
+  ev_src = (REPO_ROOT / "selfdrive/selfdrived/events.py").read_text()
+  ev_sp_src = (REPO_ROOT / "sunnypilot/selfdrive/selfdrived/events.py").read_text()
+
+  def block(src: str, key: str) -> str:
+    idx = src.index(f"{key}: {{")
+    end = src.index("\n  },", idx)
+    return src[idx:end]
+
+  # Routine alerts must be silent and AlertSize.none (no chime, no Screen Off wake)
+  for k in ("EventName.preLaneChangeLeft", "EventName.preLaneChangeRight", "EventName.laneChange"):
+    b = block(ev_src, k)
+    assert "AlertSize.none" in b and "AudibleAlert.none" in b, f"{k} not silenced"
+  for k in ("EventName.pcmEnable", "EventName.buttonEnable", "EventName.pcmDisable", "EventName.buttonCancel", "EventName.pedalPressed"):
+    b = block(ev_src, k)
+    assert "EngagementAlert(AudibleAlert.none)" in b, f"{k} chime not silenced"
+  for k in ("EventNameSP.lkasEnable", "EventNameSP.lkasDisable"):
+    b = block(ev_sp_src, k)
+    assert "EngagementAlert(AudibleAlert.none)" in b, f"{k} chime not silenced"
+  for k in ("EventNameSP.silentReverseGear", "EventNameSP.speedLimitActive", "EventNameSP.speedLimitChanged", "EventNameSP.speedLimitPending"):
+    b = block(ev_sp_src, k)
+    assert "AlertSize.none" in b and "AudibleAlert.none" in b, f"{k} not silenced"
+
+  # Exceptional & safety alerts must remain intact
+  assert "AudibleAlert.promptRepeat" in block(ev_src, "EventName.steerSaturated")
+  assert "AudibleAlert.prompt" in block(ev_src, "EventName.laneChangeBlocked")
+  assert "AudibleAlert.warningSoft" in block(ev_src, "EventName.fcw")
+  assert "AlertSize.small" in block(ev_src, "EventName.driverDistracted1")
+  assert "speed_limit_pre_active_alert" in block(ev_sp_src, "EventNameSP.speedLimitPreActive")
+  assert "AudibleAlert.prompt" in block(ev_sp_src, "EventNameSP.e2eChime")
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -485,10 +517,12 @@ def main():
     test_chrysler_min_steer_hysteresis,
     test_highway_only_sla,
     lambda _env: test_curve_pre_saturation_logic(),
+    lambda _env: test_exceptional_only_alerts(),
   ]
   for fn in tests:
     fn(env)
-    print(f"PASS: {fn.__name__ if fn.__name__ != '<lambda>' else 'test_curve_pre_saturation_logic'}")
+    name = fn.__name__ if fn.__name__ != "<lambda>" else "inline_test"
+    print(f"PASS: {name}")
   print("ALL PACIFICA-MICI REGRESSION TESTS PASSED!")
 
 
