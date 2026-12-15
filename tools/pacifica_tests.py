@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""Standalone regression suite for the pacifica-mici patch stack.
+
+Runs with stock Python 3 (no Cython/cereal build required) so both local checks
+and the GitHub Actions sync workflow can verify every custom patch semantically
+after cherry-picking onto a new sunnypilot/release-mici snapshot.
+"""
+from __future__ import annotations
+
+import enum
+import importlib.util
+from pathlib import Path
+import sys
+import types
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MPH_TO_MS = 0.44704
+MS_TO_MPH = 2.2369362920544
+KPH_TO_MS = 1.0 / 3.6
+MS_TO_KPH = 3.6
+
+
+def _install_stubs():
+  """Install lightweight stubs for cereal/openpilot/opendbc C extensions."""
+  class _Enum(enum.IntEnum):
+    pass
+
+  class AssistState(_Enum):
+    disabled = 0
+    inactive = 1
+    preActive = 2
+    pending = 3
+    adapting = 4
+    active = 5
+
+  class SpeedLimitSource(_Enum):
+    none = 0
+    car = 1
+    map = 2
+
+  SpeedLimitSource.schema = types.SimpleNamespace(
+    enumerants={m.name: m for m in SpeedLimitSource}
+  )
+
+  class ButtonType(_Enum):
+    accelCruise = 1
+    decelCruise = 2
+    resumeCruise = 3
+    setCruise = 4
+
+  class EventName(_Enum):
+    belowSteerSpeed = 1
+    steerSaturated = 2
+    resumeRequired = 3
+
+  class EventNameSP(_Enum):
+    speedLimitPreActive = 1
+    speedLimitPending = 2
+    speedLimitActive = 3
+    speedLimitChanged = 4
+
+  class GearShifter(_Enum):
+    park = 0
+    drive = 1
+    neutral = 2
+    reverse = 3
+
+  class ChryslerFlags(enum.IntFlag):
+    HIGHER_MIN_STEERING_SPEED = 1
+
+  class Policy(_Enum):
+    car_state_only = 0
+    map_data_only = 1
+    car_state_priority = 2
+    map_data_priority = 3
+    combined = 4
+
+    @classmethod
+    def min(cls):
+      return cls.car_state_only
+
+    @classmethod
+    def max(cls):
+      return cls.combined
+
+  class OffsetType(_Enum):
+    off = 0
+    fixed = 1
+    percentage = 2
+
+    @classmethod
+    def min(cls):
+      return cls.off
+
+    @classmethod
+    def max(cls):
+      return cls.percentage
+
+  class FakeParams:
+    def __init__(self):
+      self._store = {
+        "IsMetric": False,
+        "SpeedLimitMode": 2,
+        "SpeedLimitPolicy": int(Policy.map_data_priority),
+        "SpeedLimitOffsetType": int(OffsetType.percentage),
+        "SpeedLimitValueOffset": 10,
+      }
+
+    def get_bool(self, k):
+      return bool(self._store.get(k, False))
+
+    def get(self, k, return_default=False):
+      return self._store.get(k, 0)
+
+  class FakeEvents:
+    def __init__(self):
+      self.names = set()
+
+    def add(self, n):
+      self.names.add(n)
+
+    def remove(self, n):
+      self.names.discard(n)
+
+    def has(self, n):
+      return n in self.names
+
+    def clear(self):
+      self.names.clear()
+
+  class FakeEventsSP:
+    def __init__(self):
+      self.names = []
+
+    def add(self, n):
+      self.names.append(n)
+
+    def clear(self):
+      self.names.clear()
+
+  # cereal
+  cereal = types.ModuleType("cereal")
+  cereal.messaging = types.SimpleNamespace(SubMaster=object)
+  cereal.log = types.SimpleNamespace(OnroadEvent=types.SimpleNamespace(EventName=EventName))
+  cereal.custom = types.SimpleNamespace(
+    OnroadEventSP=types.SimpleNamespace(EventName=EventNameSP),
+    CarParamsSP=object,
+    LongitudinalPlanSP=types.SimpleNamespace(
+      SpeedLimit=types.SimpleNamespace(AssistState=AssistState, Source=SpeedLimitSource),
+    ),
+  )
+  cereal.car = types.SimpleNamespace(
+    CarParams=object,
+    CarState=types.SimpleNamespace(ButtonEvent=types.SimpleNamespace(Type=ButtonType)),
+  )
+  sys.modules["cereal"] = cereal
+  sys.modules["cereal.messaging"] = cereal.messaging
+
+  # opendbc
+  opendbc = types.ModuleType("opendbc")
+  opendbc_car = types.ModuleType("opendbc.car")
+  opendbc_car.structs = types.SimpleNamespace(
+    CarParams=object,
+    CarParamsSP=object,
+    CarState=types.SimpleNamespace(GearShifter=GearShifter),
+  )
+  opendbc_chrysler = types.ModuleType("opendbc.car.chrysler")
+  opendbc_chrysler_values = types.ModuleType("opendbc.car.chrysler.values")
+  opendbc_chrysler_values.ChryslerFlags = ChryslerFlags
+  opendbc_chrysler_values.RAM_DT = frozenset({"RAM_1500_5TH_GEN"})
+  sys.modules["opendbc"] = opendbc
+  sys.modules["opendbc.car"] = opendbc_car
+  sys.modules["opendbc.car.chrysler"] = opendbc_chrysler
+  sys.modules["opendbc.car.chrysler.values"] = opendbc_chrysler_values
+
+  # openpilot + sunnypilot helper stubs
+  for name in (
+    "openpilot",
+    "openpilot.common",
+    "openpilot.selfdrive",
+    "openpilot.selfdrive.selfdrived",
+    "openpilot.selfdrive.controls",
+    "openpilot.selfdrive.controls.lib",
+    "openpilot.selfdrive.modeld",
+    "openpilot.sunnypilot",
+    "openpilot.sunnypilot.selfdrive",
+    "openpilot.sunnypilot.selfdrive.selfdrived",
+    "openpilot.sunnypilot.selfdrive.controls",
+    "openpilot.sunnypilot.selfdrive.controls.lib",
+    "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit",
+  ):
+    sys.modules[name] = types.ModuleType(name)
+
+  sys.modules["openpilot.common.params"] = types.SimpleNamespace(Params=FakeParams)
+  sys.modules["openpilot.common.gps"] = types.SimpleNamespace(get_gps_location_service=lambda p: "gpsLocationExternal")
+  sys.modules["openpilot.common.constants"] = types.SimpleNamespace(
+    CV=types.SimpleNamespace(
+      MPH_TO_MS=MPH_TO_MS, MS_TO_MPH=MS_TO_MPH, KPH_TO_MS=KPH_TO_MS, MS_TO_KPH=MS_TO_KPH,
+    )
+  )
+  sys.modules["openpilot.common.realtime"] = types.SimpleNamespace(DT_MDL=0.05, DT_CTRL=0.01)
+  sys.modules["openpilot.selfdrive.selfdrived.events"] = types.SimpleNamespace(Events=FakeEvents)
+  sys.modules["openpilot.selfdrive.controls.lib.drive_helpers"] = types.SimpleNamespace(CONTROL_N=17)
+  sys.modules["openpilot.selfdrive.modeld.constants"] = types.SimpleNamespace(
+    ModelConstants=types.SimpleNamespace(T_IDXS=[i * 0.1 for i in range(33)])
+  )
+  sys.modules["openpilot.sunnypilot"].PARAMS_UPDATE_PERIOD = 1.0
+  sys.modules["openpilot.sunnypilot"].get_sanitize_int_param = lambda k, lo, hi, p: max(lo, min(hi, int(p.get(k, return_default=True))))
+  sys.modules["openpilot.sunnypilot.selfdrive.selfdrived.events"] = types.SimpleNamespace(EventsSP=FakeEventsSP)
+
+  # Load real speed_limit/__init__.py
+  sl_init = _load_module(
+    "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit",
+    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/__init__.py",
+  )
+  sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit"] = sl_init
+  sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common"] = types.SimpleNamespace(
+    Mode=types.SimpleNamespace(off=0, information=1, assist=2),
+    Policy=Policy,
+    OffsetType=OffsetType,
+  )
+
+  def compare_cluster_target(v_cluster, v_target, is_metric):
+    conv = MS_TO_KPH if is_metric else MS_TO_MPH
+    c, t = round(v_cluster * conv), round(v_target * conv)
+    return (c < t, c > t)
+
+  sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.helpers"] = types.SimpleNamespace(
+    compare_cluster_target=compare_cluster_target,
+    set_speed_limit_assist_availability=lambda *a, **k: None,
+  )
+
+  return types.SimpleNamespace(
+    AssistState=AssistState,
+    ButtonType=ButtonType,
+    EventName=EventName,
+    EventNameSP=EventNameSP,
+    GearShifter=GearShifter,
+    ChryslerFlags=ChryslerFlags,
+    FakeEvents=FakeEvents,
+    FakeEventsSP=FakeEventsSP,
+    sl_init=sl_init,
+  )
+
+
+def _load_module(name: str, path: Path):
+  spec = importlib.util.spec_from_file_location(name, str(path))
+  assert spec is not None and spec.loader is not None, f"Failed to load {path}"
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+def test_stale_speed_limit_expiration(env):
+  mod = _load_module(
+    "speed_limit_resolver_mod",
+    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py",
+  )
+  assert env.sl_init.LIMIT_MAX_LAST_AGE == 30.0
+  res = mod.SpeedLimitResolver()
+  res.speed_limit = 55.0 * MPH_TO_MS
+  res.speed_limit_offset = 5.5 * MPH_TO_MS
+  res.update_speed_limit_states()
+  assert res.speed_limit_last_valid and res.speed_limit_last == 55.0 * MPH_TO_MS
+
+  # Drop live speed limit to 0: must hold for < 30 s, expire cleanly at 30 s (600 frames @ 20 Hz)
+  res.speed_limit = 0.0
+  res.speed_limit_offset = 0.0
+  for _ in range(599):
+    res.update_speed_limit_states()
+  assert res.speed_limit_last_valid, "speed_limit_last expired too early"
+  res.update_speed_limit_states()
+  assert not res.speed_limit_last_valid and res.speed_limit_final_last == 0.0, "speed_limit_last did not expire at 30 s"
+
+
+def test_chrysler_min_steer_hysteresis(env):
+  mod = _load_module(
+    "car_specific_mod",
+    REPO_ROOT / "sunnypilot/selfdrive/car/car_specific.py",
+  )
+  cp_pacifica = types.SimpleNamespace(
+    brand="chrysler",
+    carFingerprint="CHRYSLER_PACIFICA_2019_HYBRID",
+    flags=int(env.ChryslerFlags.HIGHER_MIN_STEERING_SPEED),
+    minSteerSpeed=17.5,
+    minEnableSpeed=0.0,
+    openpilotLongitudinalControl=False,
+  )
+  cp_wp_mod = types.SimpleNamespace(**{**cp_pacifica.__dict__, "minSteerSpeed": 0.0})
+  cp_toyota = types.SimpleNamespace(**{**cp_pacifica.__dict__, "brand": "toyota"})
+
+  def cs(v, standstill=False, tmp_fault=False, perm_fault=False):
+    return types.SimpleNamespace(
+      vEgo=v,
+      standstill=standstill,
+      steerFaultTemporary=tmp_fault,
+      steerFaultPermanent=perm_fault,
+      gearShifter=env.GearShifter.drive,
+    )
+
+  h = mod.ChryslerMinSteerSpeedHysteresis(cp_pacifica)
+  assert h.enabled and abs(h.drop_speed - 14.7) < 1e-6
+  assert not mod.ChryslerMinSteerSpeedHysteresis(cp_wp_mod).enabled
+  assert not mod.ChryslerMinSteerSpeedHysteresis(cp_toyota).enabled
+
+  # Rising: stays below_steer_speed until > 17.5 m/s
+  assert h.update(cs(17.5)) is True
+  assert h.update(cs(17.6)) is False
+  # Falling: holds active down to 14.7 m/s (0.2 m/s cushion before carcontroller 14.5 m/s drop)
+  assert h.update(cs(16.0)) is False
+  assert h.update(cs(14.75)) is False
+  assert h.update(cs(14.65)) is True
+  # Must exceed 17.5 again to re-enable
+  assert h.update(cs(16.5)) is True
+  assert h.update(cs(17.6)) is False
+  # Faults & standstill immediately reset hysteresis
+  assert h.update(cs(16.5, tmp_fault=True)) is True
+  assert h.update(cs(16.5)) is True
+  assert h.update(cs(17.6)) is False
+  assert h.update(cs(16.5, standstill=True)) is True
+
+  # CarSpecificEventsSP removes stock belowSteerSpeed and applies hysteresis
+  csp = mod.CarSpecificEventsSP(cp_pacifica, types.SimpleNamespace())
+  ev = env.FakeEvents()
+  ev.add(env.EventName.belowSteerSpeed)
+  csp.update(cs(18.0), ev)
+  assert not ev.has(env.EventName.belowSteerSpeed)
+  ev.add(env.EventName.belowSteerSpeed)
+  csp.update(cs(15.5), ev)
+  assert not ev.has(env.EventName.belowSteerSpeed)
+  csp.update(cs(14.5), ev)
+  assert ev.has(env.EventName.belowSteerSpeed)
+
+  # Semantic guard: controlsd.py still calls is_below_min_steer_speed(CS)
+  controlsd_src = (REPO_ROOT / "selfdrive/controls/controlsd.py").read_text()
+  assert "self.is_below_min_steer_speed(CS)" in controlsd_src, "controlsd.py lost hysteresis hook"
+
+  # Safety guard: belowSteerSpeed alert must NOT be muted (Screen Off safety)
+  events_src = (REPO_ROOT / "selfdrive/selfdrived/events.py").read_text()
+  idx = events_src.index("def below_steer_speed_alert")
+  end = events_src.index("\ndef ", idx + 1)
+  snippet = events_src[idx:end]
+  assert "AudibleAlert.prompt" in snippet, "below_steer_speed_alert chime unexpectedly muted!"
+
+
+def test_highway_only_sla(env):
+  mod = _load_module(
+    "speed_limit_assist_mod",
+    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py",
+  )
+  AssistState = env.AssistState
+  ButtonType = env.ButtonType
+  EventNameSP = env.EventNameSP
+  CP = types.SimpleNamespace(openpilotLongitudinalControl=False, pcmCruise=True)
+  CP_SP = types.SimpleNamespace()
+
+  def step(sla, v_cruise_mph, limit_mph, offset_mult=1.10, long_on=True,
+           has_limit_override=None, final_mph_override=None, confirm_minus=False, confirm_plus=False):
+    ev = env.FakeEventsSP()
+    if confirm_minus:
+      sla.update_buttons(sla._release_toggle_prev ^ (1 << ButtonType.decelCruise))
+    if confirm_plus:
+      sla.update_buttons(sla._release_toggle_prev ^ (1 << ButtonType.accelCruise))
+    lim = limit_mph * MPH_TO_MS
+    fin = (final_mph_override * MPH_TO_MS) if final_mph_override is not None else (
+      (limit_mph * offset_mult * MPH_TO_MS) if limit_mph > 0 else 0.0
+    )
+    has_lim = (limit_mph > 0) if has_limit_override is None else has_limit_override
+    sla.update(long_on, False, v_cruise_mph * MPH_TO_MS, 0.0, v_cruise_mph * MPH_TO_MS, lim, fin, has_lim, 0.0, ev)
+    return sla.state, ev.names
+
+  # 1. Stale limit (speed_limit=0, has_speed_limit=True, final=60.5) MUST NOT initiate SLA
+  sla = mod.SpeedLimitAssist(CP, CP_SP)
+  for _ in range(15):
+    st, _ = step(sla, 40, 0, has_limit_override=True, final_mph_override=60.5)
+  assert st == AssistState.inactive, f"Stale limit initiated SLA: {st}"
+
+  # 2. Pressing SET on 45 mph inside road stays manual (inactive)
+  sla = mod.SpeedLimitAssist(CP, CP_SP)
+  for _ in range(15):
+    st, _ = step(sla, 44, 45)
+  assert st == AssistState.inactive
+
+  # 3. Inside road limit changes (35 <-> 45 <-> 0) stay manual
+  for lim in (35, 35, 45, 45, 0, 0, 45, 45):
+    st, _ = step(sla, 44, lim)
+    assert st == AssistState.inactive
+
+  # 4. 1-frame 50 mph OSM blip on a 45 mph road immediately aborts preActive when back to 45
+  st, _ = step(sla, 44, 50)
+  assert st == AssistState.preActive and not sla._pre_active_from_active
+  st, _ = step(sla, 44, 45)
+  assert st == AssistState.inactive
+
+  # 5. Highway merge (45 -> 55) prompts preActive, pressing + activates
+  st, ev = step(sla, 44, 55)
+  assert st == AssistState.preActive and EventNameSP.speedLimitPreActive in ev
+  st, _ = step(sla, 44, 55, confirm_plus=True)
+  assert st == AssistState.active
+
+  # 6. Highway-to-highway (55 -> 65 -> 55) stays active automatically
+  sla = mod.SpeedLimitAssist(CP, CP_SP)
+  for _ in range(15):
+    st, _ = step(sla, 60, 55)
+  assert st == AssistState.active
+  st, _ = step(sla, 60, 65)
+  assert st == AssistState.active
+
+  # 7. Active highway 55 (cruise 60) -> drops to 45 (+10% = 50 == CST): MUST prompt, NOT auto-brake
+  sla = mod.SpeedLimitAssist(CP, CP_SP)
+  for _ in range(15):
+    st, _ = step(sla, 60, 55)
+  st, ev = step(sla, 60, 45)
+  assert st == AssistState.preActive and sla._pre_active_from_active and not sla.is_active
+  assert EventNameSP.speedLimitPreActive in ev
+
+  # 7a. Ignoring prompt times out cleanly to inactive
+  for _ in range(105):
+    st, _ = step(sla, 60, 45)
+  assert st == AssistState.inactive and not sla._pre_active_from_active
+
+  # 7b. Pressing '-' confirms slowdown, then v_cruise update hands off to inactive on 45 mph road
+  sla = mod.SpeedLimitAssist(CP, CP_SP)
+  for _ in range(15):
+    step(sla, 60, 55)
+  st, _ = step(sla, 60, 45)
+  assert st == AssistState.preActive
+  st, _ = step(sla, 60, 45, confirm_minus=True)
+  assert st == AssistState.active
+  st, _ = step(sla, 50, 45)
+  assert st == AssistState.inactive
+  st, _ = step(sla, 50, 45)
+  assert st == AssistState.inactive
+
+  # 7c. Dropping to untagged 0 mid-prompt aborts immediately; bouncing back 45 -> 55 resumes active
+  sla = mod.SpeedLimitAssist(CP, CP_SP)
+  for _ in range(15):
+    step(sla, 60, 55)
+  step(sla, 60, 45)
+  st, _ = step(sla, 60, 0)
+  assert st == AssistState.inactive
+
+  sla = mod.SpeedLimitAssist(CP, CP_SP)
+  for _ in range(15):
+    step(sla, 60, 55)
+  step(sla, 60, 45)
+  st, _ = step(sla, 60, 55)
+  assert st == AssistState.active
+
+
+def test_curve_pre_saturation_logic():
+  src = (REPO_ROOT / "selfdrive/selfdrived/selfdrived.py").read_text()
+  assert "self.pre_sat_frames = 0" in src
+  assert "desired_lateral_accel = controlstate.desiredCurvature * (clipped_speed**2)" in src
+  assert "modelV2'].action.desiredCurvature" not in src, "Should always use controlstate.desiredCurvature"
+  assert "same_dir_actual" in src, "Missing directional undershoot check for S-curves"
+
+  # Mirror exact math from selfdrived.py and check edge cases
+  DT_CTRL = 0.01
+
+  def sim(frames):
+    pre_sat_frames = 0
+    fired = []
+    for v_ego, a_des, a_act, torque, active, steer_pressed in frames:
+      if active and not steer_pressed:
+        same_dir = a_act * (1.0 if a_des >= 0.0 else -1.0)
+        ratio = abs(a_des) / (1e-3 + max(same_dir, 0.0))
+        cond = v_ego > 10.0 and abs(torque) >= 0.92 and abs(a_des) >= 0.90 and ratio > 1.15
+        pre_sat_frames = min(pre_sat_frames + 1, int(1.0 / DT_CTRL)) if cond else max(0, pre_sat_frames - 2)
+        fired.append(pre_sat_frames >= int(0.5 / DT_CTRL))
+      else:
+        pre_sat_frames = 0
+        fired.append(False)
+    return fired
+
+  # Straight road / mild bend -> never fires
+  assert not any(sim([(25.0, 0.4, 0.3, 0.95, True, False)] * 100))
+  # Transient 0.35 s spike -> never fires
+  assert not any(sim([(22.0, 1.2, 0.9, 0.96, True, False)] * 35))
+  # Sustained 0.55 s saturated curve -> fires at frame 50 (0.50 s)
+  out = sim([(22.0, 1.2, 0.95, 0.95, True, False)] * 55)
+  assert not any(out[:49]) and out[49]
+  # Opposite-sign S-curve (turning wrong way at 95% torque) -> fires!
+  out_s = sim([(22.0, 1.1, -1.1, 0.95, True, False)] * 55)
+  assert out_s[49], "Opposite-sign S-curve failed to trigger undershoot"
+  # Driver holding wheel -> suppressed
+  assert not any(sim([(22.0, 1.2, 0.9, 0.96, True, True)] * 80))
+  # Low speed (< 10 m/s) -> suppressed
+  assert not any(sim([(8.0, 1.2, 0.9, 0.96, True, False)] * 80))
+
+
+def main():
+  env = _install_stubs()
+  tests = [
+    test_stale_speed_limit_expiration,
+    test_chrysler_min_steer_hysteresis,
+    test_highway_only_sla,
+    lambda _env: test_curve_pre_saturation_logic(),
+  ]
+  for fn in tests:
+    fn(env)
+    print(f"PASS: {fn.__name__ if fn.__name__ != '<lambda>' else 'test_curve_pre_saturation_logic'}")
+  print("ALL PACIFICA-MICI REGRESSION TESTS PASSED!")
+
+
+if __name__ == "__main__":
+  main()
