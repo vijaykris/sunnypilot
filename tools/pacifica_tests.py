@@ -319,28 +319,17 @@ def test_chrysler_min_steer_hysteresis(env):
   assert h.update(cs(17.6)) is False
   assert h.update(cs(16.5, standstill=True)) is True
 
-  # CarSpecificEventsSP removes stock belowSteerSpeed and applies hysteresis
+  # CarSpecificEventsSP suppresses belowSteerSpeed completely (no chime, no banner, no Screen Off wake)
   csp = mod.CarSpecificEventsSP(cp_pacifica, types.SimpleNamespace())
   ev = env.FakeEvents()
-  ev.add(env.EventName.belowSteerSpeed)
-  csp.update(cs(18.0), ev)
-  assert not ev.has(env.EventName.belowSteerSpeed)
-  ev.add(env.EventName.belowSteerSpeed)
-  csp.update(cs(15.5), ev)
-  assert not ev.has(env.EventName.belowSteerSpeed)
-  csp.update(cs(14.5), ev)
-  assert ev.has(env.EventName.belowSteerSpeed)
+  for v_test in (18.0, 15.5, 14.5, 5.0):
+    ev.add(env.EventName.belowSteerSpeed)
+    csp.update(cs(v_test), ev)
+    assert not ev.has(env.EventName.belowSteerSpeed), f"belowSteerSpeed leaked at v={v_test}"
 
   # Semantic guard: controlsd.py still calls is_below_min_steer_speed(CS)
   controlsd_src = (REPO_ROOT / "selfdrive/controls/controlsd.py").read_text()
   assert "self.is_below_min_steer_speed(CS)" in controlsd_src, "controlsd.py lost hysteresis hook"
-
-  # Safety guard: belowSteerSpeed alert must NOT be muted (Screen Off safety)
-  events_src = (REPO_ROOT / "selfdrive/selfdrived/events.py").read_text()
-  idx = events_src.index("def below_steer_speed_alert")
-  end = events_src.index("\ndef ", idx + 1)
-  snippet = events_src[idx:end]
-  assert "AudibleAlert.prompt" in snippet, "below_steer_speed_alert chime unexpectedly muted!"
 
 
 def test_highway_only_sla(env):
