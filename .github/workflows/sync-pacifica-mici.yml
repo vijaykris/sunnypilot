@@ -1,0 +1,103 @@
+name: Sync pacifica-mici with sunnypilot/release-mici
+
+on:
+  schedule:
+    - cron: '17 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    if: github.repository == 'vijaykris/sunnypilot'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork metadata
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sync pacifica-mici onto latest upstream release-mici
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "pacifica-mici-sync[bot]"
+          git config user.email "pacifica-mici-sync[bot]@users.noreply.github.com"
+
+          git fetch --no-tags origin \
+            +refs/heads/upstream-release-mici:refs/remotes/origin/upstream-release-mici \
+            +refs/heads/pacifica-mici:refs/remotes/origin/pacifica-mici
+
+          git fetch --no-tags --depth=1 https://github.com/sunnypilot/sunnypilot.git \
+            +refs/heads/release-mici:refs/remotes/upstream/release-mici
+
+          OLD_UPSTREAM=$(git rev-parse origin/upstream-release-mici)
+          NEW_UPSTREAM=$(git rev-parse refs/remotes/upstream/release-mici)
+          NEW_MSG=$(git log -1 --format=%s refs/remotes/upstream/release-mici)
+
+          echo "Current base : $OLD_UPSTREAM"
+          echo "Latest origin: $NEW_UPSTREAM ($NEW_MSG)"
+
+          if [ "$OLD_UPSTREAM" = "$NEW_UPSTREAM" ]; then
+            echo "pacifica-mici is already up to date with sunnypilot/release-mici."
+            exit 0
+          fi
+
+          PATCHES=$(git rev-list --reverse origin/upstream-release-mici..origin/pacifica-mici)
+          echo "Replaying custom patches:"
+          git log --oneline origin/upstream-release-mici..origin/pacifica-mici
+
+          git checkout -B pacifica-mici refs/remotes/upstream/release-mici
+
+          CONFLICT_COMMIT=""
+          for sha in $PATCHES; do
+            SUBJECT=$(git log -1 --format=%s "$sha")
+            echo "Cherry-picking $sha: $SUBJECT"
+            if ! git cherry-pick --empty=drop "$sha"; then
+              CONFLICT_COMMIT="$sha ($SUBJECT)"
+              CONFLICT_FILES=$(git diff --name-only --diff-filter=U || true)
+              git cherry-pick --abort || true
+              break
+            fi
+          done
+
+          if [ -n "$CONFLICT_COMMIT" ]; then
+            TITLE="pacifica-mici auto-sync conflict on ${NEW_UPSTREAM:0:8} (${NEW_MSG})"
+            EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE" --json number --jq 'length')
+            if [ "${EXISTING:-0}" = "0" ]; then
+              gh issue create --repo "$GITHUB_REPOSITORY" \
+                --title "$TITLE" \
+                --body "$(cat <<EOF
+          Automatic rebase of \`pacifica-mici\` onto upstream \`sunnypilot/release-mici\` (\`${NEW_UPSTREAM:0:8}\` — \`${NEW_MSG}\`) stopped safely due to a merge conflict. Your comma four branch was **not** modified.
+
+          - **Conflicting commit:** \`${CONFLICT_COMMIT}\`
+          - **Conflicting files:**
+          \`\`\`
+          ${CONFLICT_FILES}
+          \`\`\`
+          - **Previous base:** \`${OLD_UPSTREAM:0:8}\`
+          - **New upstream tip:** \`${NEW_UPSTREAM:0:8}\`
+          EOF
+          )"
+            fi
+            echo "::error::Stopped safely due to conflict on $CONFLICT_COMMIT"
+            exit 1
+          fi
+
+          # Sanity checks: prebuilt marker intact + all modified Python files compile cleanly
+          test -f prebuilt
+          MODIFIED_PY=$(git diff --name-only refs/remotes/upstream/release-mici..HEAD -- '*.py' || true)
+          if [ -n "$MODIFIED_PY" ]; then
+            echo "Compile-checking modified Python files:"
+            echo "$MODIFIED_PY"
+            python3 -m py_compile $MODIFIED_PY
+          fi
+
+          git push --force origin pacifica-mici:refs/heads/pacifica-mici
+          git push --force origin refs/remotes/upstream/release-mici:refs/heads/upstream-release-mici
+          echo "Successfully synced pacifica-mici onto $NEW_UPSTREAM ($NEW_MSG)!"
