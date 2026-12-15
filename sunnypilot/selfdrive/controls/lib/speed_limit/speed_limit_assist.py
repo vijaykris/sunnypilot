@@ -43,6 +43,10 @@ V_CRUISE_UNSET = 255.
 CRUISE_BUTTONS_PLUS = (ButtonType.accelCruise, ButtonType.resumeCruise)
 CRUISE_BUTTONS_MINUS = (ButtonType.decelCruise, ButtonType.setCruise)
 CRUISE_BUTTON_CONFIRM_HOLD = 0.5  # secs.
+HIGHWAY_ONLY_MIN_LIMIT_MS = {
+  True: 79.5 * CV.KPH_TO_MS,   # >= 80 km/h (0.5 km/h float32 rounding cushion)
+  False: 49.5 * CV.MPH_TO_MS,  # >= 50 mph (0.5 mph float32 rounding cushion)
+}
 
 
 class SpeedLimitAssist:
@@ -86,6 +90,7 @@ class SpeedLimitAssist:
     self._distance = 0.
     self.state = SpeedLimitAssistState.disabled
     self._state_prev = SpeedLimitAssistState.disabled
+    self._pre_active_from_active = False
     self.pcm_op_long = CP.openpilotLongitudinalControl and CP.pcmCruise
 
     self._plus_hold = 0.
@@ -108,8 +113,20 @@ class SpeedLimitAssist:
     return bool(self._speed_limit > 0.)
 
   @property
+  def has_highway_speed_limit(self) -> bool:
+    return bool(self._speed_limit >= HIGHWAY_ONLY_MIN_LIMIT_MS[self.is_metric])
+
+  @property
+  def is_sub_highway_speed_limit(self) -> bool:
+    return bool(0. < self._speed_limit < HIGHWAY_ONLY_MIN_LIMIT_MS[self.is_metric])
+
+  @property
   def speed_limit_changed(self) -> bool:
     return self.has_live_speed_limit and bool(self._speed_limit != self.speed_limit_prev)
+
+  @property
+  def highway_speed_limit_changed(self) -> bool:
+    return self.has_highway_speed_limit and bool(self._speed_limit != self.speed_limit_prev)
 
   @property
   def v_cruise_cluster_changed(self) -> bool:
@@ -250,8 +267,9 @@ class SpeedLimitAssist:
         if self.state == SpeedLimitAssistState.active:
           if self.v_cruise_cluster_changed:
             self.state = SpeedLimitAssistState.inactive
-          elif self.speed_limit_changed and self.apply_confirm_speed_threshold:
+          elif self.speed_limit_changed and (self.apply_confirm_speed_threshold or self.is_sub_highway_speed_limit):
             self.state = SpeedLimitAssistState.preActive
+            self._pre_active_from_active = True
             self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
           elif self._has_speed_limit and self.v_offset < LIMIT_SPEED_OFFSET_TH:
             self.state = SpeedLimitAssistState.adapting
@@ -260,23 +278,27 @@ class SpeedLimitAssist:
         elif self.state == SpeedLimitAssistState.adapting:
           if self.v_cruise_cluster_changed:
             self.state = SpeedLimitAssistState.inactive
-          elif self.speed_limit_changed and self.apply_confirm_speed_threshold:
+          elif self.speed_limit_changed and (self.apply_confirm_speed_threshold or self.is_sub_highway_speed_limit):
             self.state = SpeedLimitAssistState.preActive
+            self._pre_active_from_active = True
             self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
           elif self.v_offset >= LIMIT_SPEED_OFFSET_TH:
             self.state = SpeedLimitAssistState.active
 
         # PENDING
         elif self.state == SpeedLimitAssistState.pending:
-          if self.target_set_speed_confirmed:
+          if self.has_highway_speed_limit and self.target_set_speed_confirmed:
             self._update_confirmed_state()
-          elif self.speed_limit_changed:
+          elif self.highway_speed_limit_changed:
             self.state = SpeedLimitAssistState.preActive
+            self._pre_active_from_active = False
             self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
 
         # PRE_ACTIVE
         elif self.state == SpeedLimitAssistState.preActive:
-          if self.target_set_speed_confirmed:
+          if not (self.has_live_speed_limit if self._pre_active_from_active else self.has_highway_speed_limit):
+            self.state = SpeedLimitAssistState.inactive
+          elif self.target_set_speed_confirmed:
             self._update_confirmed_state()
           elif self.pre_active_timer <= 0:
             # Timeout - session ended
@@ -294,13 +316,17 @@ class SpeedLimitAssist:
           self.long_engaged_timer = int(DISABLED_GUARD_PERIOD / DT_MDL)
 
         elif self.long_engaged_timer <= 0:
-          if self.has_live_speed_limit and self.target_set_speed_confirmed:
+          if self.has_highway_speed_limit and self.target_set_speed_confirmed:
             self._update_confirmed_state()
-          elif self.has_live_speed_limit:
+          elif self.has_highway_speed_limit:
             self.state = SpeedLimitAssistState.preActive
+            self._pre_active_from_active = False
             self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
           else:
             self.state = SpeedLimitAssistState.pending
+
+    if self.state != SpeedLimitAssistState.preActive:
+      self._pre_active_from_active = False
 
     enabled = self.state in ENABLED_STATES
     active = self.state in ACTIVE_STATES
@@ -322,13 +348,16 @@ class SpeedLimitAssist:
           if self.v_cruise_cluster_changed:
             self.state = SpeedLimitAssistState.inactive
 
-          elif self.speed_limit_changed and self.apply_confirm_speed_threshold:
+          elif self.speed_limit_changed and (self.apply_confirm_speed_threshold or self.is_sub_highway_speed_limit):
             self.state = SpeedLimitAssistState.preActive
+            self._pre_active_from_active = True
             self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
 
         # PRE_ACTIVE
         elif self.state == SpeedLimitAssistState.preActive:
-          if self._update_non_pcm_long_confirmed_state():
+          if not (self.has_live_speed_limit if self._pre_active_from_active else self.has_highway_speed_limit):
+            self.state = SpeedLimitAssistState.inactive
+          elif self._update_non_pcm_long_confirmed_state():
             self.state = SpeedLimitAssistState.active
           elif self.pre_active_timer <= 0:
             # Timeout - session ended
@@ -336,10 +365,11 @@ class SpeedLimitAssist:
 
         # INACTIVE
         elif self.state == SpeedLimitAssistState.inactive:
-          if self.speed_limit_changed:
+          if self.highway_speed_limit_changed:
             self.state = SpeedLimitAssistState.preActive
+            self._pre_active_from_active = False
             self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
-          elif self.has_live_speed_limit and self._update_non_pcm_long_confirmed_state():
+          elif self.has_highway_speed_limit and self._update_non_pcm_long_confirmed_state():
             self.state = SpeedLimitAssistState.active
 
     # DISABLED
@@ -350,13 +380,17 @@ class SpeedLimitAssist:
           self.long_engaged_timer = int(DISABLED_GUARD_PERIOD / DT_MDL)
 
         elif self.long_engaged_timer <= 0:
-          if self.has_live_speed_limit and self._update_non_pcm_long_confirmed_state():
+          if self.has_highway_speed_limit and self._update_non_pcm_long_confirmed_state():
             self.state = SpeedLimitAssistState.active
-          elif self.has_live_speed_limit:
+          elif self.has_highway_speed_limit:
             self.state = SpeedLimitAssistState.preActive
+            self._pre_active_from_active = False
             self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
           else:
             self.state = SpeedLimitAssistState.inactive
+
+    if self.state != SpeedLimitAssistState.preActive:
+      self._pre_active_from_active = False
 
     enabled = self.state in ENABLED_STATES
     active = self.state in ACTIVE_STATES
