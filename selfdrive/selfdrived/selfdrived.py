@@ -130,6 +130,7 @@ class SelfdriveD(CruiseHelper):
     self.mismatch_counter = 0
     self.cruise_mismatch_counter = 0
     self.last_steering_pressed_frame = 0
+    self.pre_sat_frames = 0
     self.distance_traveled = 0
     self.last_functional_fan_frame = 0
     self.events_prev = []
@@ -441,12 +442,29 @@ class SelfdriveD(CruiseHelper):
     if lac.active and not recent_steer_pressed and not self.CP.notCar:
       clipped_speed = max(CS.vEgo, 0.3)
       actual_lateral_accel = controlstate.curvature * (clipped_speed**2)
-      desired_lateral_accel = self.sm['modelV2'].action.desiredCurvature * (clipped_speed**2)
-      undershooting = abs(desired_lateral_accel) / abs(1e-3 + actual_lateral_accel) > 1.2
+      # Always track controlstate.desiredCurvature (the exact target controlsd tracks for all models,
+      # including lateralManeuverPlan models where modelV2.action.desiredCurvature is 0.0).
+      desired_lateral_accel = controlstate.desiredCurvature * (clipped_speed**2)
+      same_dir_actual = actual_lateral_accel * (1.0 if desired_lateral_accel >= 0.0 else -1.0)
+      undershoot_ratio = abs(desired_lateral_accel) / (1e-3 + max(same_dir_actual, 0.0))
+      undershooting = undershoot_ratio > 1.2
       turning = abs(desired_lateral_accel) > 1.0
+      # Pre-saturation heads-up: alert early when sustained high steering torque (>= 92% for >= 0.5s)
+      # coincides with a real curve (>= 0.9 m/s^2) starting to undershoot (> 15%) and no driver override.
+      act_torque = abs(self.sm['carControl'].actuators.torque)
+      high_torque_curve = (
+        CS.vEgo > 10.0
+        and act_torque >= 0.92
+        and abs(desired_lateral_accel) >= 0.90
+        and undershoot_ratio > 1.15
+      )
+      self.pre_sat_frames = min(self.pre_sat_frames + 1, int(1.0 / DT_CTRL)) if high_torque_curve else max(0, self.pre_sat_frames - 2)
+      pre_saturated = self.pre_sat_frames >= int(0.5 / DT_CTRL)
       # TODO: lac.saturated includes speed and other checks, should be pulled out
-      if undershooting and turning and lac.saturated:
+      if (undershooting and turning and lac.saturated) or pre_saturated:
         self.events.add(EventName.steerSaturated)
+    else:
+      self.pre_sat_frames = 0
 
     # Check for FCW
     stock_long_is_braking = self.enabled and not self.CP.openpilotLongitudinalControl and CS.aEgo < -1.25
