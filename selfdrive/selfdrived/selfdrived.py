@@ -131,6 +131,8 @@ class SelfdriveD(CruiseHelper):
     self.cruise_mismatch_counter = 0
     self.last_steering_pressed_frame = 0
     self.pre_sat_frames = 0
+    self.stopped_guard_frames = 0
+    self.stopped_guard_start_drel = 0.0
     self.distance_traveled = 0
     self.last_functional_fan_frame = 0
     self.events_prev = []
@@ -472,6 +474,44 @@ class SelfdriveD(CruiseHelper):
     planner_fcw = self.sm['longitudinalPlan'].fcw and self.enabled
     if (planner_fcw or model_fcw) and not self.CP.notCar:
       self.events.add(EventName.fcw)
+
+    # Vision Stopped-Car Guard for stock ACC (which ignores stationary queues):
+    # Fires urgent FCW chime + cancels stock ACC (keeping MADS steering) when vision sees a
+    # high-confidence stationary lead closing fast (TTC <= 3.2 s) for >= 0.4 s while stock ACC isn't braking.
+    if (
+      self.enabled
+      and not self.CP.openpilotLongitudinalControl
+      and not self.CP.notCar
+      and CS.cruiseState.enabled
+      and not CS.brakePressed
+      and not CS.gasPressed
+      and not CS.leftBlinker
+      and not CS.rightBlinker
+      and abs(CS.steeringAngleDeg) < 15.0
+      and CS.vEgo > 12.5
+      and CS.aEgo > -0.8
+      and self.sm.valid['radarState']
+    ):
+      lead = self.sm['radarState'].leadOne
+      if (
+        lead.status
+        and lead.modelProb >= 0.75
+        and abs(lead.vLead) < 2.0
+        and lead.vRel < -8.0
+        and 5.0 < lead.dRel <= 65.0
+        and (lead.dRel / (-lead.vRel)) <= 3.2
+      ):
+        if self.stopped_guard_frames == 0:
+          self.stopped_guard_start_drel = lead.dRel
+        self.stopped_guard_frames += 1
+        if self.stopped_guard_frames >= int(0.4 / DT_CTRL) and (self.stopped_guard_start_drel - lead.dRel) >= 1.5:
+          self.events.add(EventName.fcw)
+          self.events.add(EventName.buttonCancel)
+          self.stopped_guard_frames = 0
+      else:
+        self.stopped_guard_frames = 0
+    else:
+      self.stopped_guard_frames = 0
 
     # GPS checks
     gps_ok = self.sm.recv_frame[self.gps_location_service] > 0 and (self.sm.frame - self.sm.recv_frame[self.gps_location_service]) * DT_CTRL < 2.0
