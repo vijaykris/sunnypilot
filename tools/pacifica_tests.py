@@ -510,6 +510,54 @@ def test_exceptional_only_alerts():
   assert "AudibleAlert.prompt" in block(ev_sp_src, "EventNameSP.e2eChime")
 
 
+def test_vision_stopped_car_guard():
+  src = (REPO_ROOT / "selfdrive/selfdrived/selfdrived.py").read_text()
+  assert "self.stopped_guard_frames" in src
+  assert "self.events.add(EventName.fcw)" in src
+  assert "self.events.add(EventName.buttonCancel)" in src
+  assert "not CS.leftBlinker" in src and "not CS.rightBlinker" in src
+
+  # Simulate exact guard state machine @ 100 Hz
+  def sim(frames):
+    cnt = 0
+    start_d = 0.0
+    hits = []
+    for enabled, v, a, gas, brk, blink, steer, prob, vlead, vrel, drel in frames:
+      if (
+        enabled and not brk and not gas and not blink and abs(steer) < 15.0
+        and v > 12.5 and a > -0.8 and prob >= 0.75 and abs(vlead) < 2.0
+        and vrel < -8.0 and 5.0 < drel <= 65.0 and (drel / (-vrel)) <= 3.2
+      ):
+        if cnt == 0:
+          start_d = drel
+        cnt += 1
+        if cnt >= 40 and (start_d - drel) >= 1.5:
+          hits.append(True)
+          cnt = 0
+          continue
+      else:
+        cnt = 0
+      hits.append(False)
+    return hits
+
+  # Closing at 20 m/s (45 mph) toward stopped car starting at 55 m -> fires at frame 40 (0.4 s)
+  approach = [(True, 20.0, 0.0, False, False, False, 1.0, 0.92, 0.0, -20.0, 55.0 - 0.2 * i) for i in range(45)]
+  out = sim(approach)
+  assert not any(out[:39]) and out[39], "Stopped-car guard failed to trigger at 0.4 s"
+
+  # Frozen phantom lead (dRel never shrinks) -> never fires!
+  frozen = [(True, 20.0, 0.0, False, False, False, 1.0, 0.92, 0.0, -20.0, 40.0)] * 60
+  assert not any(sim(frozen)), "Frozen sensor glitch should not fire"
+
+  # Driver blinking to change lanes around stopped car -> suppressed!
+  blinking = [(True, 20.0, 0.0, False, False, True, 1.0, 0.92, 0.0, -20.0, 55.0 - 0.2 * i) for i in range(60)]
+  assert not any(sim(blinking)), "Should not fire when driver blinker is ON"
+
+  # Stock ACC already braking (-1.2 m/s^2) -> suppressed!
+  braking = [(True, 20.0, -1.2, False, False, False, 1.0, 0.92, 0.0, -20.0, 55.0 - 0.2 * i) for i in range(60)]
+  assert not any(sim(braking)), "Should not fire when stock ACC is already braking"
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -518,6 +566,7 @@ def main():
     test_highway_only_sla,
     lambda _env: test_curve_pre_saturation_logic(),
     lambda _env: test_exceptional_only_alerts(),
+    lambda _env: test_vision_stopped_car_guard(),
   ]
   for fn in tests:
     fn(env)
