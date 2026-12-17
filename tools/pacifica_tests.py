@@ -700,6 +700,28 @@ def test_vdot_speed_limit_overrides(env):
   assert tt.parse_tomtom_response(tt_i40, query_lat=35.75000, query_lon=-78.65000, osm_road_name="I 40", osm_mph=60.0, blinker_on=False) == 70.0
   assert tt.parse_tomtom_response(tt_i40, query_lat=35.75000, query_lon=-78.65000, osm_road_name="I 40", osm_mph=60.0, blinker_on=True) is None
 
+  # 9. Untagged Highway Fill (osm_mph == 0): strict highway-speed, route-digit, blinker, geometry & LimitedAccess locks
+  v_55 = 55.0 * MPH_TO_MS
+  v_30 = 30.0 * MPH_TO_MS
+  # VDOT fills untagged I-64 mainline when driving >= 45 mph, aligned, blinker off
+  assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=272.0, road_name="I 64", osm_mph=0.0, v_ego_ms=v_55) == 55.0
+  # VDOT rejects untagged when driving slow (< 45 mph), blinking, blank roadName, or diverging > 15 deg
+  assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=272.0, road_name="I 64", osm_mph=0.0, v_ego_ms=v_30) is None
+  assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=272.0, road_name="I 64", osm_mph=0.0, blinker_on=True, v_ego_ms=v_55) is None
+  assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=272.0, road_name="", osm_mph=0.0, v_ego_ms=v_55) is None
+  assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=290.0, road_name="I 64", osm_mph=0.0, v_ego_ms=v_55) is None
+  # TomTom fills untagged LimitedAccess I-40 NC at 55 mph, rejects non-LimitedAccess Arterial or slow ego
+  assert tt.parse_tomtom_response(tt_i40, query_lat=35.75000, query_lon=-78.65000, osm_road_name="I 40", osm_mph=0.0, v_ego_ms=v_55) == 70.0
+  assert tt.parse_tomtom_response(tt_i40, query_lat=35.75000, query_lon=-78.65000, osm_road_name="I 40", osm_mph=0.0, v_ego_ms=v_30) is None
+  tt_non_la = {
+    "addresses": [{
+      "address": {"routeNumbers": ["US-58"], "speedLimit": "55.00MPH"},
+      "position": "35.75001,-78.65000",
+      "roadUse": ["Arterial"],
+    }]
+  }
+  assert tt.parse_tomtom_response(tt_non_la, query_lat=35.75000, query_lon=-78.65000, osm_road_name="US 58", osm_mph=0.0, v_ego_ms=v_55) is None
+
 
 def test_self_learning_curve_memory(env):
   import tempfile

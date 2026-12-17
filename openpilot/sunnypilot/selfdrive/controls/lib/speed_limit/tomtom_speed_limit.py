@@ -42,8 +42,12 @@ CACHE_MAX_DIST_M = 650.0
 CACHE_MAX_HEADING_DIFF_DEG = 25.0
 
 MIN_MAINLINE_OSM_MPH = 45.0
+MIN_UNTAGGED_EGO_MPH = 45.0
+MIN_UNTAGGED_FILL_MPH = 50
 MAX_SNAP_DIST_M = 25.0
+MAX_SNAP_DIST_UNTAGGED_M = 20.0
 MAX_OVERRIDE_DELTA_MPH = 20.0
+MS_TO_MPH = 2.2369362920544
 
 _EXCLUDED_ROAD_USE = frozenset({"RAMP", "EXIT", "LOCALSTREET", "TERMINAL", "WALKWAY"})
 _EXCLUDED_NAME_TOKENS = ("RAMP", "EXIT", "EXPRESS", "HOV", "HOT", "TOLL")
@@ -77,9 +81,19 @@ def parse_tomtom_response(
   osm_road_name: str,
   osm_mph: float,
   blinker_on: bool = False,
+  v_ego_ms: float = 0.0,
 ) -> float | None:
-  """Validate a TomTom reverseGeocode JSON response against all 6 safety locks; return mph or None."""
-  if osm_mph < MIN_MAINLINE_OSM_MPH:
+  """Validate a TomTom reverseGeocode JSON response against all safety locks; return mph or None.
+
+  When osm_mph == 0 (untagged highway fill), additionally requires v_ego >= 45 mph, blinker off,
+  numbered highway routeName matching TomTom routeNumbers, roadUse containing LimitedAccess,
+  snap distance <= 20 m, and posted speed >= 50 mph.
+  """
+  untagged_mode = osm_mph <= 0.0
+  if untagged_mode:
+    if blinker_on or (v_ego_ms * MS_TO_MPH) < MIN_UNTAGGED_EGO_MPH:
+      return None
+  elif osm_mph < MIN_MAINLINE_OSM_MPH:
     return None
   if not (osm_road_name or "").strip() or _has_excluded_token(osm_road_name):
     return None
@@ -94,6 +108,8 @@ def parse_tomtom_response(
   road_uses = {str(u).upper() for u in (entry.get("roadUse") or [])}
   if road_uses & _EXCLUDED_ROAD_USE:
     return None
+  if untagged_mode and "LIMITEDACCESS" not in road_uses:
+    return None
 
   # 2. Parse speed limit string ("55.00MPH" or "90.00KPH")
   sl_raw = str(addr.get("speedLimit") or "")
@@ -106,13 +122,16 @@ def parse_tomtom_response(
   tt_mph = round(tt_mph)
   if not (45 <= tt_mph <= 80):
     return None
+  if untagged_mode and tt_mph < MIN_UNTAGGED_FILL_MPH:
+    return None
 
   # 3. Snap-distance guard
+  max_snap = MAX_SNAP_DIST_UNTAGGED_M if untagged_mode else MAX_SNAP_DIST_M
   pos_str = str(entry.get("position") or "")
   if "," in pos_str:
     try:
       slat, slon = (float(x) for x in pos_str.split(",", 1))
-      if _dist_m(query_lat, query_lon, slat, slon) > MAX_SNAP_DIST_M:
+      if _dist_m(query_lat, query_lon, slat, slon) > max_snap:
         return None
     except Exception:
       pass
@@ -127,6 +146,8 @@ def parse_tomtom_response(
   # 5. Route-digit lock (blocks overpass snaps like US-301 crossing I-95!)
   osm_digits = _extract_digits(osm_road_name)
   tt_digits = _extract_digits(tt_combined)
+  if untagged_mode and not osm_digits:
+    return None
   if osm_digits:
     if not (osm_digits & tt_digits):
       return None
@@ -135,11 +156,12 @@ def parse_tomtom_response(
     if road_uses and not (road_uses & {"LIMITEDACCESS", "ARTERIAL"}):
       return None
 
-  # 6. Sanity jump cap & blinker upward guard
-  if abs(tt_mph - osm_mph) > MAX_OVERRIDE_DELTA_MPH:
-    return None
-  if blinker_on and tt_mph > osm_mph:
-    return None
+  # 6. Sanity jump cap & blinker upward guard (only applicable when comparing against tagged OSM)
+  if not untagged_mode:
+    if abs(tt_mph - osm_mph) > MAX_OVERRIDE_DELTA_MPH:
+      return None
+    if blinker_on and tt_mph > osm_mph:
+      return None
 
   return float(tt_mph)
 
@@ -220,9 +242,16 @@ class TomTomSpeedLimitClient:
     road_name: str,
     osm_mph: float,
     blinker_on: bool = False,
+    v_ego_ms: float = 0.0,
   ) -> float | None:
     """Non-blocking lookup; triggers background poll when due and returns cached safe mph if valid."""
-    if not self.api_key or osm_mph < MIN_MAINLINE_OSM_MPH:
+    if not self.api_key:
+      return None
+    untagged_mode = osm_mph <= 0.0
+    if untagged_mode:
+      if blinker_on or (v_ego_ms * MS_TO_MPH) < MIN_UNTAGGED_EGO_MPH or not _extract_digits(road_name):
+        return None
+    elif osm_mph < MIN_MAINLINE_OSM_MPH:
       return None
     if not (road_name or "").strip() or _has_excluded_token(road_name):
       return None
@@ -261,6 +290,7 @@ class TomTomSpeedLimitClient:
       osm_road_name=road_name,
       osm_mph=osm_mph,
       blinker_on=blinker_on,
+      v_ego_ms=v_ego_ms,
     )
 
 
