@@ -496,6 +496,7 @@ class SelfdriveD(CruiseHelper):
       if (
         lead.status
         and lead.modelProb >= 0.75
+        and abs(lead.yRel) < 1.3
         and abs(lead.vLead) < 2.0
         and lead.vRel < -8.0
         and 5.0 < lead.dRel <= 65.0
