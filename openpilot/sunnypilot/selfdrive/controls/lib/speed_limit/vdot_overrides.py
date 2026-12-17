@@ -69,13 +69,14 @@ def apply_vdot_speed_limit_override(
   heading_deg: float | None = None,
   blinker_on: bool = False,
   statewide_index=None,
+  tomtom_client=None,
 ) -> float:
-  """Return official VDOT speed limit (m/s) if matching statewide VDOT or verified spot overrides, else osm_speed_limit_ms."""
+  """3-tier speed-limit resolver: Statewide VDOT (VA offline) -> TomTom live (nationwide) -> built-in spot overrides -> OSM."""
   if osm_speed_limit_ms <= 0.0 or (abs(lat) < 1.0 and abs(lon) < 1.0):
     return osm_speed_limit_ms
   osm_mph = osm_speed_limit_ms * CV.MS_TO_MPH
 
-  # 1. Statewide Virginia VDOT spatial index (5-lock exit/overpass/express-lane safe)
+  # Tier 1: Statewide Virginia VDOT spatial index (offline, instant, 5-lock exit/overpass/express-lane safe)
   if statewide_index is not None and heading_deg is not None and getattr(statewide_index, "loaded", False):
     vdot_mph = statewide_index.lookup_mph(
       lat=lat,
@@ -88,7 +89,7 @@ def apply_vdot_speed_limit_override(
     if vdot_mph is not None:
       return float(vdot_mph) * CV.MPH_TO_MS
 
-  # 2. Built-in verified Hampton Roads spot overrides (zero-network day-1 fallback)
+  # Tier 2: Built-in verified Hampton Roads spot overrides (zero-network day-1 fallback inside VA)
   road_nums = set(re.findall(r"\d+", road_name or ""))
   cos_lat = math.cos(math.radians(lat))
   best_dist = MAX_MATCH_DIST_M
@@ -108,4 +109,18 @@ def apply_vdot_speed_limit_override(
     if blinker_on and best_vdot_mph > osm_mph:
       return osm_speed_limit_ms
     return float(best_vdot_mph) * CV.MPH_TO_MS
+
+  # Tier 3: Live TomTom Reverse Geocode over hotspot (nationwide US outside VA or VDOT gaps, 6-lock safe)
+  if tomtom_client is not None and heading_deg is not None and getattr(tomtom_client, "available", False):
+    tt_mph = tomtom_client.lookup_mph(
+      lat=lat,
+      lon=lon,
+      heading_deg=heading_deg,
+      road_name=road_name,
+      osm_mph=osm_mph,
+      blinker_on=blinker_on,
+    )
+    if tt_mph is not None:
+      return float(tt_mph) * CV.MPH_TO_MS
+
   return osm_speed_limit_ms

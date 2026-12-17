@@ -228,6 +228,14 @@ def _install_stubs():
     cache_path=Path("/tmp/nonexistent_vdot_test_cache.json.gz"), auto_refresh=False
   )
   sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_statewide"] = vdot_sw_mod
+  tt_mod = _load_module(
+    "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.tomtom_speed_limit",
+    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/tomtom_speed_limit.py",
+  )
+  tt_mod._GLOBAL_CLIENT = tt_mod.TomTomSpeedLimitClient(
+    key_path=Path("/tmp/nonexistent_tomtom_key"), enabled=False
+  )
+  sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.tomtom_speed_limit"] = tt_mod
   sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common"] = types.SimpleNamespace(
     Mode=types.SimpleNamespace(off=0, information=1, assist=2),
     Policy=Policy,
@@ -642,6 +650,55 @@ def test_vdot_speed_limit_overrides(env):
   assert idx.lookup_mph(lat=37.61000, lon=-77.4500, heading_deg=0.0, road_name="I 95", osm_mph=60.0, blinker_on=True) is None
   # Outside Virginia (North Carolina) -> None
   assert idx.lookup_mph(lat=35.80000, lon=-78.6000, heading_deg=0.0, road_name="I 40", osm_mph=65.0) is None
+
+  # 8. Live TomTom parser: valid highway, real I-95/US-301 overpass rejection, exit ramp rejection, blinker guard
+  tt = sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.tomtom_speed_limit"]
+  # Valid I-64 Beltway match
+  tt_i64 = {
+    "addresses": [{
+      "address": {"routeNumbers": ["I-64 West"], "speedLimit": "55.00MPH"},
+      "position": "36.90328,-76.24880",
+      "roadUse": ["Arterial", "LimitedAccess"],
+    }]
+  }
+  assert tt.parse_tomtom_response(tt_i64, query_lat=36.90324, query_lon=-76.24882, osm_road_name="I 64", osm_mph=65.0) == 55.0
+  # Real-world trap caught live: TomTom snaps to crossing US-301 (45 mph) while car is on I-95 -> REJECTED!
+  tt_overpass = {
+    "addresses": [{
+      "address": {"routeNumbers": ["US-301 North", "Virginia 2"], "streetName": "Chamberlayne Road", "speedLimit": "45.00MPH"},
+      "position": "37.61535,-77.44437",
+      "roadUse": ["Arterial"],
+    }]
+  }
+  assert tt.parse_tomtom_response(tt_overpass, query_lat=37.61534, query_lon=-77.44437, osm_road_name="I 95", osm_mph=65.0) is None
+  # Exit ramp roadUse=["Ramp"] -> REJECTED!
+  tt_ramp = {
+    "addresses": [{
+      "address": {"routeNumbers": ["I-64 West"], "speedLimit": "55.00MPH"},
+      "position": "36.90328,-76.24880",
+      "roadUse": ["Ramp"],
+    }]
+  }
+  assert tt.parse_tomtom_response(tt_ramp, query_lat=36.90324, query_lon=-76.24882, osm_road_name="I 64", osm_mph=50.0) is None
+  # Express lane -> REJECTED!
+  tt_exp = {
+    "addresses": [{
+      "address": {"routeNumbers": ["I-64 Express"], "speedLimit": "65.00MPH"},
+      "position": "36.90328,-76.24880",
+      "roadUse": ["LimitedAccess"],
+    }]
+  }
+  assert tt.parse_tomtom_response(tt_exp, query_lat=36.90324, query_lon=-76.24882, osm_road_name="I 64", osm_mph=55.0) is None
+  # Blinker ON suppresses upward TomTom override (I-40 NC: OSM 60 -> TomTom 70)
+  tt_i40 = {
+    "addresses": [{
+      "address": {"routeNumbers": ["I-40 West"], "speedLimit": "70.00MPH"},
+      "position": "35.75001,-78.65000",
+      "roadUse": ["LimitedAccess"],
+    }]
+  }
+  assert tt.parse_tomtom_response(tt_i40, query_lat=35.75000, query_lon=-78.65000, osm_road_name="I 40", osm_mph=60.0, blinker_on=False) == 70.0
+  assert tt.parse_tomtom_response(tt_i40, query_lat=35.75000, query_lon=-78.65000, osm_road_name="I 40", osm_mph=60.0, blinker_on=True) is None
 
 
 def test_self_learning_curve_memory(env):
