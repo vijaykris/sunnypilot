@@ -46,10 +46,14 @@ VA_LAT_MIN, VA_LAT_MAX = 36.50, 39.50
 VA_LON_MIN, VA_LON_MAX = -83.70, -75.20
 
 MIN_MAINLINE_OSM_MPH = 45.0
+MIN_UNTAGGED_EGO_MPH = 45.0
+MIN_UNTAGGED_FILL_MPH = 50
 MAX_OVERRIDE_DELTA_MPH = 20.0
 MAX_DIST_LOCKED_M = 22.0
+MAX_DIST_UNTAGGED_M = 18.0
 MAX_DIST_NAMED_M = 16.0
 MAX_HEADING_LOCKED_DEG = 20.0
+MAX_HEADING_UNTAGGED_DEG = 15.0
 MAX_HEADING_NAMED_DEG = 15.0
 
 _EXCLUDED_VDOT_TOKENS = (
@@ -318,17 +322,30 @@ class StatewideVDOTIndex:
     road_name: str,
     osm_mph: float,
     blinker_on: bool = False,
+    v_ego_ms: float = 0.0,
   ) -> float | None:
-    """Return official VDOT posted speed limit (mph) if all 5 safety locks pass, else None."""
+    """Return official VDOT posted speed limit (mph) if all safety locks pass, else None.
+
+    Supports both correcting mismatched OSM highway limits (osm_mph >= 45) and filling
+    missing/untagged highway segments (osm_mph == 0) under stricter speed, route-digit,
+    blinker, distance (<= 18 m), and heading (<= 15 deg) locks.
+    """
     if not self._loaded:
       return None
     if not (VA_LAT_MIN <= lat <= VA_LAT_MAX and VA_LON_MIN <= lon <= VA_LON_MAX):
       return None
-    if osm_mph < MIN_MAINLINE_OSM_MPH:
+
+    untagged_mode = osm_mph <= 0.0
+    if untagged_mode:
+      if blinker_on or (v_ego_ms * CV.MS_TO_MPH) < MIN_UNTAGGED_EGO_MPH:
+        return None
+    elif osm_mph < MIN_MAINLINE_OSM_MPH:
       return None
 
     osm_cls, osm_nums, excluded = _parse_osm_road(road_name)
     if excluded:
+      return None
+    if untagged_mode and not osm_nums:
       return None
 
     cy = int(math.floor(lat / GRID_CELL_DEG))
@@ -339,13 +356,19 @@ class StatewideVDOTIndex:
       return None
 
     has_digits = bool(osm_nums)
-    max_dist = MAX_DIST_LOCKED_M if has_digits else MAX_DIST_NAMED_M
-    max_hdg = MAX_HEADING_LOCKED_DEG if has_digits else MAX_HEADING_NAMED_DEG
+    if untagged_mode:
+      max_dist = MAX_DIST_UNTAGGED_M
+      max_hdg = MAX_HEADING_UNTAGGED_DEG
+    else:
+      max_dist = MAX_DIST_LOCKED_M if has_digits else MAX_DIST_NAMED_M
+      max_hdg = MAX_HEADING_LOCKED_DEG if has_digits else MAX_HEADING_NAMED_DEG
     pad = 0.00035  # ~35 m bbox prefilter
 
     matches: list[tuple[float, int]] = []
     for mph, rnum, rcls, _rdir, coords_e5, lat0, lat1, lon0, lon1 in candidates:
       if lat < lat0 - pad or lat > lat1 + pad or lon < lon0 - pad or lon > lon1 + pad:
+        continue
+      if untagged_mode and mph < MIN_UNTAGGED_FILL_MPH:
         continue
       if has_digits:
         if not rnum or rnum not in osm_nums:
@@ -371,13 +394,13 @@ class StatewideVDOTIndex:
       if m != best_mph and (d - best_dist) <= 8.0:
         return None
 
-    # Sanity cap: ignore implausible > 20 mph jumps
-    if abs(best_mph - osm_mph) > MAX_OVERRIDE_DELTA_MPH:
-      return None
-
-    # Exit/lane-change guard: never raise speed limit above OSM while turn signal is active
-    if blinker_on and best_mph > osm_mph:
-      return None
+    if not untagged_mode:
+      # Sanity cap: ignore implausible > 20 mph jumps
+      if abs(best_mph - osm_mph) > MAX_OVERRIDE_DELTA_MPH:
+        return None
+      # Exit/lane-change guard: never raise speed limit above OSM while turn signal is active
+      if blinker_on and best_mph > osm_mph:
+        return None
 
     return float(best_mph)
 

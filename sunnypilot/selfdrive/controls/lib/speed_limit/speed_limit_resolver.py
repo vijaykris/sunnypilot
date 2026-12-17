@@ -140,23 +140,23 @@ class SpeedLimitResolver:
       return
 
     speed_limit = map_data.speedLimit if map_data.speedLimitValid else 0.
-    if speed_limit > 0.:
-      blinker_on = False
-      try:
-        cs = sm['carState']
-        blinker_on = bool(cs.leftBlinker or cs.rightBlinker)
-      except Exception:
-        pass
-      speed_limit = apply_vdot_speed_limit_override(
-        float(gps_data.latitude),
-        float(gps_data.longitude),
-        str(getattr(map_data, "roadName", "") or ""),
-        float(speed_limit),
-        heading_deg=float(getattr(gps_data, "bearingDeg", 0.0)),
-        blinker_on=blinker_on,
-        statewide_index=self._vdot_index,
-        tomtom_client=self._tomtom_client,
-      )
+    blinker_on = False
+    try:
+      cs = sm['carState']
+      blinker_on = bool(cs.leftBlinker or cs.rightBlinker)
+    except Exception:
+      pass
+    speed_limit = apply_vdot_speed_limit_override(
+      float(gps_data.latitude),
+      float(gps_data.longitude),
+      str(getattr(map_data, "roadName", "") or ""),
+      float(speed_limit),
+      heading_deg=float(getattr(gps_data, "bearingDeg", 0.0)),
+      blinker_on=blinker_on,
+      v_ego_ms=float(self.v_ego),
+      statewide_index=self._vdot_index,
+      tomtom_client=self._tomtom_client,
+    )
     next_speed_limit = map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.
 
     self._calculate_map_data_limits(sm, speed_limit, next_speed_limit)
