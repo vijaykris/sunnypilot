@@ -219,6 +219,15 @@ def _install_stubs():
     REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/vdot_overrides.py",
   )
   sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides"] = vdot_mod
+  vdot_sw_mod = _load_module(
+    "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_statewide",
+    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/vdot_statewide.py",
+  )
+  # Disable live network refresh during offline unit tests
+  vdot_sw_mod._GLOBAL_INDEX = vdot_sw_mod.StatewideVDOTIndex(
+    cache_path=Path("/tmp/nonexistent_vdot_test_cache.json.gz"), auto_refresh=False
+  )
+  sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_statewide"] = vdot_sw_mod
   sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common"] = types.SimpleNamespace(
     Mode=types.SimpleNamespace(off=0, information=1, assist=2),
     Policy=Policy,
@@ -594,9 +603,45 @@ def test_vdot_speed_limit_overrides(env):
   out_199 = vdot.apply_vdot_speed_limit_override(37.35247, -76.73132, "VA 199", 60.0 * MPH_TO_MS)
   assert abs(out_199 * MS_TO_MPH - 45.0) < 0.01
 
-  # 6. Semantic guard: speed_limit_resolver.py calls apply_vdot_speed_limit_override
+  # 6. Semantic guard: speed_limit_resolver.py calls apply_vdot_speed_limit_override with roadName
   slr_src = (REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py").read_text()
   assert "apply_vdot_speed_limit_override(" in slr_src
+  assert 'getattr(map_data, "roadName"' in slr_src
+
+  # 7. Statewide VDOT index: exit ramps, express lanes, overpasses, blinker, ambiguity
+  sw = sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_statewide"]
+  assert sw.parse_vdot_route("I-64R")[3] is True, "Reversible express lane I-64R must be excluded"
+  assert sw.parse_vdot_route("I-64W Express ")[3] is True, "Express lane must be excluded"
+  assert sw.parse_vdot_route("I-64W Ramp")[3] is True, "Ramp must be excluded"
+  assert sw.parse_vdot_route("I-64W") == ("I", "64", "W", False)
+  assert sw.parse_vdot_route("US-58E") == ("US", "58", "E", False)
+
+  idx = sw.StatewideVDOTIndex(cache_path=Path("/tmp/nonexistent_vdot_unit.json.gz"), auto_refresh=False)
+  # Synthetic east-west I-64W mainline segment at 36.90000 N (bearing 270/90 deg), posted 55 mph
+  idx.load_segments([
+    [55, "64", "I", "W", [[3690000, -7626000], [3690000, -7624000]]],
+    [65, "95", "I", "N", [[3760000, -7745000], [3762000, -7745000]]],
+  ])
+
+  # Aligned on I-64 mainline -> overrides wrong OSM 65 to 55
+  assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=272.0, road_name="I 64", osm_mph=65.0) == 55.0
+  # Unnamed exit ramp (blank roadName) -> stands down!
+  assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=272.0, road_name="", osm_mph=55.0) is None
+  # Slow exit ramp (OSM < 45 mph) -> stands down!
+  assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=272.0, road_name="I 64", osm_mph=35.0) is None
+  # Diverging onto exit ramp (+30 deg off mainline) -> stands down!
+  assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=300.0, road_name="I 64", osm_mph=65.0) is None
+  # Laterally departed onto exit ramp (30 m north of mainline) -> stands down!
+  assert idx.lookup_mph(lat=36.90027, lon=-76.2500, heading_deg=270.0, road_name="I 64", osm_mph=65.0) is None
+  # Perpendicular overpass -> stands down!
+  assert idx.lookup_mph(lat=36.90000, lon=-76.2500, heading_deg=0.0, road_name="N Military Hwy", osm_mph=45.0) is None
+  # Wrong route number (I-264 vs I-64) -> stands down!
+  assert idx.lookup_mph(lat=36.90000, lon=-76.2500, heading_deg=270.0, road_name="I 264", osm_mph=65.0) is None
+  # Blinker ON when VDOT would raise limit (I-95: OSM 60 -> VDOT 65) -> suppressed on exit signal!
+  assert idx.lookup_mph(lat=37.61000, lon=-77.4500, heading_deg=0.0, road_name="I 95", osm_mph=60.0, blinker_on=False) == 65.0
+  assert idx.lookup_mph(lat=37.61000, lon=-77.4500, heading_deg=0.0, road_name="I 95", osm_mph=60.0, blinker_on=True) is None
+  # Outside Virginia (North Carolina) -> None
+  assert idx.lookup_mph(lat=35.80000, lon=-78.6000, heading_deg=0.0, road_name="I 40", osm_mph=65.0) is None
 
 
 def test_self_learning_curve_memory(env):
