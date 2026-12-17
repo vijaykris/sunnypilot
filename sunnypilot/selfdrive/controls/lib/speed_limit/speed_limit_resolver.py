@@ -17,6 +17,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MA
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides import apply_vdot_speed_limit_override
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_statewide import get_statewide_vdot_index
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.tomtom_speed_limit import get_tomtom_client
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
@@ -41,6 +42,7 @@ class SpeedLimitResolver:
 
     self._gps_location_service = get_gps_location_service(self.params)
     self._vdot_index = get_statewide_vdot_index(auto_refresh=True)
+    self._tomtom_client = get_tomtom_client(enabled=True)
     self.limit_solutions = {}  # Store for speed limit solutions from different sources
     self.distance_solutions = {}  # Store for distance to current speed limit start for different sources
 
@@ -153,6 +155,7 @@ class SpeedLimitResolver:
         heading_deg=float(getattr(gps_data, "bearingDeg", 0.0)),
         blinker_on=blinker_on,
         statewide_index=self._vdot_index,
+        tomtom_client=self._tomtom_client,
       )
     next_speed_limit = map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.
 
