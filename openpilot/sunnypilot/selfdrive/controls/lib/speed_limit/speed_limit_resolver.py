@@ -15,6 +15,7 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, LIMIT_MAX_LAST_AGE, LIMIT_ADAPT_ACC
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides import apply_vdot_speed_limit_override
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
@@ -135,6 +136,13 @@ class SpeedLimitResolver:
       return
 
     speed_limit = map_data.speedLimit if map_data.speedLimitValid else 0.
+    if speed_limit > 0.:
+      speed_limit = apply_vdot_speed_limit_override(
+        float(gps_data.latitude),
+        float(gps_data.longitude),
+        str(getattr(map_data, "currentRoadName", "") or ""),
+        float(speed_limit),
+      )
     next_speed_limit = map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.
 
     self._calculate_map_data_limits(sm, speed_limit, next_speed_limit)

@@ -208,12 +208,17 @@ def _install_stubs():
   sys.modules["openpilot.sunnypilot"].get_sanitize_int_param = lambda k, lo, hi, p: max(lo, min(hi, int(p.get(k, return_default=True))))
   sys.modules["openpilot.sunnypilot.selfdrive.selfdrived.events"] = types.SimpleNamespace(EventsSP=FakeEventsSP)
 
-  # Load real speed_limit/__init__.py
+  # Load real speed_limit/__init__.py and vdot_overrides.py
   sl_init = _load_module(
     "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit",
     REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/__init__.py",
   )
   sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit"] = sl_init
+  vdot_mod = _load_module(
+    "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides",
+    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/vdot_overrides.py",
+  )
+  sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides"] = vdot_mod
   sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common"] = types.SimpleNamespace(
     Mode=types.SimpleNamespace(off=0, information=1, assist=2),
     Policy=Policy,
@@ -247,6 +252,7 @@ def _load_module(name: str, path: Path):
   spec = importlib.util.spec_from_file_location(name, str(path))
   assert spec is not None and spec.loader is not None, f"Failed to load {path}"
   mod = importlib.util.module_from_spec(spec)
+  sys.modules[name] = mod
   spec.loader.exec_module(mod)
   return mod
 
@@ -563,6 +569,159 @@ def test_vision_stopped_car_guard():
   assert not any(sim(braking)), "Should not fire when stock ACC is already braking"
 
 
+def test_vdot_speed_limit_overrides(env):
+  vdot = sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides"]
+
+  # 1. Verified Hampton Roads I-64 Beltway (OSM 65 -> VDOT 55)
+  out_ms = vdot.apply_vdot_speed_limit_override(36.90324, -76.24882, "I 64", 65.0 * MPH_TO_MS)
+  assert abs(out_ms * MS_TO_MPH - 55.0) < 0.01, f"Expected 55 mph, got {out_ms * MS_TO_MPH:.1f}"
+
+  # 2. Overpass cross-street at exact same GPS with OSM 35 mph -> untouched!
+  out_cross = vdot.apply_vdot_speed_limit_override(36.90324, -76.24882, "N Military Hwy", 35.0 * MPH_TO_MS)
+  assert abs(out_cross * MS_TO_MPH - 35.0) < 0.01, "Cross-street 35 mph should never be overridden"
+
+  # 3. Wrong route digits at same GPS even with 65 mph -> untouched!
+  out_wrong_rt = vdot.apply_vdot_speed_limit_override(36.90324, -76.24882, "VA 168", 65.0 * MPH_TO_MS)
+  assert abs(out_wrong_rt * MS_TO_MPH - 65.0) < 0.01, "Different route number should not be overridden"
+
+  # 4. Future OSM correction (already 55 mph) -> no-op!
+  out_fixed = vdot.apply_vdot_speed_limit_override(36.90324, -76.24882, "I 64", 55.0 * MPH_TO_MS)
+  assert abs(out_fixed * MS_TO_MPH - 55.0) < 0.01
+
+  # 5. York County I-64 (OSM 70 -> VDOT 65) and VA-199 (OSM 60 -> VDOT 45)
+  out_york = vdot.apply_vdot_speed_limit_override(37.26601, -76.65235, "I-64", 70.0 * MPH_TO_MS)
+  assert abs(out_york * MS_TO_MPH - 65.0) < 0.01
+  out_199 = vdot.apply_vdot_speed_limit_override(37.35247, -76.73132, "VA 199", 60.0 * MPH_TO_MS)
+  assert abs(out_199 * MS_TO_MPH - 45.0) < 0.01
+
+  # 6. Semantic guard: speed_limit_resolver.py calls apply_vdot_speed_limit_override
+  slr_src = (REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py").read_text()
+  assert "apply_vdot_speed_limit_override(" in slr_src
+
+
+def test_self_learning_curve_memory(env):
+  import tempfile
+  cm_mod = _load_module(
+    "curve_memory_mod",
+    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/curve_memory.py",
+  )
+
+  with tempfile.TemporaryDirectory() as td:
+    store = Path(td) / "curve_memory.json"
+    cm = cm_mod.CurveMemoryController(storage_path=store)
+
+    # Approach a sharp highway ramp heading East (90 deg) at 55 mph (~24.59 m/s)
+    v_55 = 55.0 * MPH_TO_MS
+    base_lat = 36.85000
+    base_lon = -76.25000
+    cos_lat = 0.8002  # cos(36.85 deg)
+    # 150 m approach in 120 frames (1.25 m/frame @ 20 Hz = 25 m/s)
+    for i in range(120):
+      lon = base_lon + (i * 1.25) / (111320.0 * cos_lat)
+      cm.update_step(
+        lat=base_lat, lon=lon, heading=90.0, gps_valid=True,
+        v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=False,
+        lat_active=True, steering_pressed=False, act_torque=0.40,
+        desired_curv=0.0005, actual_curv=0.0005,
+      )
+    assert len(cm.curves) == 0, "Should not learn on non-saturated approach"
+
+    # Now saturate EPS torque (>= 0.94) while undershooting curve for 0.65 s (13 frames @ 20 Hz)
+    apex_start_lon = base_lon + (120 * 1.25) / (111320.0 * cos_lat)
+    for i in range(13):
+      lon = apex_start_lon + (i * 1.25) / (111320.0 * cos_lat)
+      cm.update_step(
+        lat=base_lat, lon=lon, heading=90.0, gps_valid=True,
+        v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=False,
+        lat_active=True, steering_pressed=False, act_torque=0.97,
+        desired_curv=0.0030, actual_curv=0.0018,
+      )
+    assert len(cm.curves) == 1, f"Expected 1 learned curve, got {len(cm.curves)}"
+    learned = cm.curves[0]
+    # Target should be ~50 mph (55 - 5 mph) and entry should be ~130 m upstream of apex!
+    assert abs(learned["target_ms"] * MS_TO_MPH - 50.0) < 0.2
+    entry_dist_from_apex = cm_mod._dist_m(learned["lat"], learned["lon"], base_lat, apex_start_lon)
+    assert 100.0 <= entry_dist_from_apex <= 165.0, f"Upstream entry dist unexpected: {entry_dist_from_apex:.1f} m"
+
+    # Persist & reload into a fresh controller instance
+    cm._save_if_due(force=True)
+    assert store.exists()
+    cm2 = cm_mod.CurveMemoryController(storage_path=store)
+    assert len(cm2.curves) == 1
+
+    # Recall on matching heading (90 deg) at 55 mph -> trims to 50 mph
+    tgt = cm2.update_step(
+      lat=learned["lat"], lon=learned["lon"], heading=95.0, gps_valid=True,
+      v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=False,
+      lat_active=True, steering_pressed=False, act_torque=0.50,
+      desired_curv=0.0010, actual_curv=0.0010,
+    )
+    assert cm2.active and abs(tgt * MS_TO_MPH - 50.0) < 0.2
+
+    # Safety cap: if cruise is 65 mph, NEVER trim more than -7 mph (must be >= 58 mph, not 50 mph!)
+    v_65 = 65.0 * MPH_TO_MS
+    tgt_cap = cm2.update_step(
+      lat=learned["lat"], lon=learned["lon"], heading=90.0, gps_valid=True,
+      v_ego=v_65, v_cruise=v_65, long_enabled=True, long_override=False,
+      lat_active=True, steering_pressed=False, act_torque=0.50,
+      desired_curv=0.0010, actual_curv=0.0010,
+    )
+    assert abs(tgt_cap * MS_TO_MPH - 58.0) < 0.2, f"Expected -7 mph cap (58 mph), got {tgt_cap * MS_TO_MPH:.1f}"
+
+    # Gas override -> instant full cruise speed (no trim)
+    tgt_gas = cm2.update_step(
+      lat=learned["lat"], lon=learned["lon"], heading=90.0, gps_valid=True,
+      v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=True,
+      lat_active=True, steering_pressed=False, act_torque=0.50,
+      desired_curv=0.0010, actual_curv=0.0010,
+    )
+    assert not cm2.active and abs(tgt_gas - v_55) < 1e-6
+
+    # Opposite heading (270 deg) -> no trim
+    tgt_opp = cm2.update_step(
+      lat=learned["lat"], lon=learned["lon"], heading=270.0, gps_valid=True,
+      v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=False,
+      lat_active=True, steering_pressed=False, act_torque=0.50,
+      desired_curv=0.0010, actual_curv=0.0010,
+    )
+    assert not cm2.active and abs(tgt_opp - v_55) < 1e-6
+
+    # Two clean passes (< 72% peak torque) relax target upward by +1 mph (50 -> 51 mph)
+    # Note: first pass already ended when heading flipped to 270 deg above (peak 0.50 -> clean_passes == 1)
+    assert cm2.curves[0]["clean_passes"] == 1
+    cm2.update_step(
+      lat=learned["lat"], lon=learned["lon"], heading=90.0, gps_valid=True,
+      v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=False,
+      lat_active=True, steering_pressed=False, act_torque=0.55,
+      desired_curv=0.0010, actual_curv=0.0010,
+    )
+    # Exit zone far away to finish 2nd clean pass
+    cm2.update_step(
+      lat=learned["lat"] + 0.05, lon=learned["lon"], heading=90.0, gps_valid=True,
+      v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=False,
+      lat_active=True, steering_pressed=False, act_torque=0.20,
+      desired_curv=0.0, actual_curv=0.0,
+    )
+    assert abs(cm2.curves[0]["target_ms"] * MS_TO_MPH - 51.0) < 0.25, "Expected +1 mph relaxation after 2 clean passes"
+
+  # Semantic guard: longitudinal_planner.py integrates CurveMemoryController
+  lp_src = (REPO_ROOT / "sunnypilot/selfdrive/controls/lib/longitudinal_planner.py").read_text()
+  assert "self.curve_memory = CurveMemoryController()" in lp_src
+  assert "curve_mem_v_target = self.curve_memory.update(" in lp_src
+
+
+def test_ondevice_chassis_health_fft():
+  import math
+  ch = _load_module("pacifica_chassis_health_mod", REPO_ROOT / "tools/pacifica_chassis_health.py")
+  fs = 100.0
+  v_65 = 65.0 * MPH_TO_MS
+  sig = [9.80665 + 0.045 * 9.80665 * math.sin(2.0 * math.pi * 12.55 * (i / fs)) for i in range(1024)]
+  w = ch.analyze_imu_window(sig, fs, v_65)
+  assert 12.2 <= w.peak_1x_hz <= 12.9
+  assert 36.0 <= w.peak_1x_mg <= 47.0
+  assert w.snr_1x_db >= 20.0
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -572,6 +731,9 @@ def main():
     lambda _env: test_curve_pre_saturation_logic(),
     lambda _env: test_exceptional_only_alerts(),
     lambda _env: test_vision_stopped_car_guard(),
+    test_vdot_speed_limit_overrides,
+    test_self_learning_curve_memory,
+    lambda _env: test_ondevice_chassis_health_fft(),
   ]
   for fn in tests:
     fn(env)
