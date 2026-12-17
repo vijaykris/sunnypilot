@@ -16,6 +16,7 @@ from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, LIMIT_MAX_LAST_AGE, LIMIT_ADAPT_ACC
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides import apply_vdot_speed_limit_override
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_statewide import get_statewide_vdot_index
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
@@ -39,6 +40,7 @@ class SpeedLimitResolver:
     self.frame = -1
 
     self._gps_location_service = get_gps_location_service(self.params)
+    self._vdot_index = get_statewide_vdot_index(auto_refresh=True)
     self.limit_solutions = {}  # Store for speed limit solutions from different sources
     self.distance_solutions = {}  # Store for distance to current speed limit start for different sources
 
@@ -137,11 +139,20 @@ class SpeedLimitResolver:
 
     speed_limit = map_data.speedLimit if map_data.speedLimitValid else 0.
     if speed_limit > 0.:
+      blinker_on = False
+      try:
+        cs = sm['carState']
+        blinker_on = bool(cs.leftBlinker or cs.rightBlinker)
+      except Exception:
+        pass
       speed_limit = apply_vdot_speed_limit_override(
         float(gps_data.latitude),
         float(gps_data.longitude),
-        str(getattr(map_data, "currentRoadName", "") or ""),
+        str(getattr(map_data, "roadName", "") or ""),
         float(speed_limit),
+        heading_deg=float(getattr(gps_data, "bearingDeg", 0.0)),
+        blinker_on=blinker_on,
+        statewide_index=self._vdot_index,
       )
     next_speed_limit = map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.
 
