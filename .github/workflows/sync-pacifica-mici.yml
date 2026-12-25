@@ -46,7 +46,7 @@ jobs:
               +refs/heads/pacifica-mici-staging:refs/remotes/origin/pacifica-mici-staging \
               +refs/heads/upstream-release-mici-staging:refs/remotes/origin/upstream-release-mici-staging
 
-            git checkout -B pacifica-mici-staging refs/remotes/origin/pacifica-mici-staging
+            git checkout -f -B pacifica-mici-staging refs/remotes/origin/pacifica-mici-staging
             test -f prebuilt
             if [ -f tools/pacifica_tests.py ]; then
               python3 tools/pacifica_tests.py
@@ -96,7 +96,7 @@ jobs:
           echo "Replaying custom patches onto staging:"
           git log --oneline origin/upstream-release-mici..origin/pacifica-mici
 
-          git checkout -B pacifica-mici-staging refs/remotes/upstream/release-mici
+          git checkout -f -B pacifica-mici-staging refs/remotes/upstream/release-mici
 
           CONFLICT_COMMIT=""
           CONFLICT_FILES=""
@@ -113,7 +113,7 @@ jobs:
 
           if [ -n "$CONFLICT_COMMIT" ]; then
             TITLE="pacifica-mici sync conflict on ${NEW_UPSTREAM:0:8} (${NEW_MSG})"
-            EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE" --json number --jq 'length')
+            EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE" --json number --jq 'length' 2>/dev/null || echo "disabled")
             if [ "${EXISTING:-0}" = "0" ]; then
               gh issue create --repo "$GITHUB_REPOSITORY" \
                 --title "$TITLE" \
@@ -128,7 +128,7 @@ jobs:
           - **Previous base:** \`${OLD_UPSTREAM:0:8}\`
           - **New upstream tip:** \`${NEW_UPSTREAM:0:8}\`
           EOF
-          )"
+          )" || true
             fi
             echo "::error::Stopped safely due to conflict on $CONFLICT_COMMIT"
             exit 1
@@ -148,7 +148,7 @@ jobs:
             if ! TEST_OUT=$(python3 tools/pacifica_tests.py 2>&1); then
               echo "$TEST_OUT"
               TITLE="pacifica-mici staging tests FAILED on ${NEW_UPSTREAM:0:8} (${NEW_MSG})"
-              EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE" --json number --jq 'length')
+              EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE" --json number --jq 'length' 2>/dev/null || echo "disabled")
               if [ "${EXISTING:-0}" = "0" ]; then
                 gh issue create --repo "$GITHUB_REPOSITORY" \
                   --title "$TITLE" \
@@ -159,7 +159,7 @@ jobs:
           ${TEST_OUT}
           \`\`\`
           EOF
-          )"
+          )" || true
               fi
               echo "::error::pacifica_tests.py failed on rebased snapshot"
               exit 1
@@ -178,7 +178,7 @@ jobs:
 
           if [ "$ACTION" != "test_replay" ]; then
             TITLE="Review & promote pacifica-mici-staging (${NEW_UPSTREAM:0:8} — ${NEW_MSG})"
-            EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE" --json number --jq 'length')
+            EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE" --json number --jq 'length' 2>/dev/null || echo "disabled")
             if [ "${EXISTING:-0}" = "0" ]; then
               gh issue create --repo "$GITHUB_REPOSITORY" \
                 --title "$TITLE" \
@@ -199,7 +199,7 @@ jobs:
           gh workflow run sync-pacifica-mici.yml --repo ${GITHUB_REPOSITORY} -f action=promote
           \`\`\`
           EOF
-          )"
+          )" || true
             fi
           fi
 
