@@ -463,8 +463,8 @@ def test_highway_only_sla(env):
 def test_curve_pre_saturation_logic():
   src = (REPO_ROOT / "selfdrive/selfdrived/selfdrived.py").read_text()
   assert "self.pre_sat_frames = 0" in src
-  assert "desired_lateral_accel = controlstate.desiredCurvature * (clipped_speed**2)" in src
-  assert "modelV2'].action.desiredCurvature" not in src, "Should always use controlstate.desiredCurvature"
+  assert "desired_lateral_accel = self.sm['modelV2'].action.desiredCurvature * (clipped_speed**2)" in src
+  assert "desired_lateral_accel = controlstate.desiredCurvature" not in src, "Should use unclipped modelV2.action.desiredCurvature (commaai/openpilot#34651)"
   assert "same_dir_actual" in src, "Missing directional undershoot check for S-curves"
 
   # Mirror exact math from selfdrived.py and check edge cases
