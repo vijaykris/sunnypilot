@@ -496,9 +496,7 @@ class SelfdriveD:
     if lac.active and not recent_steer_pressed and not self.CP.notCar:
       clipped_speed = max(CS.vEgo, 0.3)
       actual_lateral_accel = controlstate.curvature * (clipped_speed**2)
-      # Always track controlstate.desiredCurvature (the exact target controlsd tracks for all models,
-      # including lateralManeuverPlan models where modelV2.action.desiredCurvature is 0.0).
-      desired_lateral_accel = controlstate.desiredCurvature * (clipped_speed**2)
+      desired_lateral_accel = self.sm['modelV2'].action.desiredCurvature * (clipped_speed**2)
       same_dir_actual = actual_lateral_accel * (1.0 if desired_lateral_accel >= 0.0 else -1.0)
       undershoot_ratio = abs(desired_lateral_accel) / (1e-3 + max(same_dir_actual, 0.0))
       undershooting = undershoot_ratio > 1.2
