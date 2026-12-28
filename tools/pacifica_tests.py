@@ -863,7 +863,22 @@ def test_acc_five_mph_snap_and_increments(env):
   h.update_v_cruise(make_cs(25, v_ego_mph=52, events=[(BT.decelCruise, False)], gas=True), enabled=True, is_metric=False)
   assert to_mph(h) == 55, f"Gas-pressed SET- at 52 mph expected 55, got {to_mph(h)}"
 
-  # 5. Disabled CustomAccIncrementsEnabled preserves stock PCM speed (no snap)
+  # 5. RES preserves exact trimmed speed (e.g. 42 mph) while SET snaps up (42 -> 45 mph)
+  h_res = cruise_mod.VCruiseHelper(CP, CP_SP)
+  h_res.update_v_cruise(make_cs(0), enabled=False, is_metric=False)
+  # Brake disengage, then press RES at stored 42 mph -> must stay exact 42 mph
+  h_res.update_v_cruise(make_cs(42, events=[(BT.resumeCruise, True)]), enabled=True, is_metric=False)
+  h_res.update_v_cruise(make_cs(42, events=[(BT.resumeCruise, False)]), enabled=True, is_metric=False)
+  h_res.update_v_cruise(make_cs(42), enabled=True, is_metric=False)
+  assert to_mph(h_res) == 42, f"RES at 42 mph should stay 42, got {to_mph(h_res)}"
+  # Disengage again, now press SET- at 42 mph -> must snap UP to 45 mph
+  h_res.update_v_cruise(make_cs(0), enabled=False, is_metric=False)
+  h_res.update_v_cruise(make_cs(42, events=[(BT.decelCruise, True)]), enabled=True, is_metric=False)
+  h_res.update_v_cruise(make_cs(42, events=[(BT.decelCruise, False)]), enabled=True, is_metric=False)
+  h_res.update_v_cruise(make_cs(42), enabled=True, is_metric=False)
+  assert to_mph(h_res) == 45, f"SET at 42 mph after RES should snap to 45, got {to_mph(h_res)}"
+
+  # 6. Disabled CustomAccIncrementsEnabled preserves stock PCM speed (no snap)
   h_off = cruise_mod.VCruiseHelper(CP, CP_SP)
   h_off.custom_acc_enabled = False
   h_off.update_v_cruise(make_cs(0), enabled=False, is_metric=False)

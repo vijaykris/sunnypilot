@@ -36,6 +36,7 @@ class VCruiseHelper(VCruiseHelperSP):
     self.v_cruise_cluster_kph = V_CRUISE_UNSET
     self.v_cruise_kph_last = 0
     self._non_pcm_enabled_prev = False
+    self._last_engage_button = None
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
 
@@ -54,14 +55,21 @@ class VCruiseHelper(VCruiseHelperSP):
     self.get_minimum_set_speed(is_metric)
 
     _enabled = self.update_enabled_state(CS, enabled)
+    if not _enabled:
+      for b in CS.buttonEvents:
+        if b.pressed and b.type.raw in (
+          ButtonType.resumeCruise, ButtonType.setCruise, ButtonType.decelCruise, ButtonType.accelCruise
+        ):
+          self._last_engage_button = b.type.raw
 
     if CS.cruiseState.available:
       if not self.CP.pcmCruise or (not self.CP_SP.pcmCruiseSpeed and _enabled):
-        # On initial ICBM engagement (right after SET release), ceil imperial speed to next multiple of 5 mph
+        # On initial ICBM engagement via SET (not RES), ceil imperial speed to next multiple of 5 mph (min 25)
         if (
           not self.CP_SP.pcmCruiseSpeed
           and _enabled
           and not self._non_pcm_enabled_prev
+          and self._last_engage_button != ButtonType.resumeCruise
           and not is_metric
           and self.custom_acc_enabled
           and int(np.clip(self.short_increment, 1, 10)) == 5
