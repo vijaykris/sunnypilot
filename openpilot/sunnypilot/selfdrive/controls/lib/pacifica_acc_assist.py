@@ -78,6 +78,7 @@ class PacificaAccAssist:
     self.dt = dt
     # Feature 1 state
     self._ev_ramp_cap_mph: int | None = None
+    self._user_ramp_bypass: bool = False
     self._user_override_s: float = 0.0
     # Feature 2 state
     self._holding_lead_s: float = 0.0
@@ -95,6 +96,7 @@ class PacificaAccAssist:
 
   def reset(self) -> None:
     self._ev_ramp_cap_mph = None
+    self._user_ramp_bypass = False
     self._user_override_s = 0.0
     self._holding_lead_s = 0.0
     self._prev_lead_present = False
@@ -151,8 +153,9 @@ class PacificaAccAssist:
       return AccAssistOutput()
 
     if user_speed_button:
-      # Driver tapped +/- directly -> immediately release EV ramp / anti-surge so dash responds immediately
+      # Driver tapped +/- directly -> immediately release EV ramp (until caught up) & anti-surge
       self._user_override_s = USER_BUTTON_OVERRIDE_S
+      self._user_ramp_bypass = True
       self._ev_ramp_cap_mph = None
       self._anti_surge_timer_s = 0.0
       self._anti_surge_cap_mph = None
@@ -276,7 +279,9 @@ class PacificaAccAssist:
     # ------------------------------------------------------------------
     ev_cap: int | None = None
     pacing_close_lead = lead_present and lead_drel < EV_RAMP_LEAD_BLOCK_M
-    if self._user_override_s <= 0.0 and not pacing_close_lead and v_target_mph > EV_RAMP_FLOOR_MPH:
+    if self._user_ramp_bypass and (v_target_mph - v_ego_mph) <= EV_RAMP_LEAD_MPH:
+      self._user_ramp_bypass = False
+    if not self._user_ramp_bypass and self._user_override_s <= 0.0 and not pacing_close_lead and v_target_mph > EV_RAMP_FLOOR_MPH:
       desired_cap = max(EV_RAMP_FLOOR_MPH, int(math.ceil(v_ego_mph + EV_RAMP_LEAD_MPH)))
       if desired_cap >= v_target_mph:
         self._ev_ramp_cap_mph = None

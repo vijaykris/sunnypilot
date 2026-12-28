@@ -927,9 +927,12 @@ def test_pacifica_acc_assist(env):
   assert r_pace.cluster_speed_cap_mph is None, f"Should keep dash honest behind close lead, got {r_pace}"
   r_res = a.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55))
   assert r_res.cluster_speed_cap_mph == 28 and r_res.reason == "ev_ramp", f"Got {r_res}"
-  # Manual +/- tap immediately releases EV ramp so dash responds immediately
+  # Manual +/- tap immediately releases EV ramp and keeps it bypassed even after 3 s until caught up
   r_btn = a.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=60, v_cluster_mph=28, user_speed_button=True))
   assert r_btn.cluster_speed_cap_mph is None, f"Manual +/- tap should release cap, got {r_btn}"
+  for _ in range(350):  # 3.5 s later, still climbing (38 mph vs 60 target) -> must NOT pull dash back down!
+    r_after = a.update_step(**base_kw(v_ego=38.0 * MPH_TO_MS, v_target_mph=60, v_cluster_mph=60))
+    assert r_after.cluster_speed_cap_mph is None, f"Manual + ramp bypass broke after 3s: {r_after}"
   # Fresh instance: climbs smoothly as vEgo rises and clears cap once within 8 mph of 55
   a_climb = mod.PacificaAccAssist(dt=0.01)
   assert a_climb.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55)).cluster_speed_cap_mph == 28
