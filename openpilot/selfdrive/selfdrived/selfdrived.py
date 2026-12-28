@@ -20,7 +20,9 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
-from openpilot.sunnypilot.selfdrive.selfdrived.events_base import Alert, Priority, AlertSize, AlertStatus, VisualAlert, AudibleAlert
+from openpilot.sunnypilot.selfdrive.selfdrived.events_base import (
+  Alert, Priority as AlertPriority, AlertSize, AlertStatus, VisualAlert, AudibleAlert,
+)
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
@@ -698,7 +700,7 @@ class SelfdriveD:
         "EV Ramp",
         AlertStatus.normal,
         AlertSize.small,
-        Priority.LOW,
+        AlertPriority.LOW,
         VisualAlert.none,
         AudibleAlert.none,
         1.5,
