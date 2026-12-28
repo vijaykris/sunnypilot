@@ -32,7 +32,6 @@ EV_RAMP_PULLDOWN_GAP_MPH = 12  # Only pull cluster down if cluster > vEgo + 12 m
 EV_RAMP_STEP_HYST_MPH = 2    # Avoid 1 mph cluster chatter while climbing
 EV_RAMP_FLOOR_MPH = 25       # Never hold below the 25 mph local-road SET floor
 EV_RAMP_LEAD_BLOCK_M = 60.0  # Do not pull dash down while pacing a close lead (keeps dash honest)
-USER_BUTTON_OVERRIDE_S = 3.0 # Release EV ramp / anti-surge immediately when driver taps +/-
 PAC_MIN_ACC_MPH = 20
 
 # --- 2. Lead-Vanished Anti-Surge ---
@@ -78,8 +77,6 @@ class PacificaAccAssist:
     self.dt = dt
     # Feature 1 state
     self._ev_ramp_cap_mph: int | None = None
-    self._user_ramp_bypass: bool = False
-    self._user_override_s: float = 0.0
     # Feature 2 state
     self._holding_lead_s: float = 0.0
     self._prev_lead_present: bool = False
@@ -96,8 +93,6 @@ class PacificaAccAssist:
 
   def reset(self) -> None:
     self._ev_ramp_cap_mph = None
-    self._user_ramp_bypass = False
-    self._user_override_s = 0.0
     self._holding_lead_s = 0.0
     self._prev_lead_present = False
     self._prev_lead_drel = 999.0
@@ -146,17 +141,13 @@ class PacificaAccAssist:
   ) -> AccAssistOutput:
     self._red_light_cooldown_s = max(0.0, self._red_light_cooldown_s - self.dt)
     self._blinker_cooldown_s = max(0.0, self._blinker_cooldown_s - self.dt)
-    self._user_override_s = max(0.0, self._user_override_s - self.dt)
 
     if not enabled or is_metric or brake_pressed or gas_pressed:
       self.reset()
       return AccAssistOutput()
 
     if user_speed_button:
-      # Driver tapped +/- directly -> immediately release EV ramp (until caught up) & anti-surge
-      self._user_override_s = USER_BUTTON_OVERRIDE_S
-      self._user_ramp_bypass = True
-      self._ev_ramp_cap_mph = None
+      # Driver tapped +/- directly -> release anti-surge hold immediately (EV ramp stays active for smooth climb)
       self._anti_surge_timer_s = 0.0
       self._anti_surge_cap_mph = None
 
@@ -253,7 +244,7 @@ class PacificaAccAssist:
         self._red_light_cooldown_s = RED_LIGHT_COOLDOWN_S
         self.reset()
         return AccAssistOutput(cancel_acc=True, soft_chime=True, reason="lead_vanished_stop")
-      if v3s < (v_ego + ANTI_SURGE_OPEN_ROAD_DV_MS) and self._user_override_s <= 0.0:
+      if v3s < (v_ego + ANTI_SURGE_OPEN_ROAD_DV_MS):
         self._anti_surge_timer_s = ANTI_SURGE_DURATION_S
         self._anti_surge_cap_mph = max(PAC_MIN_ACC_MPH, int(round(v_ego_mph)))
 
@@ -279,9 +270,7 @@ class PacificaAccAssist:
     # ------------------------------------------------------------------
     ev_cap: int | None = None
     pacing_close_lead = lead_present and lead_drel < EV_RAMP_LEAD_BLOCK_M
-    if self._user_ramp_bypass and (v_target_mph - v_ego_mph) <= EV_RAMP_LEAD_MPH:
-      self._user_ramp_bypass = False
-    if not self._user_ramp_bypass and self._user_override_s <= 0.0 and not pacing_close_lead and v_target_mph > EV_RAMP_FLOOR_MPH:
+    if not pacing_close_lead and v_target_mph > EV_RAMP_FLOOR_MPH:
       desired_cap = max(EV_RAMP_FLOOR_MPH, int(math.ceil(v_ego_mph + EV_RAMP_LEAD_MPH)))
       if desired_cap >= v_target_mph:
         self._ev_ramp_cap_mph = None
