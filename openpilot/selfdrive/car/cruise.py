@@ -69,14 +69,17 @@ class VCruiseHelper(VCruiseHelperSP):
           not self.CP_SP.pcmCruiseSpeed
           and _enabled
           and not self._non_pcm_enabled_prev
-          and self._last_engage_button != ButtonType.resumeCruise
-          and not is_metric
-          and self.custom_acc_enabled
-          and int(np.clip(self.short_increment, 1, 10)) == 5
-          and self.v_cruise_kph not in (V_CRUISE_UNSET, -1)
-          and self.v_cruise_kph > 0
         ):
-          self.v_cruise_kph = self._snap_mph_up_5(self.v_cruise_kph)
+          if (
+            self._last_engage_button != ButtonType.resumeCruise
+            and not is_metric
+            and self.custom_acc_enabled
+            and int(np.clip(self.short_increment, 1, 10)) == 5
+            and self.v_cruise_kph not in (V_CRUISE_UNSET, -1)
+            and self.v_cruise_kph > 0
+          ):
+            self.v_cruise_kph = self._snap_mph_up_5(self.v_cruise_kph)
+          self._last_engage_button = None
         self._non_pcm_enabled_prev = _enabled
 
         # if stock cruise is completely disabled, then we can use our own set speed logic
@@ -95,6 +98,7 @@ class VCruiseHelper(VCruiseHelperSP):
           self.v_cruise_cluster_kph = -1
     else:
       self._non_pcm_enabled_prev = False
+      self._last_engage_button = None
       self.v_cruise_kph = V_CRUISE_UNSET
       self.v_cruise_cluster_kph = V_CRUISE_UNSET
 

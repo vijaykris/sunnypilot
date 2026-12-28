@@ -894,11 +894,12 @@ def test_pacifica_acc_assist(env):
     REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_acc_assist.py",
   )
 
-  def mk_model(v3s, v4s, v5s, vend, xend):
+  def mk_model(v3s, v4s, v5s, vend, xend, v7s=None):
     vx = [v3s] * 33
     vx[18] = v3s
     vx[20] = v4s
     vx[24] = v5s
+    vx[28] = v5s if v7s is None else v7s
     vx[32] = vend
     px = [xend] * 33
     px[32] = xend
@@ -921,12 +922,20 @@ def test_pacifica_acc_assist(env):
   assert r_25.cluster_speed_cap_mph is None and not r_25.cancel_acc
   r_45 = a.update_step(**base_kw(v_ego=41.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=41))
   assert r_45.cluster_speed_cap_mph is None
+  # While pacing a close lead (25 m), EV ramp must NOT pull the dash down (keeps dash honest at 55!)
+  r_pace = a.update_step(**base_kw(v_ego=25.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55, lead_present=True, lead_drel=25.0))
+  assert r_pace.cluster_speed_cap_mph is None, f"Should keep dash honest behind close lead, got {r_pace}"
   r_res = a.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55))
   assert r_res.cluster_speed_cap_mph == 28 and r_res.reason == "ev_ramp", f"Got {r_res}"
-  # Climbs smoothly as vEgo rises and clears cap once within 8 mph of 55
-  r_mid = a.update_step(**base_kw(v_ego=35.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=35))
+  # Manual +/- tap immediately releases EV ramp so dash responds immediately
+  r_btn = a.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=60, v_cluster_mph=28, user_speed_button=True))
+  assert r_btn.cluster_speed_cap_mph is None, f"Manual +/- tap should release cap, got {r_btn}"
+  # Fresh instance: climbs smoothly as vEgo rises and clears cap once within 8 mph of 55
+  a_climb = mod.PacificaAccAssist(dt=0.01)
+  assert a_climb.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55)).cluster_speed_cap_mph == 28
+  r_mid = a_climb.update_step(**base_kw(v_ego=35.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=35))
   assert r_mid.cluster_speed_cap_mph == 43
-  r_top = a.update_step(**base_kw(v_ego=48.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=48))
+  r_top = a_climb.update_step(**base_kw(v_ego=48.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=48))
   assert r_top.cluster_speed_cap_mph is None
 
   # 2. Lead-Vanished Anti-Surge: follow slow 30 mph lead (target 50) -> lead vanishes with slow road ahead
@@ -984,7 +993,7 @@ def test_pacifica_acc_assist(env):
       break
   assert fired, "Red-light coast did not fire at 0.65 s"
 
-  # 4. Turn-Lane / Off-Ramp Blinker Auto-Coast (never fires on straight highway lane change)
+  # 4. Turn-Lane / Off-Ramp Blinker Auto-Coast (never fires on straight highway lane change or curved highway ramp)
   a4 = mod.PacificaAccAssist(dt=0.01)
   vx_hwy, px_hwy = mk_model(65.0 * MPH_TO_MS, 65.0 * MPH_TO_MS, 65.0 * MPH_TO_MS, 65.0 * MPH_TO_MS, 180.0)
   for _ in range(100):
@@ -992,11 +1001,17 @@ def test_pacifica_acc_assist(env):
       v_ego=65.0 * MPH_TO_MS, right_blinker=True, steer_angle_deg=-6.0, model_v_x=vx_hwy, model_x=px_hwy,
     ))
     assert not r_lc.cancel_acc, "Must NOT cancel on straight highway lane change"
-  # Turning into right blinker (-25 deg) -> silent cancel at 0.25 s
+  # Curved 55 mph highway interchange ramp with blinker (-24 deg) -> MUST NOT fire!
+  for _ in range(100):
+    r_ramp = a4.update_step(**base_kw(
+      v_ego=55.0 * MPH_TO_MS, right_blinker=True, steer_angle_deg=-24.0, model_v_x=vx_hwy, model_x=px_hwy,
+    ))
+    assert not r_ramp.cancel_acc, "Must NOT cancel on curved 55 mph highway ramp lane change"
+  # Turning into right blinker (-30 deg) on surface street (35 mph) -> silent cancel at 0.25 s
   fired_turn = False
   for i in range(35):
     r_tn = a4.update_step(**base_kw(
-      v_ego=35.0 * MPH_TO_MS, right_blinker=True, steer_angle_deg=-25.0, model_v_x=vx_hwy, model_x=px_hwy,
+      v_ego=35.0 * MPH_TO_MS, right_blinker=True, steer_angle_deg=-30.0, model_v_x=vx_hwy, model_x=px_hwy,
     ))
     if r_tn.cancel_acc:
       assert i >= 24 and not r_tn.soft_chime and r_tn.reason == "blinker_turn_coast"

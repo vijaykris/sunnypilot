@@ -598,6 +598,10 @@ class SelfdriveD:
       lead = self.sm['radarState'].leadOne if radar_valid else None
       model_valid = self.sm.valid['modelV2']
       model_v2 = self.sm['modelV2'] if model_valid else None
+      user_speed_btn = any(
+        be.pressed and be.type in (ButtonType.accelCruise, ButtonType.decelCruise, ButtonType.setCruise)
+        for be in CS.buttonEvents
+      )
       acc_assist = self.pacifica_acc_assist.update_step(
         enabled=self.enabled,
         is_metric=self.is_metric,
@@ -614,6 +618,7 @@ class SelfdriveD:
         lead_drel=float(lead.dRel) if lead is not None else 999.0,
         model_v_x=model_v2.velocity.x if model_v2 is not None else None,
         model_x=model_v2.position.x if model_v2 is not None else None,
+        user_speed_button=user_speed_btn,
       )
       if acc_assist.cancel_acc:
         self.events.add(EventName.buttonCancel)

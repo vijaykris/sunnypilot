@@ -31,6 +31,8 @@ EV_RAMP_LEAD_MPH = 8         # Keep cluster target <= vEgo + 8 mph while ramping
 EV_RAMP_PULLDOWN_GAP_MPH = 12  # Only pull cluster down if cluster > vEgo + 12 mph (4 mph hysteresis)
 EV_RAMP_STEP_HYST_MPH = 2    # Avoid 1 mph cluster chatter while climbing
 EV_RAMP_FLOOR_MPH = 25       # Never hold below the 25 mph local-road SET floor
+EV_RAMP_LEAD_BLOCK_M = 60.0  # Do not pull dash down while pacing a close lead (keeps dash honest)
+USER_BUTTON_OVERRIDE_S = 3.0 # Release EV ramp / anti-surge immediately when driver taps +/-
 PAC_MIN_ACC_MPH = 20
 
 # --- 2. Lead-Vanished Anti-Surge ---
@@ -45,20 +47,20 @@ ANTI_SURGE_OPEN_ROAD_DV_MS = 3.0  # modelV2 3s speed must be < vEgo + 3 m/s to h
 RED_LIGHT_MIN_V_MS = 20.0 * CV.MPH_TO_MS   # 8.94 m/s
 RED_LIGHT_MAX_V_MS = 56.0 * CV.MPH_TO_MS   # 25.03 m/s (surface streets only, never highway)
 RED_LIGHT_LEAD_CLEAR_M = 65.0
-RED_LIGHT_V5S_MAX_MS = 4.5                 # ~10 mph predicted at t ~ 5.6 s (idx 24)
-RED_LIGHT_VEND_MAX_MS = 2.0                # ~4.5 mph predicted at t = 10 s (idx 32)
-RED_LIGHT_XEND_MAX_M = 75.0                # stopping point within ~75 m
+RED_LIGHT_V7S_MAX_MS = 4.5                 # ~10 mph predicted at t ~ 7.7 s (idx 28)
+RED_LIGHT_VEND_MAX_MS = 1.8                # ~4.0 mph predicted at t = 10 s (idx 32)
 RED_LIGHT_DECEL_DROP_MS = 2.5              # model wants at least 2.5 m/s slower by t ~ 3.2 s (idx 18)
 RED_LIGHT_CONFIRM_S = 0.65
 RED_LIGHT_COOLDOWN_S = 6.0
 
 # --- 4. Turn-Lane / Off-Ramp Blinker Auto-Coast ---
 BLINKER_MIN_V_MS = 15.0 * CV.MPH_TO_MS
-BLINKER_STEER_DEG = 22.0                   # real turn / tight ramp (highway lane change is < 10 deg)
+BLINKER_STEER_MAX_V_MS = 45.0 * CV.MPH_TO_MS  # never fire steer-based cancel on highway ramps > 45 mph
+BLINKER_STEER_DEG = 28.0                      # real turn / tight ramp (highway curve lane change is < 22 deg)
 BLINKER_STEER_CONFIRM_S = 0.25
 BLINKER_DECEL_MAX_V_MS = 52.0 * CV.MPH_TO_MS
-BLINKER_DECEL_DROP_MS = 3.5                # ~8 mph predicted drop by t ~ 3.9 s (idx 20)
-BLINKER_DECEL_V5S_MAX_MS = 12.0            # ~27 mph predicted at t ~ 5.6 s (idx 24)
+BLINKER_DECEL_DROP_MS = 3.5                   # ~8 mph predicted drop by t ~ 3.9 s (idx 20)
+BLINKER_DECEL_V5S_MAX_MS = 12.0               # ~27 mph predicted at t ~ 5.6 s (idx 24)
 BLINKER_DECEL_CONFIRM_S = 0.50
 BLINKER_COOLDOWN_S = 4.0
 
@@ -76,6 +78,7 @@ class PacificaAccAssist:
     self.dt = dt
     # Feature 1 state
     self._ev_ramp_cap_mph: int | None = None
+    self._user_override_s: float = 0.0
     # Feature 2 state
     self._holding_lead_s: float = 0.0
     self._prev_lead_present: bool = False
@@ -92,6 +95,7 @@ class PacificaAccAssist:
 
   def reset(self) -> None:
     self._ev_ramp_cap_mph = None
+    self._user_override_s = 0.0
     self._holding_lead_s = 0.0
     self._prev_lead_present = False
     self._prev_lead_drel = 999.0
@@ -105,14 +109,15 @@ class PacificaAccAssist:
   def _extract_model_profile(
     model_v_x: list[float] | tuple[float, ...] | None,
     model_x: list[float] | tuple[float, ...] | None,
-  ) -> tuple[float, float, float, float, float] | None:
+  ) -> tuple[float, float, float, float, float, float] | None:
     if not model_v_x or not model_x or len(model_v_x) < 33 or len(model_x) < 33:
       return None
-    # ModelConstants.T_IDXS: idx 18 (~3.2s), 20 (~3.9s), 24 (~5.6s), 32 (10.0s)
+    # ModelConstants.T_IDXS: idx 18 (~3.2s), 20 (~3.9s), 24 (~5.6s), 28 (~7.7s), 32 (10.0s)
     return (
       float(model_v_x[18]),
       float(model_v_x[20]),
       float(model_v_x[24]),
+      float(model_v_x[28]),
       float(model_v_x[32]),
       float(model_x[32]),
     )
@@ -135,13 +140,22 @@ class PacificaAccAssist:
     lead_drel: float,
     model_v_x: list[float] | tuple[float, ...] | None,
     model_x: list[float] | tuple[float, ...] | None,
+    user_speed_button: bool = False,
   ) -> AccAssistOutput:
     self._red_light_cooldown_s = max(0.0, self._red_light_cooldown_s - self.dt)
     self._blinker_cooldown_s = max(0.0, self._blinker_cooldown_s - self.dt)
+    self._user_override_s = max(0.0, self._user_override_s - self.dt)
 
     if not enabled or is_metric or brake_pressed or gas_pressed:
       self.reset()
       return AccAssistOutput()
+
+    if user_speed_button:
+      # Driver tapped +/- directly -> immediately release EV ramp / anti-surge so dash responds immediately
+      self._user_override_s = USER_BUTTON_OVERRIDE_S
+      self._ev_ramp_cap_mph = None
+      self._anti_surge_timer_s = 0.0
+      self._anti_surge_cap_mph = None
 
     v_ego_mph = v_ego * CV.MS_TO_MPH
     profile = self._extract_model_profile(model_v_x, model_x)
@@ -151,10 +165,13 @@ class PacificaAccAssist:
     # ------------------------------------------------------------------
     blinking = left_blinker or right_blinker
     if blinking and not standstill and v_ego >= BLINKER_MIN_V_MS and self._blinker_cooldown_s <= 0.0:
-      # Path A: Steering into a real turn in the same direction as the blinker
+      # Path A: Steering into a real turn in the same direction as the blinker (surface streets <= 45 mph)
       turning_into_blinker = (
-        (left_blinker and steer_angle_deg >= BLINKER_STEER_DEG)
-        or (right_blinker and steer_angle_deg <= -BLINKER_STEER_DEG)
+        v_ego <= BLINKER_STEER_MAX_V_MS
+        and (
+          (left_blinker and steer_angle_deg >= BLINKER_STEER_DEG)
+          or (right_blinker and steer_angle_deg <= -BLINKER_STEER_DEG)
+        )
       )
       if turning_into_blinker:
         self._blinker_steer_s += self.dt
@@ -163,7 +180,7 @@ class PacificaAccAssist:
 
       # Path B: Surface-street blinker + Scarab predicts turn deceleration
       if profile is not None and v_ego <= BLINKER_DECEL_MAX_V_MS:
-        _v3s, v4s, v5s, _vend, _xend = profile
+        _v3s, v4s, v5s, _v7s, _vend, _xend = profile
         if v4s < (v_ego - BLINKER_DECEL_DROP_MS) and v5s < BLINKER_DECEL_V5S_MAX_MS:
           self._blinker_decel_s += self.dt
         else:
@@ -183,6 +200,7 @@ class PacificaAccAssist:
     # Feature 3: Red-Light / Stop-Sign Coast-Cancel (surface streets only)
     # ------------------------------------------------------------------
     no_close_lead = (not lead_present) or (lead_drel > RED_LIGHT_LEAD_CLEAR_M)
+    max_stop_dist_m = max(65.0, min(115.0, v_ego * 5.0))
     if (
       profile is not None
       and not standstill
@@ -192,11 +210,11 @@ class PacificaAccAssist:
       and RED_LIGHT_MIN_V_MS <= v_ego <= RED_LIGHT_MAX_V_MS
       and self._red_light_cooldown_s <= 0.0
     ):
-      v3s, _v4s, v5s, vend, xend = profile
+      v3s, _v4s, _v5s, v7s, vend, xend = profile
       stop_predicted = (
-        v5s < RED_LIGHT_V5S_MAX_MS
+        v7s < RED_LIGHT_V7S_MAX_MS
         and vend < RED_LIGHT_VEND_MAX_MS
-        and xend < RED_LIGHT_XEND_MAX_M
+        and xend < max_stop_dist_m
         and v3s < (v_ego - RED_LIGHT_DECEL_DROP_MS)
       )
       if stop_predicted:
@@ -227,12 +245,12 @@ class PacificaAccAssist:
     )
 
     if lead_vanished and profile is not None:
-      v3s, _v4s, v5s, vend, xend = profile
-      if v5s < RED_LIGHT_V5S_MAX_MS and vend < RED_LIGHT_VEND_MAX_MS and xend < RED_LIGHT_XEND_MAX_M and v_ego <= RED_LIGHT_MAX_V_MS:
+      v3s, _v4s, _v5s, v7s, vend, xend = profile
+      if v7s < RED_LIGHT_V7S_MAX_MS and vend < RED_LIGHT_VEND_MAX_MS and xend < max_stop_dist_m and v_ego <= RED_LIGHT_MAX_V_MS:
         self._red_light_cooldown_s = RED_LIGHT_COOLDOWN_S
         self.reset()
         return AccAssistOutput(cancel_acc=True, soft_chime=True, reason="lead_vanished_stop")
-      if v3s < (v_ego + ANTI_SURGE_OPEN_ROAD_DV_MS):
+      if v3s < (v_ego + ANTI_SURGE_OPEN_ROAD_DV_MS) and self._user_override_s <= 0.0:
         self._anti_surge_timer_s = ANTI_SURGE_DURATION_S
         self._anti_surge_cap_mph = max(PAC_MIN_ACC_MPH, int(round(v_ego_mph)))
 
@@ -254,15 +272,16 @@ class PacificaAccAssist:
         self._anti_surge_cap_mph = None
 
     # ------------------------------------------------------------------
-    # Feature 1: EV-Only Smooth Acceleration Ramp (hysteresis-stabilized)
+    # Feature 1: EV-Only Smooth Acceleration Ramp (open-road only, dash-honest)
     # ------------------------------------------------------------------
     ev_cap: int | None = None
-    if v_target_mph > EV_RAMP_FLOOR_MPH:
+    pacing_close_lead = lead_present and lead_drel < EV_RAMP_LEAD_BLOCK_M
+    if self._user_override_s <= 0.0 and not pacing_close_lead and v_target_mph > EV_RAMP_FLOOR_MPH:
       desired_cap = max(EV_RAMP_FLOOR_MPH, int(math.ceil(v_ego_mph + EV_RAMP_LEAD_MPH)))
       if desired_cap >= v_target_mph:
         self._ev_ramp_cap_mph = None
       elif self._ev_ramp_cap_mph is None:
-        # Engage EV ramp when target/cluster sits well above vEgo
+        # Engage EV ramp when accelerating in open air with a large speed gap
         if (v_target_mph - v_ego_mph) > EV_RAMP_PULLDOWN_GAP_MPH or (v_cluster_mph - v_ego_mph) > EV_RAMP_PULLDOWN_GAP_MPH:
           self._ev_ramp_cap_mph = min(v_target_mph, desired_cap)
       else:
