@@ -1,11 +1,14 @@
 from openpilot.cereal import log
 
 from openpilot.system.ui.widgets.scroller import NavScroller
-from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl, BigMultiParamToggle
+from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl, BigMultiParamToggle, BigMultiToggle
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.mici.layouts.settings.initial_cruise_speed import InitialCruiseSpeedButton
+from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import (
+  EV_RAMP_MODES, read_ev_ramp_mode, write_ev_ramp_mode,
+)
 
 PERSONALITY_TO_INT = log.LongitudinalPersonality.schema.enumerants
 
@@ -30,9 +33,20 @@ class DrivingLayoutMici(NavScroller):
                                                    "Disable to use your car's stock driver assistance.")
 
 
+    self._ev_ramp_toggle = BigMultiToggle(
+      "ev ramp mode",
+      list(EV_RAMP_MODES),
+      select_callback=write_ev_ramp_mode,
+      description="Always + Popup: EV ramp on RES, traffic clear, and manual + taps with silent target popup.\n"
+                  "RES + Traffic: EV ramp on RES and traffic clear only; manual + goes straight to dash.\n"
+                  "Off: Disable EV ramp while keeping +5/-1, anti-surge, red-light, and blinker coast.",
+    )
+    self._ev_ramp_toggle.set_value(read_ev_ramp_mode())
+
     self._scroller.add_widgets([
       self._personality_toggle,
       self._initial_cruise_speed,
+      self._ev_ramp_toggle,
       always_on_dm_toggle,
       ldw_toggle,
       enable_openpilot,
@@ -70,6 +84,7 @@ class DrivingLayoutMici(NavScroller):
   def _update_toggles(self):
     ui_state.update_params()
     self._initial_cruise_speed.refresh()
+    self._ev_ramp_toggle.set_value(read_ev_ramp_mode())
 
     if ui_state.CP is not None:
       self._personality_toggle.set_visible(ui_state.has_longitudinal_control)

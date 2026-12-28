@@ -20,6 +20,7 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
+from openpilot.sunnypilot.selfdrive.selfdrived.events_base import Alert, Priority, AlertSize, AlertStatus, VisualAlert, AudibleAlert
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
@@ -186,6 +187,7 @@ class SelfdriveD:
     self.mads = ModularAssistiveDrivingSystem(self)
     self.icbm = IntelligentCruiseButtonManagement(self.CP, self.CP_SP)
     self.pacifica_acc_assist = PacificaAccAssist()
+    self._ev_ramp_popup_target_mph: int | None = None
 
     self.car_events_sp = CarSpecificEventsSP(self.CP, self.CP_SP)
 
@@ -593,6 +595,7 @@ class SelfdriveD:
         self.events.add(EventName.personalityChanged)
 
     speed_cap_mph = None
+    self._ev_ramp_popup_target_mph = None
     if not self.CP.openpilotLongitudinalControl and not self.CP_SP.pcmCruiseSpeed:
       radar_valid = self.sm.valid['radarState']
       lead = self.sm['radarState'].leadOne if radar_valid else None
@@ -625,6 +628,7 @@ class SelfdriveD:
         if acc_assist.soft_chime:
           self.events_sp.add(EventNameSP.e2eChime)
       speed_cap_mph = acc_assist.cluster_speed_cap_mph
+      self._ev_ramp_popup_target_mph = acc_assist.popup_target_mph
 
     self.icbm.run(CS, self.sm['carControl'], self.sm['longitudinalPlanSP'], self.is_metric, speed_cap_mph=speed_cap_mph)
 
@@ -688,6 +692,20 @@ class SelfdriveD:
 
     alerts = self.events.create_alerts(self.state_machine.current_alert_types, callback_args)
     alerts_sp = self.events_sp.create_alerts(self.state_machine.current_alert_types, callback_args)
+    if self._ev_ramp_popup_target_mph is not None:
+      ev_alert = Alert(
+        f"Target: {self._ev_ramp_popup_target_mph} mph",
+        "EV Ramp",
+        AlertStatus.normal,
+        AlertSize.small,
+        Priority.LOW,
+        VisualAlert.none,
+        AudibleAlert.none,
+        1.5,
+      )
+      ev_alert.alert_type = "pacificaEvRamp/permanent"
+      ev_alert.event_type = ET.PERMANENT
+      alerts_sp.append(ev_alert)
 
     self.AM.add_many(self.sm.frame, alerts + alerts_sp)
     self.AM.process_alerts(self.sm.frame, clear_event_types)

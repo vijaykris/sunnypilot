@@ -22,9 +22,41 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_CTRL
+
+EV_RAMP_MODE_PATH = Path("/data/pacifica_ev_ramp_mode")
+EV_RAMP_MODE_ALWAYS_POPUP = "always + popup"
+EV_RAMP_MODE_RES_TRAFFIC = "res + traffic"
+EV_RAMP_MODE_OFF = "off"
+EV_RAMP_MODES = (
+  EV_RAMP_MODE_ALWAYS_POPUP,
+  EV_RAMP_MODE_RES_TRAFFIC,
+  EV_RAMP_MODE_OFF,
+)
+
+
+def read_ev_ramp_mode(path: Path = EV_RAMP_MODE_PATH) -> str:
+  try:
+    val = path.read_text(encoding="utf-8").strip()
+    if val in EV_RAMP_MODES:
+      return val
+  except Exception:
+    pass
+  return EV_RAMP_MODE_ALWAYS_POPUP
+
+
+def write_ev_ramp_mode(mode: str, path: Path = EV_RAMP_MODE_PATH) -> None:
+  if mode not in EV_RAMP_MODES:
+    return
+  try:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(mode + "\n", encoding="utf-8")
+    tmp.replace(path)
+  except Exception:
+    pass
 
 # --- 1. EV-Only Smooth Acceleration Ramp ---
 EV_RAMP_LEAD_MPH = 8         # Keep cluster target <= vEgo + 8 mph while ramping up
@@ -67,16 +99,21 @@ BLINKER_COOLDOWN_S = 4.0
 @dataclass
 class AccAssistOutput:
   cluster_speed_cap_mph: int | None = None
+  popup_target_mph: int | None = None
   cancel_acc: bool = False
   soft_chime: bool = False
   reason: str = ""
 
 
 class PacificaAccAssist:
-  def __init__(self, dt: float = DT_CTRL) -> None:
+  def __init__(self, dt: float = DT_CTRL, mode_path: Path = EV_RAMP_MODE_PATH) -> None:
     self.dt = dt
+    self._mode_path = mode_path
+    self._mode_poll_frames = 0
+    self.ev_ramp_mode: str = read_ev_ramp_mode(self._mode_path)
     # Feature 1 state
     self._ev_ramp_cap_mph: int | None = None
+    self._user_ramp_bypass: bool = False
     # Feature 2 state
     self._holding_lead_s: float = 0.0
     self._prev_lead_present: bool = False
@@ -93,6 +130,7 @@ class PacificaAccAssist:
 
   def reset(self) -> None:
     self._ev_ramp_cap_mph = None
+    self._user_ramp_bypass = False
     self._holding_lead_s = 0.0
     self._prev_lead_present = False
     self._prev_lead_drel = 999.0
@@ -139,6 +177,11 @@ class PacificaAccAssist:
     model_x: list[float] | tuple[float, ...] | None,
     user_speed_button: bool = False,
   ) -> AccAssistOutput:
+    self._mode_poll_frames += 1
+    if self._mode_poll_frames >= int(1.0 / self.dt):
+      self._mode_poll_frames = 0
+      self.ev_ramp_mode = read_ev_ramp_mode(self._mode_path)
+
     self._red_light_cooldown_s = max(0.0, self._red_light_cooldown_s - self.dt)
     self._blinker_cooldown_s = max(0.0, self._blinker_cooldown_s - self.dt)
 
@@ -147,9 +190,13 @@ class PacificaAccAssist:
       return AccAssistOutput()
 
     if user_speed_button:
-      # Driver tapped +/- directly -> release anti-surge hold immediately (EV ramp stays active for smooth climb)
+      # Driver tapped +/- directly -> release anti-surge hold immediately;
+      # in "res + traffic" mode also bypass EV ramp until caught up so dash shows target directly.
       self._anti_surge_timer_s = 0.0
       self._anti_surge_cap_mph = None
+      if self.ev_ramp_mode == EV_RAMP_MODE_RES_TRAFFIC:
+        self._user_ramp_bypass = True
+        self._ev_ramp_cap_mph = None
 
     v_ego_mph = v_ego * CV.MS_TO_MPH
     profile = self._extract_model_profile(model_v_x, model_x)
@@ -270,7 +317,16 @@ class PacificaAccAssist:
     # ------------------------------------------------------------------
     ev_cap: int | None = None
     pacing_close_lead = lead_present and lead_drel < EV_RAMP_LEAD_BLOCK_M
-    if not pacing_close_lead and v_target_mph > EV_RAMP_FLOOR_MPH:
+    if self._user_ramp_bypass and (v_target_mph - v_ego_mph) <= EV_RAMP_LEAD_MPH:
+      self._user_ramp_bypass = False
+
+    ev_ramp_allowed = (
+      self.ev_ramp_mode != EV_RAMP_MODE_OFF
+      and not (self.ev_ramp_mode == EV_RAMP_MODE_RES_TRAFFIC and self._user_ramp_bypass)
+      and not pacing_close_lead
+      and v_target_mph > EV_RAMP_FLOOR_MPH
+    )
+    if ev_ramp_allowed:
       desired_cap = max(EV_RAMP_FLOOR_MPH, int(math.ceil(v_ego_mph + EV_RAMP_LEAD_MPH)))
       if desired_cap >= v_target_mph:
         self._ev_ramp_cap_mph = None
@@ -295,4 +351,15 @@ class PacificaAccAssist:
     reason = "anti_surge" if (self._anti_surge_cap_mph is not None and final_cap == self._anti_surge_cap_mph) else (
       "ev_ramp" if final_cap is not None else ""
     )
-    return AccAssistOutput(cluster_speed_cap_mph=final_cap, cancel_acc=False, soft_chime=False, reason=reason)
+    popup_target = (
+      v_target_mph
+      if (self.ev_ramp_mode == EV_RAMP_MODE_ALWAYS_POPUP and reason == "ev_ramp" and final_cap is not None and final_cap < v_target_mph)
+      else None
+    )
+    return AccAssistOutput(
+      cluster_speed_cap_mph=final_cap,
+      popup_target_mph=popup_target,
+      cancel_acc=False,
+      soft_chime=False,
+      reason=reason,
+    )
