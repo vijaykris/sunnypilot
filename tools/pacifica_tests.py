@@ -888,6 +888,144 @@ def test_acc_five_mph_snap_and_increments(env):
   assert to_mph(h_off) == 41, f"Disabled custom increments should stay 41, got {to_mph(h_off)}"
 
 
+def test_pacifica_acc_assist(env):
+  mod = _load_module(
+    "openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_acc_assist.py",
+  )
+
+  def mk_model(v3s, v4s, v5s, vend, xend):
+    vx = [v3s] * 33
+    vx[18] = v3s
+    vx[20] = v4s
+    vx[24] = v5s
+    vx[32] = vend
+    px = [xend] * 33
+    px[32] = xend
+    return vx, px
+
+  def base_kw(**over):
+    vx, px = mk_model(20.0, 20.0, 20.0, 20.0, 150.0)
+    kw = dict(
+      enabled=True, is_metric=False, v_ego=40.0 * MPH_TO_MS,
+      v_target_mph=45, v_cluster_mph=45, gas_pressed=False, brake_pressed=False,
+      standstill=False, left_blinker=False, right_blinker=False, steer_angle_deg=0.0,
+      lead_present=False, lead_drel=999.0, model_v_x=vx, model_x=px,
+    )
+    kw.update(over)
+    return kw
+
+  # 1. EV-Only Smooth Ramp: SET 2->25 and 41->45 are NOT held back; RES 20->55 ramps cleanly
+  a = mod.PacificaAccAssist(dt=0.01)
+  r_25 = a.update_step(**base_kw(v_ego=2.0 * MPH_TO_MS, v_target_mph=25, v_cluster_mph=20))
+  assert r_25.cluster_speed_cap_mph is None and not r_25.cancel_acc
+  r_45 = a.update_step(**base_kw(v_ego=41.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=41))
+  assert r_45.cluster_speed_cap_mph is None
+  r_res = a.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55))
+  assert r_res.cluster_speed_cap_mph == 28 and r_res.reason == "ev_ramp", f"Got {r_res}"
+  # Climbs smoothly as vEgo rises and clears cap once within 8 mph of 55
+  r_mid = a.update_step(**base_kw(v_ego=35.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=35))
+  assert r_mid.cluster_speed_cap_mph == 43
+  r_top = a.update_step(**base_kw(v_ego=48.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=48))
+  assert r_top.cluster_speed_cap_mph is None
+
+  # 2. Lead-Vanished Anti-Surge: follow slow 30 mph lead (target 50) -> lead vanishes with slow road ahead
+  a2 = mod.PacificaAccAssist(dt=0.01)
+  vx_hold, px_hold = mk_model(30.0 * MPH_TO_MS, 30.0 * MPH_TO_MS, 28.0 * MPH_TO_MS, 25.0 * MPH_TO_MS, 100.0)
+  for _ in range(110):  # 1.1 s following lead at 20 m
+    a2.update_step(**base_kw(
+      v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=38,
+      lead_present=True, lead_drel=20.0, model_v_x=vx_hold, model_x=px_hold,
+    ))
+  r_surge = a2.update_step(**base_kw(
+    v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=38,
+    lead_present=False, lead_drel=999.0, model_v_x=vx_hold, model_x=px_hold,
+  ))
+  assert r_surge.cluster_speed_cap_mph == 30 and r_surge.reason == "anti_surge", f"Got {r_surge}"
+  # Open road releases anti-surge
+  vx_open, px_open = mk_model(45.0 * MPH_TO_MS, 48.0 * MPH_TO_MS, 50.0 * MPH_TO_MS, 50.0 * MPH_TO_MS, 180.0)
+  r_open = a2.update_step(**base_kw(
+    v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=30,
+    lead_present=False, lead_drel=999.0, model_v_x=vx_open, model_x=px_open,
+  ))
+  assert r_open.reason != "anti_surge"
+
+  # Lead vanishes right into a red light -> immediate cancel + soft chime
+  a2b = mod.PacificaAccAssist(dt=0.01)
+  vx_stop, px_stop = mk_model(10.0, 6.0, 2.0, 0.0, 50.0)
+  for _ in range(110):
+    a2b.update_step(**base_kw(
+      v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=38,
+      lead_present=True, lead_drel=20.0, model_v_x=vx_stop, model_x=px_stop,
+    ))
+  r_lstop = a2b.update_step(**base_kw(
+    v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=38,
+    lead_present=False, lead_drel=999.0, model_v_x=vx_stop, model_x=px_stop,
+  ))
+  assert r_lstop.cancel_acc and r_lstop.soft_chime and r_lstop.reason == "lead_vanished_stop"
+
+  # 3. Red-Light / Stop-Sign Coast-Cancel (surface streets only, never highway > 56 mph)
+  a3 = mod.PacificaAccAssist(dt=0.01)
+  # Highway 62 mph -> MUST NOT fire even if model sees stop
+  for _ in range(100):
+    r_hw = a3.update_step(**base_kw(v_ego=62.0 * MPH_TO_MS, v_target_mph=65, v_cluster_mph=65, model_v_x=vx_stop, model_x=px_stop))
+    assert not r_hw.cancel_acc, "Red-light coast must NEVER fire on highway > 56 mph"
+  # Surface 40 mph with gas pressed -> MUST NOT fire
+  for _ in range(100):
+    r_gas = a3.update_step(**base_kw(v_ego=40.0 * MPH_TO_MS, gas_pressed=True, model_v_x=vx_stop, model_x=px_stop))
+    assert not r_gas.cancel_acc
+  # Surface 40 mph, no lead, foot off gas -> fires cleanly at 0.65 s (65 frames)
+  fired = False
+  for i in range(70):
+    r_rl = a3.update_step(**base_kw(v_ego=40.0 * MPH_TO_MS, model_v_x=vx_stop, model_x=px_stop))
+    if r_rl.cancel_acc:
+      assert i >= 64 and r_rl.soft_chime and r_rl.reason == "red_light_coast"
+      fired = True
+      break
+  assert fired, "Red-light coast did not fire at 0.65 s"
+
+  # 4. Turn-Lane / Off-Ramp Blinker Auto-Coast (never fires on straight highway lane change)
+  a4 = mod.PacificaAccAssist(dt=0.01)
+  vx_hwy, px_hwy = mk_model(65.0 * MPH_TO_MS, 65.0 * MPH_TO_MS, 65.0 * MPH_TO_MS, 65.0 * MPH_TO_MS, 180.0)
+  for _ in range(100):
+    r_lc = a4.update_step(**base_kw(
+      v_ego=65.0 * MPH_TO_MS, right_blinker=True, steer_angle_deg=-6.0, model_v_x=vx_hwy, model_x=px_hwy,
+    ))
+    assert not r_lc.cancel_acc, "Must NOT cancel on straight highway lane change"
+  # Turning into right blinker (-25 deg) -> silent cancel at 0.25 s
+  fired_turn = False
+  for i in range(35):
+    r_tn = a4.update_step(**base_kw(
+      v_ego=35.0 * MPH_TO_MS, right_blinker=True, steer_angle_deg=-25.0, model_v_x=vx_hwy, model_x=px_hwy,
+    ))
+    if r_tn.cancel_acc:
+      assert i >= 24 and not r_tn.soft_chime and r_tn.reason == "blinker_turn_coast"
+      fired_turn = True
+      break
+  assert fired_turn, "Blinker turn auto-coast did not fire"
+
+  # Surface-street blinker + Scarab decelerating for turn -> silent cancel at 0.50 s
+  a4b = mod.PacificaAccAssist(dt=0.01)
+  vx_tdec, px_tdec = mk_model(16.0, 12.0, 9.0, 8.0, 80.0)
+  fired_tdec = False
+  for i in range(60):
+    r_td = a4b.update_step(**base_kw(
+      v_ego=42.0 * MPH_TO_MS, left_blinker=True, steer_angle_deg=2.0, model_v_x=vx_tdec, model_x=px_tdec,
+    ))
+    if r_td.cancel_acc:
+      assert i >= 49 and not r_td.soft_chime and r_td.reason == "blinker_turn_coast"
+      fired_tdec = True
+      break
+  assert fired_tdec, "Blinker decel auto-coast did not fire"
+
+  # Semantic integration guards
+  sd_src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text()
+  icbm_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/controller.py").read_text()
+  assert "self.pacifica_acc_assist = PacificaAccAssist()" in sd_src
+  assert "speed_cap_mph=speed_cap_mph" in sd_src
+  assert "speed_cap_mph: int | None = None" in icbm_src
+
+
 def test_ondevice_chassis_health_fft():
   import math
   ch = _load_module("pacifica_chassis_health_mod", REPO_ROOT / "tools/pacifica_chassis_health.py")
@@ -911,6 +1049,7 @@ def main():
     lambda _env: test_vision_stopped_car_guard(),
     test_vdot_speed_limit_overrides,
     test_acc_five_mph_snap_and_increments,
+    test_pacifica_acc_assist,
     lambda _env: test_ondevice_chassis_health_fft(),
   ]
   for fn in tests:

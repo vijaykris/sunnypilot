@@ -11,6 +11,7 @@ from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient
 
 
+from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper, DT_CTRL
 from openpilot.common.swaglog import cloudlog
@@ -30,6 +31,7 @@ from openpilot.sunnypilot.mads.mads import ModularAssistiveDrivingSystem
 from openpilot.sunnypilot import get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
+from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import PacificaAccAssist
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
@@ -45,6 +47,7 @@ PandaType = log.PandaState.PandaType
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 EventName = log.OnroadEvent.EventName
+EventNameSP = custom.OnroadEventSP.EventName
 ButtonType = car.CarState.ButtonEvent.Type
 SafetyModel = car.CarParams.SafetyModel
 AlertLevel = log.DriverMonitoringState.AlertLevel
@@ -182,6 +185,7 @@ class SelfdriveD:
 
     self.mads = ModularAssistiveDrivingSystem(self)
     self.icbm = IntelligentCruiseButtonManagement(self.CP, self.CP_SP)
+    self.pacifica_acc_assist = PacificaAccAssist()
 
     self.car_events_sp = CarSpecificEventsSP(self.CP, self.CP_SP)
 
@@ -588,7 +592,36 @@ class SelfdriveD:
         self.params.put('LongitudinalPersonality', self.personality)
         self.events.add(EventName.personalityChanged)
 
-    self.icbm.run(CS, self.sm['carControl'], self.sm['longitudinalPlanSP'], self.is_metric)
+    speed_cap_mph = None
+    if not self.CP.openpilotLongitudinalControl and not self.CP_SP.pcmCruiseSpeed:
+      radar_valid = self.sm.valid['radarState']
+      lead = self.sm['radarState'].leadOne if radar_valid else None
+      model_valid = self.sm.valid['modelV2']
+      model_v2 = self.sm['modelV2'] if model_valid else None
+      acc_assist = self.pacifica_acc_assist.update_step(
+        enabled=self.enabled,
+        is_metric=self.is_metric,
+        v_ego=CS.vEgo,
+        v_target_mph=round(self.sm['longitudinalPlanSP'].vTarget * CV.MS_TO_MPH),
+        v_cluster_mph=round(CS.cruiseState.speedCluster * CV.MS_TO_MPH),
+        gas_pressed=CS.gasPressed,
+        brake_pressed=CS.brakePressed,
+        standstill=CS.cruiseState.standstill,
+        left_blinker=CS.leftBlinker,
+        right_blinker=CS.rightBlinker,
+        steer_angle_deg=CS.steeringAngleDeg,
+        lead_present=bool(lead.present) if lead is not None else False,
+        lead_drel=float(lead.dRel) if lead is not None else 999.0,
+        model_v_x=model_v2.velocity.x if model_v2 is not None else None,
+        model_x=model_v2.position.x if model_v2 is not None else None,
+      )
+      if acc_assist.cancel_acc:
+        self.events.add(EventName.buttonCancel)
+        if acc_assist.soft_chime:
+          self.events_sp.add(EventNameSP.e2eChime)
+      speed_cap_mph = acc_assist.cluster_speed_cap_mph
+
+    self.icbm.run(CS, self.sm['carControl'], self.sm['longitudinalPlanSP'], self.is_metric, speed_cap_mph=speed_cap_mph)
 
   def data_sample(self):
     _car_state = messaging.recv_one(self.car_state_sock)
