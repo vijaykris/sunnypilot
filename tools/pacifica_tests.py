@@ -23,7 +23,9 @@ MS_TO_KPH = 3.6
 def _install_stubs():
   """Install lightweight stubs for cereal/openpilot/opendbc C extensions."""
   class _Enum(enum.IntEnum):
-    pass
+    @property
+    def raw(self):
+      return self
 
   class AssistState(_Enum):
     disabled = 0
@@ -47,6 +49,8 @@ def _install_stubs():
     decelCruise = 2
     resumeCruise = 3
     setCruise = 4
+    cancel = 5
+    mainCruise = 6
 
   class EventName(_Enum):
     belowSteerSpeed = 1
@@ -104,6 +108,9 @@ def _install_stubs():
         "SpeedLimitPolicy": int(Policy.map_data_priority),
         "SpeedLimitOffsetType": int(OffsetType.percentage),
         "SpeedLimitValueOffset": 10,
+        "CustomAccIncrementsEnabled": True,
+        "CustomAccShortPressIncrement": 5,
+        "CustomAccLongPressIncrement": 5,
       }
 
     def get_bool(self, k):
@@ -194,6 +201,8 @@ def _install_stubs():
     "openpilot.selfdrive.modeld",
     "openpilot.sunnypilot",
     "openpilot.sunnypilot.selfdrive",
+    "openpilot.sunnypilot.selfdrive.car",
+    "openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management",
     "openpilot.sunnypilot.selfdrive.selfdrived",
     "openpilot.sunnypilot.selfdrive.controls",
     "openpilot.sunnypilot.selfdrive.controls.lib",
@@ -209,6 +218,7 @@ def _install_stubs():
   sys.modules["openpilot.common.constants"] = types.SimpleNamespace(
     CV=types.SimpleNamespace(
       MPH_TO_MS=MPH_TO_MS, MS_TO_MPH=MS_TO_MPH, KPH_TO_MS=KPH_TO_MS, MS_TO_KPH=MS_TO_KPH,
+      MPH_TO_KPH=MPH_TO_MS * MS_TO_KPH,
     )
   )
   sys.modules["openpilot.common.realtime"] = types.SimpleNamespace(DT_MDL=0.05, DT_CTRL=0.01)
@@ -263,6 +273,9 @@ def _install_stubs():
   sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.helpers"] = types.SimpleNamespace(
     compare_cluster_target=compare_cluster_target,
     set_speed_limit_assist_availability=lambda *a, **k: None,
+  )
+  sys.modules["openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers"] = types.SimpleNamespace(
+    get_minimum_set_speed=lambda is_metric: 30 if is_metric else 20,
   )
 
   return types.SimpleNamespace(
@@ -737,115 +750,127 @@ def test_vdot_speed_limit_overrides(env):
   assert tt.parse_tomtom_response(tt_non_la, query_lat=35.75000, query_lon=-78.65000, osm_road_name="US 58", osm_mph=0.0, v_ego_ms=v_55) is None
 
 
-def test_self_learning_curve_memory(env):
-  import tempfile
-  cm_mod = _load_module(
-    "curve_memory_mod",
-    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/curve_memory.py",
+def test_acc_five_mph_snap_and_increments(env):
+  # Verify custom curve memory was cleanly removed
+  assert not (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/curve_memory.py").exists()
+  lp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py").read_text()
+  assert "CurveMemoryController" not in lp_src
+
+  # Ensure real speed_limit_assist ACTIVE_STATES is registered for cruise_ext import
+  if "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist" not in sys.modules:
+    sla_mod = _load_module(
+      "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist",
+      REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py",
+    )
+    sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist"] = sla_mod
+
+  cruise_ext = _load_module(
+    "openpilot.sunnypilot.selfdrive.car.cruise_ext",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/car/cruise_ext.py",
+  )
+  sys.modules["openpilot.sunnypilot.selfdrive.car.cruise_ext"] = cruise_ext
+  cruise_mod = _load_module(
+    "openpilot.selfdrive.car.cruise",
+    REPO_ROOT / "openpilot/selfdrive/car/cruise.py",
   )
 
-  with tempfile.TemporaryDirectory() as td:
-    store = Path(td) / "curve_memory.json"
-    cm = cm_mod.CurveMemoryController(storage_path=store)
+  CP = types.SimpleNamespace(pcmCruise=True)
+  CP_SP = types.SimpleNamespace(pcmCruiseSpeed=False)
+  BT = env.ButtonType
 
-    # Approach a sharp highway ramp heading East (90 deg) at 55 mph (~24.59 m/s)
-    v_55 = 55.0 * MPH_TO_MS
-    base_lat = 36.85000
-    base_lon = -76.25000
-    cos_lat = 0.8002  # cos(36.85 deg)
-    # 150 m approach in 120 frames (1.25 m/frame @ 20 Hz = 25 m/s)
-    for i in range(120):
-      lon = base_lon + (i * 1.25) / (111320.0 * cos_lat)
-      cm.update_step(
-        lat=base_lat, lon=lon, heading=90.0, gps_valid=True,
-        v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=False,
-        lat_active=True, steering_pressed=False, act_torque=0.40,
-        desired_curv=0.0005, actual_curv=0.0005,
-      )
-    assert len(cm.curves) == 0, "Should not learn on non-saturated approach"
-
-    # Now saturate EPS torque (>= 0.94) while undershooting curve for 0.65 s (13 frames @ 20 Hz)
-    apex_start_lon = base_lon + (120 * 1.25) / (111320.0 * cos_lat)
-    for i in range(13):
-      lon = apex_start_lon + (i * 1.25) / (111320.0 * cos_lat)
-      cm.update_step(
-        lat=base_lat, lon=lon, heading=90.0, gps_valid=True,
-        v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=False,
-        lat_active=True, steering_pressed=False, act_torque=0.97,
-        desired_curv=0.0030, actual_curv=0.0018,
-      )
-    assert len(cm.curves) == 1, f"Expected 1 learned curve, got {len(cm.curves)}"
-    learned = cm.curves[0]
-    # Target should be ~50 mph (55 - 5 mph) and entry should be ~130 m upstream of apex!
-    assert abs(learned["target_ms"] * MS_TO_MPH - 50.0) < 0.2
-    entry_dist_from_apex = cm_mod._dist_m(learned["lat"], learned["lon"], base_lat, apex_start_lon)
-    assert 100.0 <= entry_dist_from_apex <= 165.0, f"Upstream entry dist unexpected: {entry_dist_from_apex:.1f} m"
-
-    # Persist & reload into a fresh controller instance
-    cm._save_if_due(force=True)
-    assert store.exists()
-    cm2 = cm_mod.CurveMemoryController(storage_path=store)
-    assert len(cm2.curves) == 1
-
-    # Recall on matching heading (90 deg) at 55 mph -> trims to 50 mph
-    tgt = cm2.update_step(
-      lat=learned["lat"], lon=learned["lon"], heading=95.0, gps_valid=True,
-      v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=False,
-      lat_active=True, steering_pressed=False, act_torque=0.50,
-      desired_curv=0.0010, actual_curv=0.0010,
+  def make_cs(speed_mph, v_ego_mph=None, events=(), gas=False, available=True):
+    v_set = speed_mph * MPH_TO_MS
+    v_ego = (speed_mph if v_ego_mph is None else v_ego_mph) * MPH_TO_MS
+    return types.SimpleNamespace(
+      cruiseState=types.SimpleNamespace(available=available, speed=v_set, speedCluster=v_set, standstill=False),
+      buttonEvents=[types.SimpleNamespace(type=t, pressed=p) for t, p in events],
+      gasPressed=gas,
+      vEgo=v_ego,
     )
-    assert cm2.active and abs(tgt * MS_TO_MPH - 50.0) < 0.2
 
-    # Safety cap: if cruise is 65 mph, NEVER trim more than -7 mph (must be >= 58 mph, not 50 mph!)
-    v_65 = 65.0 * MPH_TO_MS
-    tgt_cap = cm2.update_step(
-      lat=learned["lat"], lon=learned["lon"], heading=90.0, gps_valid=True,
-      v_ego=v_65, v_cruise=v_65, long_enabled=True, long_override=False,
-      lat_active=True, steering_pressed=False, act_torque=0.50,
-      desired_curv=0.0010, actual_curv=0.0010,
-    )
-    assert abs(tgt_cap * MS_TO_MPH - 58.0) < 0.2, f"Expected -7 mph cap (58 mph), got {tgt_cap * MS_TO_MPH:.1f}"
+  def to_mph(h):
+    return round(h.v_cruise_kph * KPH_TO_MS * MS_TO_MPH)
 
-    # Gas override -> instant full cruise speed (no trim)
-    tgt_gas = cm2.update_step(
-      lat=learned["lat"], lon=learned["lon"], heading=90.0, gps_valid=True,
-      v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=True,
-      lat_active=True, steering_pressed=False, act_torque=0.50,
-      desired_curv=0.0010, actual_curv=0.0010,
-    )
-    assert not cm2.active and abs(tgt_gas - v_55) < 1e-6
+  # 1. SET ceil-to-5 with 25 mph floor across all representative speeds (including 2 mph & 20 mph)
+  for raw_mph, expected_mph in [
+    (2, 25), (20, 25), (24, 25), (25, 25), (26, 30),
+    (40, 40), (41, 45), (44, 45), (45, 45), (46, 50), (53, 55), (54, 55), (89, 90),
+  ]:
+    h = cruise_mod.VCruiseHelper(CP, CP_SP)
+    h.update_v_cruise(make_cs(0), enabled=False, is_metric=False)
+    # Press SET- while PCM latches raw_mph
+    h.update_v_cruise(make_cs(raw_mph, events=[(BT.decelCruise, True)]), enabled=True, is_metric=False)
+    # Release SET-
+    h.update_v_cruise(make_cs(raw_mph, events=[(BT.decelCruise, False)]), enabled=True, is_metric=False)
+    # Next frame: ICBM engagement active -> must snap UP to multiple of 5 (min 25 mph)
+    h.update_v_cruise(make_cs(raw_mph), enabled=True, is_metric=False)
+    assert to_mph(h) == expected_mph, f"SET at {raw_mph} mph: expected {expected_mph}, got {to_mph(h)}"
 
-    # Opposite heading (270 deg) -> no trim
-    tgt_opp = cm2.update_step(
-      lat=learned["lat"], lon=learned["lon"], heading=270.0, gps_valid=True,
-      v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=False,
-      lat_active=True, steering_pressed=False, act_torque=0.50,
-      desired_curv=0.0010, actual_curv=0.0010,
-    )
-    assert not cm2.active and abs(tgt_opp - v_55) < 1e-6
+  # 2. Exact +5 short-press up to 90, -1 short-press fine control, and +5 snap-back from non-5
+  h = cruise_mod.VCruiseHelper(CP, CP_SP)
+  h.update_v_cruise(make_cs(0), enabled=False, is_metric=False)
+  h.update_v_cruise(make_cs(41, events=[(BT.decelCruise, True)]), enabled=True, is_metric=False)
+  h.update_v_cruise(make_cs(41, events=[(BT.decelCruise, False)]), enabled=True, is_metric=False)
+  h.update_v_cruise(make_cs(41), enabled=True, is_metric=False)
+  assert to_mph(h) == 45
 
-    # Two clean passes (< 72% peak torque) relax target upward by +1 mph (50 -> 51 mph)
-    # Note: first pass already ended when heading flipped to 270 deg above (peak 0.50 -> clean_passes == 1)
-    assert cm2.curves[0]["clean_passes"] == 1
-    cm2.update_step(
-      lat=learned["lat"], lon=learned["lon"], heading=90.0, gps_valid=True,
-      v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=False,
-      lat_active=True, steering_pressed=False, act_torque=0.55,
-      desired_curv=0.0010, actual_curv=0.0010,
-    )
-    # Exit zone far away to finish 2nd clean pass
-    cm2.update_step(
-      lat=learned["lat"] + 0.05, lon=learned["lon"], heading=90.0, gps_valid=True,
-      v_ego=v_55, v_cruise=v_55, long_enabled=True, long_override=False,
-      lat_active=True, steering_pressed=False, act_torque=0.20,
-      desired_curv=0.0, actual_curv=0.0,
-    )
-    assert abs(cm2.curves[0]["target_ms"] * MS_TO_MPH - 51.0) < 0.25, "Expected +1 mph relaxation after 2 clean passes"
+  def tap(btn):
+    h.update_v_cruise(make_cs(to_mph(h), events=[(btn, True)]), enabled=True, is_metric=False)
+    h.update_v_cruise(make_cs(to_mph(h), events=[(btn, False)]), enabled=True, is_metric=False)
 
-  # Semantic guard: longitudinal_planner.py integrates CurveMemoryController
-  lp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py").read_text()
-  assert "self.curve_memory = CurveMemoryController()" in lp_src
-  assert "curve_mem_v_target = self.curve_memory.update(" in lp_src
+  def hold(btn):
+    h.update_v_cruise(make_cs(to_mph(h), events=[(btn, True)]), enabled=True, is_metric=False)
+    for _ in range(50):
+      h.update_v_cruise(make_cs(to_mph(h)), enabled=True, is_metric=False)
+    h.update_v_cruise(make_cs(to_mph(h), events=[(btn, False)]), enabled=True, is_metric=False)
+
+  for exp in range(50, 95, 5):
+    tap(BT.accelCruise)
+    assert to_mph(h) == exp, f"+5 tap expected {exp}, got {to_mph(h)}"
+
+  # Short-press - steps by exact -1 mph (90 -> 89 -> 88), then + snaps back to 90
+  tap(BT.decelCruise)
+  assert to_mph(h) == 89, f"-1 tap expected 89, got {to_mph(h)}"
+  tap(BT.decelCruise)
+  assert to_mph(h) == 88, f"-1 tap expected 88, got {to_mph(h)}"
+  tap(BT.accelCruise)
+  assert to_mph(h) == 90, f"+5 snap from 88 expected 90, got {to_mph(h)}"
+
+  # Long-press - drops by -5 mph from 90 -> 85, and from 83 snaps down to 80
+  hold(BT.decelCruise)
+  assert to_mph(h) == 85, f"Long-press -5 from 90 expected 85, got {to_mph(h)}"
+  tap(BT.decelCruise)  # 84
+  tap(BT.decelCruise)  # 83
+  assert to_mph(h) == 83
+  hold(BT.decelCruise)
+  assert to_mph(h) == 80, f"Long-press -5 from 83 expected 80, got {to_mph(h)}"
+
+  # Walk down to 20 mph floor via long-press -, verify 20 mph floor on both short & long -
+  for exp in range(75, 15, -5):
+    hold(BT.decelCruise)
+    assert to_mph(h) == exp, f"Long-press -5 expected {exp}, got {to_mph(h)}"
+  tap(BT.decelCruise)
+  assert to_mph(h) == 20, f"Short-press - floor expected 20, got {to_mph(h)}"
+  hold(BT.decelCruise)
+  assert to_mph(h) == 20, f"Long-press - floor expected 20, got {to_mph(h)}"
+
+  # 3. Long-press +5 (20 -> 25 -> 30)
+  hold(BT.accelCruise)
+  assert to_mph(h) == 25, f"Long-press +5 expected 25, got {to_mph(h)}"
+
+  # 4. Gas-pressed SET- at 52 mph rounds UP to 55 mph; at 18 mph rounds UP to 25 mph
+  h.update_v_cruise(make_cs(25, v_ego_mph=52, events=[(BT.decelCruise, True)], gas=True), enabled=True, is_metric=False)
+  h.update_v_cruise(make_cs(25, v_ego_mph=52, events=[(BT.decelCruise, False)], gas=True), enabled=True, is_metric=False)
+  assert to_mph(h) == 55, f"Gas-pressed SET- at 52 mph expected 55, got {to_mph(h)}"
+
+  # 5. Disabled CustomAccIncrementsEnabled preserves stock PCM speed (no snap)
+  h_off = cruise_mod.VCruiseHelper(CP, CP_SP)
+  h_off.custom_acc_enabled = False
+  h_off.update_v_cruise(make_cs(0), enabled=False, is_metric=False)
+  h_off.update_v_cruise(make_cs(41, events=[(BT.decelCruise, True)]), enabled=True, is_metric=False)
+  h_off.update_v_cruise(make_cs(41, events=[(BT.decelCruise, False)]), enabled=True, is_metric=False)
+  h_off.update_v_cruise(make_cs(41), enabled=True, is_metric=False)
+  assert to_mph(h_off) == 41, f"Disabled custom increments should stay 41, got {to_mph(h_off)}"
 
 
 def test_ondevice_chassis_health_fft():
@@ -870,7 +895,7 @@ def main():
     lambda _env: test_exceptional_only_alerts(),
     lambda _env: test_vision_stopped_car_guard(),
     test_vdot_speed_limit_overrides,
-    test_self_learning_curve_memory,
+    test_acc_five_mph_snap_and_increments,
     lambda _env: test_ondevice_chassis_health_fft(),
   ]
   for fn in tests:
