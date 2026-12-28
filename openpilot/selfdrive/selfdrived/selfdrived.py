@@ -544,7 +544,7 @@ class SelfdriveD:
     ):
       lead = self.sm['radarState'].leadOne
       if (
-        lead.status
+        lead.present
         and lead.modelProb >= 0.75
         and abs(lead.yRel) < 1.3
         and abs(lead.vLead) < 2.0

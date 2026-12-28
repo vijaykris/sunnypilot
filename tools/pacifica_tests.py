@@ -138,8 +138,9 @@ def _install_stubs():
     def clear(self):
       self.names.clear()
 
-  # cereal
+  # cereal (+ openpilot.cereal aliases for openpilot 1.0 layout)
   cereal = types.ModuleType("cereal")
+  cereal.__path__ = []
   cereal.messaging = types.SimpleNamespace(SubMaster=object)
   cereal.log = types.SimpleNamespace(OnroadEvent=types.SimpleNamespace(EventName=EventName))
   cereal.custom = types.SimpleNamespace(
@@ -153,18 +154,27 @@ def _install_stubs():
     CarParams=object,
     CarState=types.SimpleNamespace(ButtonEvent=types.SimpleNamespace(Type=ButtonType)),
   )
-  sys.modules["cereal"] = cereal
-  sys.modules["cereal.messaging"] = cereal.messaging
+  for prefix in ("cereal", "openpilot.cereal"):
+    sys.modules[prefix] = cereal
+    sys.modules[f"{prefix}.messaging"] = cereal.messaging
+    sys.modules[f"{prefix}.log"] = cereal.log
+    sys.modules[f"{prefix}.custom"] = cereal.custom
+    sys.modules[f"{prefix}.car"] = cereal.car
 
   # opendbc
   opendbc = types.ModuleType("opendbc")
+  opendbc.__path__ = []
   opendbc_car = types.ModuleType("opendbc.car")
+  opendbc_car.__path__ = []
   opendbc_car.structs = types.SimpleNamespace(
+    car=cereal.car,
     CarParams=object,
     CarParamsSP=object,
     CarState=types.SimpleNamespace(GearShifter=GearShifter),
   )
+  sys.modules["opendbc.car.structs"] = opendbc_car.structs
   opendbc_chrysler = types.ModuleType("opendbc.car.chrysler")
+  opendbc_chrysler.__path__ = []
   opendbc_chrysler_values = types.ModuleType("opendbc.car.chrysler.values")
   opendbc_chrysler_values.ChryslerFlags = ChryslerFlags
   opendbc_chrysler_values.RAM_DT = frozenset({"RAM_1500_5TH_GEN"})
@@ -189,7 +199,10 @@ def _install_stubs():
     "openpilot.sunnypilot.selfdrive.controls.lib",
     "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit",
   ):
-    sys.modules[name] = types.ModuleType(name)
+    m = types.ModuleType(name)
+    m.__path__ = []
+    sys.modules[name] = m
+  sys.modules["openpilot"].cereal = cereal
 
   sys.modules["openpilot.common.params"] = types.SimpleNamespace(Params=FakeParams)
   sys.modules["openpilot.common.gps"] = types.SimpleNamespace(get_gps_location_service=lambda p: "gpsLocationExternal")
@@ -211,17 +224,17 @@ def _install_stubs():
   # Load real speed_limit/__init__.py and vdot_overrides.py
   sl_init = _load_module(
     "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit",
-    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/__init__.py",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/__init__.py",
   )
   sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit"] = sl_init
   vdot_mod = _load_module(
     "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides",
-    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/vdot_overrides.py",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/vdot_overrides.py",
   )
   sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides"] = vdot_mod
   vdot_sw_mod = _load_module(
     "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_statewide",
-    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/vdot_statewide.py",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/vdot_statewide.py",
   )
   # Disable live network refresh during offline unit tests
   vdot_sw_mod._GLOBAL_INDEX = vdot_sw_mod.StatewideVDOTIndex(
@@ -230,7 +243,7 @@ def _install_stubs():
   sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_statewide"] = vdot_sw_mod
   tt_mod = _load_module(
     "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.tomtom_speed_limit",
-    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/tomtom_speed_limit.py",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tomtom_speed_limit.py",
   )
   tt_mod._GLOBAL_CLIENT = tt_mod.TomTomSpeedLimitClient(
     key_path=Path("/tmp/nonexistent_tomtom_key"), enabled=False
@@ -277,7 +290,7 @@ def _load_module(name: str, path: Path):
 def test_stale_speed_limit_expiration(env):
   mod = _load_module(
     "speed_limit_resolver_mod",
-    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py",
   )
   assert env.sl_init.LIMIT_MAX_LAST_AGE == 30.0
   res = mod.SpeedLimitResolver()
@@ -299,7 +312,7 @@ def test_stale_speed_limit_expiration(env):
 def test_chrysler_min_steer_hysteresis(env):
   mod = _load_module(
     "car_specific_mod",
-    REPO_ROOT / "sunnypilot/selfdrive/car/car_specific.py",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/car/car_specific.py",
   )
   cp_pacifica = types.SimpleNamespace(
     brand="chrysler",
@@ -351,14 +364,14 @@ def test_chrysler_min_steer_hysteresis(env):
     assert not ev.has(env.EventName.belowSteerSpeed), f"belowSteerSpeed leaked at v={v_test}"
 
   # Semantic guard: controlsd.py still calls is_below_min_steer_speed(CS)
-  controlsd_src = (REPO_ROOT / "selfdrive/controls/controlsd.py").read_text()
+  controlsd_src = (REPO_ROOT / "openpilot/selfdrive/controls/controlsd.py").read_text()
   assert "self.is_below_min_steer_speed(CS)" in controlsd_src, "controlsd.py lost hysteresis hook"
 
 
 def test_highway_only_sla(env):
   mod = _load_module(
     "speed_limit_assist_mod",
-    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py",
   )
   AssistState = env.AssistState
   ButtonType = env.ButtonType
@@ -461,7 +474,7 @@ def test_highway_only_sla(env):
 
 
 def test_curve_pre_saturation_logic():
-  src = (REPO_ROOT / "selfdrive/selfdrived/selfdrived.py").read_text()
+  src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text()
   assert "self.pre_sat_frames = 0" in src
   assert "desired_lateral_accel = self.sm['modelV2'].action.desiredCurvature * (clipped_speed**2)" in src
   assert "desired_lateral_accel = controlstate.desiredCurvature" not in src, "Should use unclipped modelV2.action.desiredCurvature (commaai/openpilot#34651)"
@@ -502,8 +515,8 @@ def test_curve_pre_saturation_logic():
 
 
 def test_exceptional_only_alerts():
-  ev_src = (REPO_ROOT / "selfdrive/selfdrived/events.py").read_text()
-  ev_sp_src = (REPO_ROOT / "sunnypilot/selfdrive/selfdrived/events.py").read_text()
+  ev_src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/events.py").read_text()
+  ev_sp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/selfdrived/events.py").read_text()
 
   def block(src: str, key: str) -> str:
     idx = src.index(f"{key}: {{")
@@ -534,8 +547,9 @@ def test_exceptional_only_alerts():
 
 
 def test_vision_stopped_car_guard():
-  src = (REPO_ROOT / "selfdrive/selfdrived/selfdrived.py").read_text()
+  src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text()
   assert "self.stopped_guard_frames" in src
+  assert "lead.present" in src and "lead.status" not in src
   assert "abs(lead.yRel) < 1.3" in src
   assert "self.events.add(EventName.fcw)" in src
   assert "self.events.add(EventName.buttonCancel)" in src
@@ -612,7 +626,7 @@ def test_vdot_speed_limit_overrides(env):
   assert abs(out_199 * MS_TO_MPH - 45.0) < 0.01
 
   # 6. Semantic guard: speed_limit_resolver.py calls apply_vdot_speed_limit_override with roadName
-  slr_src = (REPO_ROOT / "sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py").read_text()
+  slr_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py").read_text()
   assert "apply_vdot_speed_limit_override(" in slr_src
   assert 'getattr(map_data, "roadName"' in slr_src
 
@@ -727,7 +741,7 @@ def test_self_learning_curve_memory(env):
   import tempfile
   cm_mod = _load_module(
     "curve_memory_mod",
-    REPO_ROOT / "sunnypilot/selfdrive/controls/lib/curve_memory.py",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/curve_memory.py",
   )
 
   with tempfile.TemporaryDirectory() as td:
@@ -829,7 +843,7 @@ def test_self_learning_curve_memory(env):
     assert abs(cm2.curves[0]["target_ms"] * MS_TO_MPH - 51.0) < 0.25, "Expected +1 mph relaxation after 2 clean passes"
 
   # Semantic guard: longitudinal_planner.py integrates CurveMemoryController
-  lp_src = (REPO_ROOT / "sunnypilot/selfdrive/controls/lib/longitudinal_planner.py").read_text()
+  lp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py").read_text()
   assert "self.curve_memory = CurveMemoryController()" in lp_src
   assert "curve_mem_v_target = self.curve_memory.update(" in lp_src
 
