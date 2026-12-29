@@ -1141,8 +1141,17 @@ def test_pacifica_acc_assist(env):
   assert "Priority as AlertPriority" in sd_src and "AlertPriority.LOW" in sd_src
   assert "0 < CS.vCruise < 250" in sd_src
   assert "speed_cap_mph: int | None = None" in icbm_src
-  assert 'BigMultiToggle' in drv_src and '"ev ramp mode"' in drv_src
+  assert 'BigMultiToggle' in drv_src and '"ev ramp mode"' in drv_src and '"hybrid hud"' in drv_src
   assert "set_override_interactive_timeout(300)" in sw_src and "self._auto_download_pending" in sw_src
+  assert "HYBRID_HUD_SHM_PATH" in sd_src and "0x28D" in sd_src
+  hud_src = (REPO_ROOT / "openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py").read_text(encoding="utf-8")
+  assert hud_src.isascii(), "mici hud_renderer.py must stay pure ASCII (mici font lacks Unicode glyphs like middle dot)"
+  assert "_draw_hybrid_hud_pill" in hud_src and "REGEN" in hud_src and "PAD" in hud_src
+  with tempfile.TemporaryDirectory() as td_hud:
+    hp = Path(td_hud) / "hud_mode"
+    assert mod.read_hybrid_hud_mode(hp) == mod.HYBRID_HUD_MODE_ON
+    mod.write_hybrid_hud_mode(mod.HYBRID_HUD_MODE_OFF, path=hp)
+    assert mod.read_hybrid_hud_mode(hp) == mod.HYBRID_HUD_MODE_OFF
 
 
 def test_ondevice_chassis_health_fft():

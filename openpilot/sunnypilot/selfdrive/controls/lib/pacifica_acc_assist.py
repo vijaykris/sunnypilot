@@ -59,6 +59,37 @@ def write_ev_ramp_mode(mode: str, path: Path = EV_RAMP_MODE_PATH) -> None:
   except Exception:
     pass
 
+
+HYBRID_HUD_MODE_PATH = Path("/data/pacifica_hybrid_hud_mode")
+HYBRID_HUD_SHM_PATH = Path("/dev/shm/pacifica_hybrid_hud.json")
+HYBRID_HUD_MODE_ON = "on"
+HYBRID_HUD_MODE_OFF = "off"
+HYBRID_HUD_MODES = (
+  HYBRID_HUD_MODE_ON,
+  HYBRID_HUD_MODE_OFF,
+)
+
+
+def read_hybrid_hud_mode(path: Path = HYBRID_HUD_MODE_PATH) -> str:
+  try:
+    val = path.read_text(encoding="utf-8").strip()
+    if val in HYBRID_HUD_MODES:
+      return val
+  except Exception:
+    pass
+  return HYBRID_HUD_MODE_ON
+
+
+def write_hybrid_hud_mode(mode: str, path: Path = HYBRID_HUD_MODE_PATH) -> None:
+  if mode not in HYBRID_HUD_MODES:
+    return
+  try:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(mode + "\n", encoding="utf-8")
+    tmp.replace(path)
+  except Exception:
+    pass
+
 # --- 1. Power-Aware EV Smooth Ramp (3-zone deadband: brisk low-speed, zero hunting, stays under ~70 kW V6 line) ---
 EV_RAMP_LOW_SPEED_LEAD_MPH = 12    # Brisk electric pull below 30 mph (plenty of kW headroom!)
 EV_RAMP_HIGH_SPEED_LEAD_MPH = 5    # Smooth base lead at 45+ mph where P = F*v rises fast

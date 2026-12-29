@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import os
 import time
 import threading
@@ -34,7 +35,10 @@ from openpilot.sunnypilot.mads.mads import ModularAssistiveDrivingSystem
 from openpilot.sunnypilot import get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
-from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import PacificaAccAssist
+from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import (
+  HYBRID_HUD_SHM_PATH,
+  PacificaAccAssist,
+)
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
@@ -109,6 +113,10 @@ class SelfdriveD:
     )
     self._can_hv_kw: float | None = None
     self._can_hv_kw_ts: float = 0.0
+    self._can_ev_soc_pct: int | None = None
+    self._can_hyd_brake: int = 0
+    self._can_hyd_ts: float = 0.0
+    self._hybrid_hud_write_t: float = 0.0
     self._can_engine_rpm: int = 0
     self._can_rpm_ts: float = 0.0
 
@@ -636,6 +644,11 @@ class SelfdriveD:
               if m.address == 0x2BD and len(m.dat) >= 5 and 0 < m.dat[4] < 255:
                 self._can_hv_kw = float(m.dat[4] - 128)
                 self._can_hv_kw_ts = now_t
+                if len(m.dat) >= 6 and 0 <= m.dat[5] <= 55:
+                  self._can_ev_soc_pct = min(100, int(m.dat[5]) * 2)
+              elif m.address == 0x28D and len(m.dat) >= 2:
+                self._can_hyd_brake = int(m.dat[1])
+                self._can_hyd_ts = now_t
               elif m.address == 0x108 and len(m.dat) >= 2:
                 self._can_engine_rpm = int.from_bytes(m.dat[0:2], "big")
                 self._can_rpm_ts = now_t
@@ -645,6 +658,21 @@ class SelfdriveD:
           hv_kw = self._can_hv_kw
         if (now_t - self._can_rpm_ts) > 0.6:
           self._can_engine_rpm = 0
+        if hv_kw is not None and (now_t - self._hybrid_hud_write_t) >= 0.2:
+          self._hybrid_hud_write_t = now_t
+          try:
+            payload = {
+              "t": round(now_t, 2),
+              "kw": round(self._can_hv_kw, 1),
+              "soc": self._can_ev_soc_pct,
+              "rpm": self._can_engine_rpm,
+              "pad": bool(self._can_hyd_brake > 0 and (now_t - self._can_hyd_ts) <= 0.6),
+            }
+            tmp_path = HYBRID_HUD_SHM_PATH.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            tmp_path.replace(HYBRID_HUD_SHM_PATH)
+          except Exception:
+            pass
       acc_assist = self.pacifica_acc_assist.update_step(
         enabled=self.enabled and v_cruise_mph >= 20,
         is_metric=self.is_metric,

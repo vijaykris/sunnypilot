@@ -8,6 +8,7 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.mici.layouts.settings.initial_cruise_speed import InitialCruiseSpeedButton
 from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import (
   EV_RAMP_MODES, read_ev_ramp_mode, write_ev_ramp_mode,
+  HYBRID_HUD_MODES, read_hybrid_hud_mode, write_hybrid_hud_mode,
 )
 
 PERSONALITY_TO_INT = log.LongitudinalPersonality.schema.enumerants
@@ -42,10 +43,20 @@ class DrivingLayoutMici(NavScroller):
     )
     self._ev_ramp_toggle.set_value(read_ev_ramp_mode())
 
+    self._hybrid_hud_toggle = BigMultiToggle(
+      "hybrid hud",
+      list(HYBRID_HUD_MODES),
+      select_callback=write_hybrid_hud_mode,
+      description="On: Show live HV kW, EV SOC %, and pure-regen vs brake-pad pill on screen.\n"
+                  "Off: Hide the hybrid HUD pill.",
+    )
+    self._hybrid_hud_toggle.set_value(read_hybrid_hud_mode())
+
     self._scroller.add_widgets([
       self._personality_toggle,
       self._initial_cruise_speed,
       self._ev_ramp_toggle,
+      self._hybrid_hud_toggle,
       always_on_dm_toggle,
       ldw_toggle,
       enable_openpilot,
@@ -84,6 +95,7 @@ class DrivingLayoutMici(NavScroller):
     ui_state.update_params()
     self._initial_cruise_speed.refresh()
     self._ev_ramp_toggle.set_value(read_ev_ramp_mode())
+    self._hybrid_hud_toggle.set_value(read_hybrid_hud_mode())
 
     if ui_state.CP is not None:
       self._personality_toggle.set_visible(ui_state.has_longitudinal_control)
