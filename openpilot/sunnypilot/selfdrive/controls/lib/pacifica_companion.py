@@ -38,7 +38,10 @@ from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import (
   write_ev_ramp_mode,
   write_hybrid_hud_mode,
 )
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides import lookup_personal_sign_mph
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides import (
+  lookup_personal_sign_entry,
+  lookup_personal_sign_mph,
+)
 
 COMPANION_PORT = 8088
 DEFAULT_SIGN_MAP_PATH = Path("/data/pacifica_sign_map.json")
@@ -481,7 +484,8 @@ body.view-reality #dashView, body.view-ar #dashView, body.view-split #dashView {
   .ctrl-tile { padding:11px 8px; font-size:12.5px; }
 }
 .pill { padding:4px 10px; border-radius:999px; font-size:11.5px; font-weight:700; background:var(--card-subtle); color:var(--txt); white-space:nowrap; }
-.sign-badge { min-width:56px; flex-shrink:0; text-align:center; background:#fff; color:#0f172a; border:2.5px solid #1e293b; border-radius:10px; padding:5px 8px; font-weight:800; font-size:24px; line-height:1; box-shadow:0 3px 12px rgba(0,0,0,0.12); font-variant-numeric:tabular-nums; }
+.sign-badge { min-width:56px; flex-shrink:0; text-align:center; background:#fff; color:#0f172a; border:2.5px solid #1e293b; border-radius:10px; padding:5px 8px; font-weight:800; font-size:24px; line-height:1; box-shadow:0 3px 12px rgba(0,0,0,0.12); font-variant-numeric:tabular-nums; cursor:pointer; pointer-events:auto; transition:transform .12s; }
+.sign-badge:active { transform:scale(.95); }
 .sign-badge small { display:block; font-size:7.5px; letter-spacing:.08em; margin-bottom:2px; font-weight:800; color:#334155; }
 
 .bar-wrap { position:relative; height:10px; background:var(--card-subtle); border-radius:999px; overflow:hidden; margin:10px 0 8px; }
@@ -714,7 +718,7 @@ body.view-split #arEtaPill.open { display:inline-flex; }
             </div>
             <div style="font-size:13px;color:var(--mut);margin-top:8px">Set <strong id="vset" style="color:var(--txt)">--</strong> mph &middot; <span id="engState">Standby</span></div>
           </div>
-          <div class="sign-badge"><small id="slimSrc">LIMIT</small><span id="slim">--</span></div>
+          <div class="sign-badge" onclick="toggleTagSheet(true)" title="Tap to override speed limit"><small id="slimSrc">LIMIT</small><span id="slim">--</span></div>
         </div>
 
         <div class="dash-divider"></div>
@@ -855,7 +859,7 @@ body.view-split #arEtaPill.open { display:inline-flex; }
             </svg>
           </div>
           <div class="rv-max"><small>MAX</small><span id="rvMax">--</span></div>
-          <div class="sign-badge"><small id="rvSlimSrc">LIMIT</small><span id="rvSlim">--</span></div>
+          <div class="sign-badge" onclick="toggleTagSheet(true)" title="Tap to override speed limit"><small id="rvSlimSrc">LIMIT</small><span id="rvSlim">--</span></div>
         </div>
       </div>
     </div>
@@ -929,7 +933,7 @@ body.view-split #arEtaPill.open { display:inline-flex; }
             </svg>
           </div>
           <div class="rv-max"><small>MAX</small><span id="arMax">--</span></div>
-          <div class="sign-badge"><small id="arSlimSrc">LIMIT</small><span id="arSlim">--</span></div>
+          <div class="sign-badge" onclick="toggleTagSheet(true)" title="Tap to override speed limit"><small id="arSlimSrc">LIMIT</small><span id="arSlim">--</span></div>
         </div>
       </div>
     </div>
@@ -1023,6 +1027,7 @@ body.view-split #arEtaPill.open { display:inline-flex; }
     <button class="rv-chip" style="padding:3px 9px" onclick="toggleTagSheet(false)">Close</button>
   </div>
   <div class="grid-speeds" id="rvSpdGrid"></div>
+  <button id="rvResetOverrideBtn" class="rv-chip" style="display:none;width:100%;margin-top:8px;padding:8px 12px;background:#dc2626;border-color:#f87171;color:#fff" onclick="resetCurrentSignOverride()">Reset to TomTom / Map</button>
 </div>
 
 <div id="toast" class="toast"></div>
@@ -1380,8 +1385,7 @@ function maybePromptDetectedSign(dets) {
   const sDet = (dets || []).find(v => v.label === 'speed sign' && v.mph);
   if (!sDet) return;
   const mph = Number(sDet.mph);
-  const samePersonal = Number(live.speed_limit_mph || 0) === mph && live.speed_limit_source === 'personal';
-  if (samePersonal && !rvDemoSignMph) return;
+  if (Number(live.speed_limit_mph || 0) === mph && mph > 0 && !rvDemoSignMph) return;
   const last = dismissedSignTimes[mph] || 0;
   if (Date.now() - last < 30000) return;
   if (pendingSign && pendingSign.mph === mph && (rvDemoSignMph > 0 || (Date.now() - pendingSign.seenAt) < 15000)) {
@@ -1673,10 +1677,31 @@ function toggleDemo() {
   toast(rvDemo ? 'Demo traffic ON' : 'Demo OFF (live data)');
 }
 
+function syncResetOverrideBtn() {
+  const rb = document.getElementById('rvResetOverrideBtn');
+  if (!rb) return;
+  const canReset = live.speed_limit_source === 'personal' && !!live.personal_sign_id;
+  rb.style.display = canReset ? 'block' : 'none';
+}
+
 function toggleTagSheet(force) {
   const el = document.getElementById('rvTagSheet');
   const open = typeof force === 'boolean' ? force : !el.classList.contains('open');
   el.classList.toggle('open', open);
+  if (open) syncResetOverrideBtn();
+}
+
+async function resetCurrentSignOverride() {
+  if (!live.personal_sign_id) return;
+  const r = await fetch('/api/signs/' + encodeURIComponent(live.personal_sign_id), { method: 'DELETE' });
+  if (r.ok) {
+    toggleTagSheet(false);
+    refreshSigns();
+    pollOnce();
+    toast('Override removed — back to TomTom');
+  } else {
+    toast('Reset failed');
+  }
 }
 
 function recenterCam() {
@@ -1890,6 +1915,7 @@ function applyLiveData(d) {
   hudB.textContent = `Hybrid HUD: ${d.hybrid_hud_mode}`;
   hudB.className = 'ctrl-tile' + (d.hybrid_hud_mode === 'on' ? ' on' : '');
   document.getElementById('signCnt').textContent = d.signs_count;
+  syncResetOverrideBtn();
   if (d.trip) updateTripUI(d.trip);
   if (rvDemoNav) {
     ensureNavEngine().then(ne => { if (ne) renderNavUI(ne.getDemoNav(d.ev_soc_pct)); });
@@ -2665,28 +2691,37 @@ class CompanionState:
         snap.update(self._telemetry_fn())
       except Exception:
         pass
-    personal: int | None = None
+    personal_entry: dict[str, Any] | None = None
     if snap.get("gps_ok"):
       try:
-        personal = lookup_personal_sign_mph(
+        personal_entry = lookup_personal_sign_entry(
           float(snap["lat"]),
           float(snap["lon"]),
           heading_deg=snap.get("heading_deg"),
+          road_name=str(snap.get("road_name") or ""),
           path=self.sign_map_path,
         )
       except Exception:
-        personal = None
-    if personal is not None:
-      snap["speed_limit_mph"] = personal
+        personal_entry = None
+    if personal_entry is not None:
+      snap["speed_limit_mph"] = int(personal_entry["speed_mph"])
       snap["speed_limit_source"] = "personal"
+      snap["personal_sign_id"] = str(personal_entry.get("id") or "")
+    elif int(snap.get("resolved_speed_limit_mph") or 0) > 0:
+      snap["speed_limit_mph"] = int(snap["resolved_speed_limit_mph"])
+      snap["speed_limit_source"] = "map"
+      snap["personal_sign_id"] = ""
     elif int(snap.get("osm_speed_limit_mph") or 0) > 0:
       snap["speed_limit_mph"] = int(snap["osm_speed_limit_mph"])
       snap["speed_limit_source"] = "osm"
+      snap["personal_sign_id"] = ""
     elif int(snap.get("speed_limit_mph") or 0) > 0 and self._telemetry_fn is not None:
       snap["speed_limit_source"] = snap.get("speed_limit_source") or "osm"
+      snap["personal_sign_id"] = ""
     else:
       snap["speed_limit_mph"] = 0
       snap["speed_limit_source"] = ""
+      snap["personal_sign_id"] = ""
     snap["ev_ramp_mode"] = self._read_cached("ev_ramp", self.ev_ramp_path, lambda: read_ev_ramp_mode(self.ev_ramp_path))
     snap["hybrid_hud_mode"] = self._read_cached("hybrid_hud", self.hybrid_hud_path, lambda: read_hybrid_hud_mode(self.hybrid_hud_path))
     snap["signs_count"] = self._read_cached("signs_count", self.sign_map_path, lambda: len(load_sign_map(self.sign_map_path)))
@@ -3171,6 +3206,10 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
     try:
       if sm.recv_frame["longitudinalPlanSP"] > 0:
         lpsp = sm["longitudinalPlanSP"]
+        res = lpsp.speedLimit.resolver
+        res_valid = bool(res.speedLimitValid or res.speedLimitLastValid)
+        res_raw = float(res.speedLimit if res.speedLimitValid else res.speedLimitLast)
+        patch["resolved_speed_limit_mph"] = round(res_raw * CV.MS_TO_MPH) if (res_valid and res_raw > 0.0) else 0
         e2e = lpsp.e2eAlerts
         patch["green_light_alert"] = bool(e2e.greenLightAlert)
         patch["lead_depart_alert"] = bool(e2e.leadDepartAlert)

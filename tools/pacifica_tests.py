@@ -727,9 +727,10 @@ def test_vdot_speed_limit_overrides(env):
   assert tt.parse_tomtom_response(tt_i40, query_lat=35.75000, query_lon=-78.65000, osm_road_name="I 40", osm_mph=60.0, blinker_on=False) == 70.0
   assert tt.parse_tomtom_response(tt_i40, query_lat=35.75000, query_lon=-78.65000, osm_road_name="I 40", osm_mph=60.0, blinker_on=True) is None
 
-  # 9. Untagged Highway Fill (osm_mph == 0): strict highway-speed, route-digit, blinker, geometry & LimitedAccess locks
+  # 9. All-roads TomTom (25-80 mph) + street-name/snap locks + untagged fill + TomTom-first priority
   v_55 = 55.0 * MPH_TO_MS
   v_30 = 30.0 * MPH_TO_MS
+  v_20 = 20.0 * MPH_TO_MS
   # VDOT fills untagged I-64 mainline when driving >= 45 mph, aligned, blinker off
   assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=272.0, road_name="I 64", osm_mph=0.0, v_ego_ms=v_55) == 55.0
   # VDOT rejects untagged when driving slow (< 45 mph), blinking, blank roadName, or diverging > 15 deg
@@ -737,9 +738,10 @@ def test_vdot_speed_limit_overrides(env):
   assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=272.0, road_name="I 64", osm_mph=0.0, blinker_on=True, v_ego_ms=v_55) is None
   assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=272.0, road_name="", osm_mph=0.0, v_ego_ms=v_55) is None
   assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=290.0, road_name="I 64", osm_mph=0.0, v_ego_ms=v_55) is None
-  # TomTom fills untagged LimitedAccess I-40 NC at 55 mph, rejects non-LimitedAccess Arterial or slow ego
+  # TomTom fills untagged LimitedAccess I-40 NC at 55 mph, rejects untagged 70 mph highway when driving 30 mph
   assert tt.parse_tomtom_response(tt_i40, query_lat=35.75000, query_lon=-78.65000, osm_road_name="I 40", osm_mph=0.0, v_ego_ms=v_55) == 70.0
   assert tt.parse_tomtom_response(tt_i40, query_lat=35.75000, query_lon=-78.65000, osm_road_name="I 40", osm_mph=0.0, v_ego_ms=v_30) is None
+  # TomTom fills untagged Arterial US-58 (55 mph < 60 mph) at 55 mph, rejects when blinking
   tt_non_la = {
     "addresses": [{
       "address": {"routeNumbers": ["US-58"], "speedLimit": "55.00MPH"},
@@ -747,7 +749,63 @@ def test_vdot_speed_limit_overrides(env):
       "roadUse": ["Arterial"],
     }]
   }
-  assert tt.parse_tomtom_response(tt_non_la, query_lat=35.75000, query_lon=-78.65000, osm_road_name="US 58", osm_mph=0.0, v_ego_ms=v_55) is None
+  assert tt.parse_tomtom_response(tt_non_la, query_lat=35.75000, query_lon=-78.65000, osm_road_name="US 58", osm_mph=0.0, v_ego_ms=v_55) == 55.0
+  assert tt.parse_tomtom_response(tt_non_la, query_lat=35.75000, query_lon=-78.65000, osm_road_name="US 58", osm_mph=0.0, blinker_on=True, v_ego_ms=v_55) is None
+
+  # Local roads (25-45 mph): matching core street token allowed; mismatched cross-street & >18 m snap rejected
+  tt_shore = {
+    "addresses": [{
+      "address": {"streetName": "Shore Drive", "speedLimit": "35.00MPH"},
+      "position": "36.90005,-76.10000",
+      "roadUse": ["Arterial"],
+    }]
+  }
+  assert tt.parse_tomtom_response(tt_shore, query_lat=36.90000, query_lon=-76.10000, osm_road_name="Shore Dr", osm_mph=0.0, v_ego_ms=v_30) == 35.0
+  assert tt.parse_tomtom_response(tt_shore, query_lat=36.90000, query_lon=-76.10000, osm_road_name="Great Neck Rd", osm_mph=0.0, v_ego_ms=v_30) is None
+  tt_shore_far = {
+    "addresses": [{
+      "address": {"streetName": "Shore Drive", "speedLimit": "35.00MPH"},
+      "position": "36.90025,-76.10000",  # ~27.6 m away > 18 m local snap cap
+      "roadUse": ["Arterial"],
+    }]
+  }
+  assert tt.parse_tomtom_response(tt_shore_far, query_lat=36.90000, query_lon=-76.10000, osm_road_name="Shore Dr", osm_mph=0.0, v_ego_ms=v_30) is None
+
+  # Unnamed neighborhood road within 12 m at 20 mph -> 25 mph allowed; > 12 m rejected
+  tt_local = {
+    "addresses": [{
+      "address": {"streetName": "Carriage Drive", "speedLimit": "25.00MPH"},
+      "position": "36.81475,-76.15270",  # ~5.5 m away
+      "roadUse": ["LocalStreet"],
+    }]
+  }
+  assert tt.parse_tomtom_response(tt_local, query_lat=36.81470, query_lon=-76.15270, osm_road_name="", osm_mph=0.0, v_ego_ms=v_20) == 25.0
+  assert tt.parse_tomtom_response(tt_shore_far, query_lat=36.90000, query_lon=-76.10000, osm_road_name="", osm_mph=0.0, v_ego_ms=v_20) is None
+
+  # TomTom-first priority: Personal beats TomTom, TomTom beats OSM & spot overrides
+  class _FakeTT:
+    available = True
+    def __init__(self, mph):
+      self._mph = mph
+    def lookup_mph(self, **_kw):
+      return self._mph
+
+  import tempfile
+  with tempfile.TemporaryDirectory() as td_pri:
+    pmap = Path(td_pri) / "signs.json"
+    pmap.write_text('[{"id":"p1","speed_mph":40,"lat":36.90324,"lon":-76.24882,"heading_deg":90.0,"road_name":"I 64"}]', encoding="utf-8")
+    # TomTom beats OSM & VDOT spot table when no personal override matches
+    out_tt = vdot.apply_vdot_speed_limit_override(
+      36.90324, -76.24882, "I 64", 65.0 * MPH_TO_MS,
+      heading_deg=90.0, tomtom_client=_FakeTT(60.0), personal_map_path=Path(td_pri) / "empty.json",
+    )
+    assert abs(out_tt * MS_TO_MPH - 60.0) < 0.01, f"TomTom must beat VDOT/OSM, got {out_tt * MS_TO_MPH}"
+    # Personal exception beats TomTom
+    out_p = vdot.apply_vdot_speed_limit_override(
+      36.90324, -76.24882, "I 64", 65.0 * MPH_TO_MS,
+      heading_deg=90.0, tomtom_client=_FakeTT(60.0), personal_map_path=pmap,
+    )
+    assert abs(out_p * MS_TO_MPH - 40.0) < 0.01, f"Personal must beat TomTom, got {out_p * MS_TO_MPH}"
 
 
 def test_acc_five_mph_snap_and_increments(env):
@@ -1200,31 +1258,49 @@ def test_pacifica_companion_and_personal_signs():
     ev_p = td_p / "ev_mode"
     hud_p = td_p / "hud_mode"
 
-    # 1. Tier-0 personal sign override tests
+    # 1. Tier-0 personal sign override tests (corridor & road-name locked)
     smap.write_text(json.dumps([
-      {"id": "s1", "speed_mph": 45, "lat": 36.8500, "lon": -76.1900, "heading_deg": 90.0},
+      {"id": "s1", "speed_mph": 45, "lat": 36.8500, "lon": -76.1900, "heading_deg": 90.0, "road_name": "Virginia Beach Blvd"},
     ]), encoding="utf-8")
-    # Same heading within 220 m -> overrides wrong OSM 35 mph
+    # Downstream along heading 90 deg (same corridor) -> overrides wrong OSM 35 mph
     out_ok = vdot.apply_vdot_speed_limit_override(
-      36.8505, -76.1900, "Virginia Beach Blvd", 35.0 * MPH_TO_MS,
+      36.8500, -76.1894, "Virginia Beach Blvd", 35.0 * MPH_TO_MS,
       heading_deg=95.0, personal_map_path=smap,
     )
     assert abs(out_ok * MS_TO_MPH - 45.0) < 0.2, f"Expected 45 mph, got {out_ok * MS_TO_MPH}"
+    # Normalized street name ("Virginia Beach Boulevard") -> MATCHES
+    out_norm = vdot.apply_vdot_speed_limit_override(
+      36.8500, -76.1894, "Virginia Beach Boulevard", 35.0 * MPH_TO_MS,
+      heading_deg=90.0, personal_map_path=smap,
+    )
+    assert abs(out_norm * MS_TO_MPH - 45.0) < 0.2
+    # Parallel street 44 m laterally north -> MUST NOT bleed over!
+    out_lat = vdot.apply_vdot_speed_limit_override(
+      36.8504, -76.1900, "Virginia Beach Blvd", 35.0 * MPH_TO_MS,
+      heading_deg=90.0, personal_map_path=smap,
+    )
+    assert abs(out_lat * MS_TO_MPH - 35.0) < 0.2, f"Parallel street must not match, got {out_lat * MS_TO_MPH}"
+    # Different road_name at exact same GPS -> MUST NOT match!
+    out_road = vdot.apply_vdot_speed_limit_override(
+      36.8500, -76.1898, "Shore Dr", 35.0 * MPH_TO_MS,
+      heading_deg=90.0, personal_map_path=smap,
+    )
+    assert abs(out_road * MS_TO_MPH - 35.0) < 0.2
     # Opposite heading (270 deg) -> MUST NOT match
     out_opp = vdot.apply_vdot_speed_limit_override(
-      36.8505, -76.1900, "Virginia Beach Blvd", 35.0 * MPH_TO_MS,
+      36.8500, -76.1894, "Virginia Beach Blvd", 35.0 * MPH_TO_MS,
       heading_deg=270.0, personal_map_path=smap,
     )
     assert abs(out_opp * MS_TO_MPH - 35.0) < 0.2
-    # Untagged local road (osm=0) -> fills 45 mph!
+    # Untagged local road (osm=0) in same corridor -> fills 45 mph!
     out_zero = vdot.apply_vdot_speed_limit_override(
-      36.8502, -76.1900, "Local Rd", 0.0,
+      36.8500, -76.1897, "Virginia Beach Blvd", 0.0,
       heading_deg=90.0, personal_map_path=smap,
     )
     assert abs(out_zero * MS_TO_MPH - 45.0) < 0.2
     # Blinker safety: if blinking and personal (45) > osm (35), keep osm (35)
     out_blink = vdot.apply_vdot_speed_limit_override(
-      36.8502, -76.1900, "Local Rd", 35.0 * MPH_TO_MS,
+      36.8500, -76.1897, "Virginia Beach Blvd", 35.0 * MPH_TO_MS,
       heading_deg=90.0, blinker_on=True, personal_map_path=smap,
     )
     assert abs(out_blink * MS_TO_MPH - 35.0) < 0.2
@@ -1321,10 +1397,28 @@ def test_pacifica_companion_and_personal_signs():
       webrtc_stop_fn=lambda: stop_calls.append(1),
     )
     live_before = st_e.get_live()
-    assert live_before["speed_limit_mph"] == 35 and live_before["speed_limit_source"] == "osm"
-    comp.upsert_sign(speed_mph=45, lat=36.8600, lon=-76.1800, heading_deg=180.0, road_name="Shore Dr", path=smap_e)
+    assert live_before["speed_limit_mph"] == 35 and live_before["speed_limit_source"] == "osm" and live_before["personal_sign_id"] == ""
+    created_e = comp.upsert_sign(speed_mph=45, lat=36.8600, lon=-76.1800, heading_deg=180.0, road_name="Shore Dr", path=smap_e)
     live_after = st_e.get_live()
-    assert live_after["speed_limit_mph"] == 45 and live_after["speed_limit_source"] == "personal"
+    assert live_after["speed_limit_mph"] == 45 and live_after["speed_limit_source"] == "personal" and live_after["personal_sign_id"] == created_e["id"]
+    # Resolved speed limit (TomTom/VDOT from longitudinalPlanSP) takes priority over raw OSM when no personal override matches
+    st_res = comp.CompanionState(
+      sign_map_path=td_e / "empty_signs.json",
+      ev_ramp_path=ev_e,
+      hybrid_hud_path=hud_e,
+      telemetry_fn=lambda: {
+        "gps_ok": True, "lat": 36.8600, "lon": -76.1800, "heading_deg": 180.0,
+        "osm_speed_limit_mph": 35, "resolved_speed_limit_mph": 45,
+      },
+    )
+    live_res = st_res.get_live()
+    assert live_res["speed_limit_mph"] == 45 and live_res["speed_limit_source"] == "map"
+    # Companion UX tokens + comma four mici speed-limit sign check
+    for ux_tok in ('onclick="toggleTagSheet(true)"', "resetCurrentSignOverride", "rvResetOverrideBtn", "resolved_speed_limit_mph"):
+      assert ux_tok in comp_src, f"pacifica_companion.py missing {ux_tok}"
+    mici_hud = (REPO_ROOT / "openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py").read_text(encoding="utf-8")
+    assert mici_hud.isascii(), "mici hud_renderer.py must remain pure ASCII"
+    assert "_draw_speed_limit_sign" in mici_hud and "SL_SIGN_WIDTH" in mici_hud
 
     try:
       st_e.start_webrtc("v=0", "road")

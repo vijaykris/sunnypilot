@@ -15,12 +15,32 @@ from pathlib import Path
 from openpilot.common.constants import CV
 
 MAX_MATCH_DIST_M = 220.0
+MAX_PERSONAL_CROSS_TRACK_M = 22.0
+MAX_PERSONAL_BACK_M = 35.0
 PERSONAL_SIGN_MAP_PATH = Path("/data/pacifica_sign_map.json")
 _PERSONAL_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_ROAD_NOISE_TOKENS = frozenset({
+  "rd", "road", "st", "street", "dr", "drive", "blvd", "boulevard",
+  "ave", "avenue", "pkwy", "parkway", "ln", "lane", "ct", "court",
+  "way", "pl", "place", "cir", "circle", "ter", "terrace", "hwy",
+  "highway", "trl", "trail", "n", "s", "e", "w", "ne", "nw", "se", "sw",
+  "north", "south", "east", "west",
+})
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_DIGITS_RE = re.compile(r"\d+")
 
 
 def _angular_diff_deg(a: float, b: float) -> float:
   return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+def _core_road_tokens(name: str) -> set[str]:
+  toks = _TOKEN_RE.findall((name or "").lower())
+  return {t for t in toks if t not in _ROAD_NOISE_TOKENS and len(t) >= 2}
+
+
+def _extract_digits(name: str) -> set[str]:
+  return {str(int(d)) for d in _DIGITS_RE.findall(name or "") if d}
 
 
 def _load_personal_sign_map(path: Path = PERSONAL_SIGN_MAP_PATH) -> list[dict]:
@@ -42,20 +62,24 @@ def _load_personal_sign_map(path: Path = PERSONAL_SIGN_MAP_PATH) -> list[dict]:
   return rows
 
 
-def lookup_personal_sign_mph(
+def lookup_personal_sign_entry(
   lat: float,
   lon: float,
   heading_deg: float | None = None,
   *,
+  road_name: str = "",
   path: Path = PERSONAL_SIGN_MAP_PATH,
   max_dist_m: float = MAX_MATCH_DIST_M,
-) -> int | None:
+) -> dict | None:
   rows = _load_personal_sign_map(path)
   if not rows:
     return None
   cos_lat = math.cos(math.radians(lat))
+  q_road = (road_name or "").strip()
+  q_core = _core_road_tokens(q_road)
+  q_digits = _extract_digits(q_road)
   best_dist = max_dist_m
-  best_mph: int | None = None
+  best_row: dict | None = None
   for r in rows:
     try:
       plat = float(r["lat"])
@@ -67,18 +91,58 @@ def lookup_personal_sign_mph(
       continue
     if abs(lat - plat) > 0.0025 or abs(lon - plon) > 0.003:
       continue
+    r_road = str(r.get("road_name") or "").strip()
+    if q_road and r_road:
+      r_digits = _extract_digits(r_road)
+      if q_digits and r_digits:
+        if not (q_digits & r_digits):
+          continue
+      else:
+        r_core = _core_road_tokens(r_road)
+        if q_core and r_core and not (q_core & r_core):
+          continue
+    dx = (lon - plon) * 111320.0 * cos_lat
+    dy = (lat - plat) * 110540.0
     r_hdg = r.get("heading_deg")
-    if heading_deg is not None and r_hdg is not None:
+    if r_hdg is not None:
       try:
-        if _angular_diff_deg(float(heading_deg), float(r_hdg)) > 45.0:
+        r_hdg_f = float(r_hdg)
+        if heading_deg is not None and _angular_diff_deg(float(heading_deg), r_hdg_f) > 45.0:
+          continue
+        h_rad = math.radians(r_hdg_f)
+        along_m = dx * math.sin(h_rad) + dy * math.cos(h_rad)
+        cross_m = abs(dx * math.cos(h_rad) - dy * math.sin(h_rad))
+        if not (-MAX_PERSONAL_BACK_M <= along_m <= max_dist_m) or cross_m > MAX_PERSONAL_CROSS_TRACK_M:
           continue
       except Exception:
         pass
-    dist = math.hypot((lon - plon) * 111320.0 * cos_lat, (lat - plat) * 111320.0)
+    dist = math.hypot(dx, dy)
     if dist < best_dist:
       best_dist = dist
-      best_mph = mph
-  return best_mph
+      best_row = r
+  return best_row
+
+
+def lookup_personal_sign_mph(
+  lat: float,
+  lon: float,
+  heading_deg: float | None = None,
+  *,
+  road_name: str = "",
+  path: Path = PERSONAL_SIGN_MAP_PATH,
+  max_dist_m: float = MAX_MATCH_DIST_M,
+) -> int | None:
+  entry = lookup_personal_sign_entry(
+    lat,
+    lon,
+    heading_deg=heading_deg,
+    road_name=road_name,
+    path=path,
+    max_dist_m=max_dist_m,
+  )
+  if entry is None:
+    return None
+  return int(entry["speed_mph"])
 
 VDOT_OVERRIDES: tuple[tuple[float, float, int, int, str], ...] = (
   (37.67521, -77.49953, 70, 65, '295'),
@@ -139,7 +203,7 @@ def apply_vdot_speed_limit_override(
   tomtom_client=None,
   personal_map_path: Path = PERSONAL_SIGN_MAP_PATH,
 ) -> float:
-  """4-tier speed-limit resolver: Personal confirmed signs -> Statewide VDOT -> spot overrides -> TomTom -> OSM.
+  """TomTom-first speed-limit resolver: Personal confirmed exceptions -> Live TomTom -> Statewide VDOT -> spot overrides -> OSM.
 
   Also supports filling missing/untagged segments (osm_speed_limit_ms == 0).
   """
@@ -147,14 +211,34 @@ def apply_vdot_speed_limit_override(
     return osm_speed_limit_ms
   osm_mph = osm_speed_limit_ms * CV.MS_TO_MPH
 
-  # Tier 0: Personal confirmed signs (/data/pacifica_sign_map.json, updated live from iPhone companion / Mac)
-  personal_mph = lookup_personal_sign_mph(lat, lon, heading_deg=heading_deg, path=personal_map_path)
+  # Tier 0: Personal confirmed exceptions (/data/pacifica_sign_map.json, road-name + 22 m lateral corridor locked)
+  personal_mph = lookup_personal_sign_mph(
+    lat,
+    lon,
+    heading_deg=heading_deg,
+    road_name=road_name,
+    path=personal_map_path,
+  )
   if personal_mph is not None:
     if blinker_on and osm_mph > 0.0 and personal_mph > osm_mph:
       return osm_speed_limit_ms
     return float(personal_mph) * CV.MPH_TO_MS
 
-  # Tier 1: Statewide Virginia VDOT spatial index (offline, instant, exit/overpass/express-lane safe)
+  # Tier 1: Live TomTom Reverse Geocode over hotspot (all named roads 25-80 mph, road-name + snap locked)
+  if tomtom_client is not None and heading_deg is not None and getattr(tomtom_client, "available", False):
+    tt_mph = tomtom_client.lookup_mph(
+      lat=lat,
+      lon=lon,
+      heading_deg=heading_deg,
+      road_name=road_name,
+      osm_mph=osm_mph,
+      blinker_on=blinker_on,
+      v_ego_ms=v_ego_ms,
+    )
+    if tt_mph is not None:
+      return float(tt_mph) * CV.MPH_TO_MS
+
+  # Tier 2: Statewide Virginia VDOT spatial index (offline fallback, exit/overpass/express-lane safe)
   if statewide_index is not None and heading_deg is not None and getattr(statewide_index, "loaded", False):
     vdot_mph = statewide_index.lookup_mph(
       lat=lat,
@@ -168,7 +252,7 @@ def apply_vdot_speed_limit_override(
     if vdot_mph is not None:
       return float(vdot_mph) * CV.MPH_TO_MS
 
-  # Tier 2: Built-in verified Hampton Roads spot overrides (only when OSM is tagged with known wrong speed)
+  # Tier 3: Built-in verified Hampton Roads spot overrides (offline VA fallback when OSM is tagged wrong)
   if osm_mph > 0.0:
     road_nums = set(re.findall(r"\d+", road_name or ""))
     cos_lat = math.cos(math.radians(lat))
@@ -189,19 +273,5 @@ def apply_vdot_speed_limit_override(
       if blinker_on and best_vdot_mph > osm_mph:
         return osm_speed_limit_ms
       return float(best_vdot_mph) * CV.MPH_TO_MS
-
-  # Tier 3: Live TomTom Reverse Geocode over hotspot (nationwide US outside VA or VDOT gaps, 6-lock safe)
-  if tomtom_client is not None and heading_deg is not None and getattr(tomtom_client, "available", False):
-    tt_mph = tomtom_client.lookup_mph(
-      lat=lat,
-      lon=lon,
-      heading_deg=heading_deg,
-      road_name=road_name,
-      osm_mph=osm_mph,
-      blinker_on=blinker_on,
-      v_ego_ms=v_ego_ms,
-    )
-    if tt_mph is not None:
-      return float(tt_mph) * CV.MPH_TO_MS
 
   return osm_speed_limit_ms

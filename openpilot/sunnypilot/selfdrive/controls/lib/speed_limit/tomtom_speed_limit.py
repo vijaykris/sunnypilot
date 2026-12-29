@@ -1,22 +1,24 @@
-"""Non-blocking Live TomTom Reverse-Geocode Speed-Limit Resolver (Nationwide US fallback).
+"""Non-blocking Live TomTom Reverse-Geocode Speed-Limit Resolver (Nationwide US primary).
 
 Uses TomTom's free Reverse Geocode API (returnSpeedLimit=true, returnRoadUse=true, heading)
-over the iPhone CarPlay hotspot when outside Virginia (or when statewide VDOT has no match).
+over the iPhone CarPlay hotspot across named local roads and highways (25-80 mph).
 Reads API key strictly from /data/tomtom_api_key (or TOMTOM_API_KEY env var) — never hardcoded.
 
 Quota & Latency Budget:
   - Runs on a low-priority daemon thread; 20 Hz plannerd lookup never blocks (< 2 us RAM read).
-  - Polls at most once every 12 s (or 350 m driven) while >= 40 mph (~400-600 calls / 1,000 mi,
-    well under TomTom's 20,000 free requests/month allowance).
+  - Polls at most once every 12 s (or 300 m driven) on the same road, or after 3 s on a road-name
+    change, staying well under TomTom's 20,000 free requests/month allowance.
   - Backs off gracefully when offline or rate-limited.
 
-Exit, Ramp, Overpass & Express-Lane Safety Locks:
-  1. Rejects TomTom roadUse containing Ramp / Exit / LocalStreet / Terminal.
+Exit, Ramp, Overpass, Cross-Street & Express-Lane Safety Locks:
+  1. Rejects TomTom roadUse containing Ramp / Exit / Terminal / Walkway.
   2. Rejects Express / HOV / HOT / Ramp / Toll in routeNumbers or mapd roadName.
   3. Route-digit lock: when mapd roadName contains digits (e.g. "I 95"), TomTom's snapped
      routeNumbers/streetName MUST include a matching digit (prevents overpass snaps like US-301).
-  4. Snap-distance <= 25 m, mainline OSM >= 45 mph, non-empty roadName.
-  5. Never increases speed limit above OSM while blinker is active; ignores jumps > 20 mph.
+  4. Core street-name lock: when mapd roadName has no digits (e.g. "Shore Dr"), TomTom's snapped
+     streetName/routeNumbers MUST share a normalized core street token (blocks cross-street snaps).
+  5. Tight snap distance: <= 25 m on tagged highways, <= 18 m on local roads, <= 12 m unnamed.
+  6. Never increases speed limit above OSM while blinker is active; ignores jumps > 20 mph.
 """
 
 from __future__ import annotations
@@ -36,23 +38,35 @@ DEFAULT_KEY_PATH = Path("/data/tomtom_api_key")
 TOMTOM_REVGEO_URL = "https://api.tomtom.com/search/2/reverseGeocode/{lat:.5f},{lon:.5f}.json"
 
 MIN_POLL_INTERVAL_S = 12.0
-MIN_POLL_DIST_M = 350.0
+MIN_ROAD_CHANGE_POLL_S = 3.0
+MIN_POLL_DIST_M = 300.0
 CACHE_MAX_AGE_S = 25.0
 CACHE_MAX_DIST_M = 650.0
 CACHE_MAX_HEADING_DIFF_DEG = 25.0
 
-MIN_MAINLINE_OSM_MPH = 45.0
-MIN_UNTAGGED_EGO_MPH = 45.0
-MIN_UNTAGGED_FILL_MPH = 50
-MAX_SNAP_DIST_M = 25.0
-MAX_SNAP_DIST_UNTAGGED_M = 20.0
+MIN_TOMTOM_MPH = 25
+MAX_TOMTOM_MPH = 75
+MIN_HIGHWAY_FILL_MPH = 60
+MIN_HIGHWAY_FILL_EGO_MPH = 40.0
+MIN_LOCAL_EGO_MPH = 5.0
+MAX_SNAP_DIST_HIGHWAY_M = 25.0
+MAX_SNAP_DIST_LOCAL_M = 18.0
+MAX_SNAP_DIST_UNNAMED_M = 12.0
 MAX_OVERRIDE_DELTA_MPH = 20.0
 MS_TO_MPH = 2.2369362920544
 
-_EXCLUDED_ROAD_USE = frozenset({"RAMP", "EXIT", "LOCALSTREET", "TERMINAL", "WALKWAY"})
+_EXCLUDED_ROAD_USE = frozenset({"RAMP", "EXIT", "TERMINAL", "WALKWAY"})
 _EXCLUDED_NAME_TOKENS = ("RAMP", "EXIT", "EXPRESS", "HOV", "HOT", "TOLL")
+_ROAD_NOISE_TOKENS = frozenset({
+  "rd", "road", "st", "street", "dr", "drive", "blvd", "boulevard",
+  "ave", "avenue", "pkwy", "parkway", "ln", "lane", "ct", "court",
+  "way", "pl", "place", "cir", "circle", "ter", "terrace", "hwy",
+  "highway", "trl", "trail", "n", "s", "e", "w", "ne", "nw", "se", "sw",
+  "north", "south", "east", "west",
+})
 _SPEED_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(MPH|KPH|KM/H)", re.IGNORECASE)
 _DIGITS_RE = re.compile(r"\d+")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 def _dist_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -66,6 +80,11 @@ def _heading_diff_deg(h1: float, h2: float) -> float:
 
 def _extract_digits(text: str) -> set[str]:
   return {str(int(d)) for d in _DIGITS_RE.findall(text or "") if d}
+
+
+def _core_road_tokens(name: str) -> set[str]:
+  toks = _TOKEN_RE.findall((name or "").lower())
+  return {t for t in toks if t not in _ROAD_NOISE_TOKENS and len(t) >= 2}
 
 
 def _has_excluded_token(text: str) -> bool:
@@ -83,20 +102,17 @@ def parse_tomtom_response(
   blinker_on: bool = False,
   v_ego_ms: float = 0.0,
 ) -> float | None:
-  """Validate a TomTom reverseGeocode JSON response against all safety locks; return mph or None.
-
-  When osm_mph == 0 (untagged highway fill), additionally requires v_ego >= 45 mph, blinker off,
-  numbered highway routeName matching TomTom routeNumbers, roadUse containing LimitedAccess,
-  snap distance <= 20 m, and posted speed >= 50 mph.
-  """
+  """Validate a TomTom reverseGeocode JSON response against all safety locks; return mph or None."""
   untagged_mode = osm_mph <= 0.0
-  if untagged_mode:
-    if blinker_on or (v_ego_ms * MS_TO_MPH) < MIN_UNTAGGED_EGO_MPH:
+  road_stripped = (osm_road_name or "").strip()
+  unnamed_mode = not road_stripped
+
+  if _has_excluded_token(road_stripped):
+    return None
+
+  if unnamed_mode:
+    if not untagged_mode or blinker_on or (v_ego_ms * MS_TO_MPH) < MIN_LOCAL_EGO_MPH:
       return None
-  elif osm_mph < MIN_MAINLINE_OSM_MPH:
-    return None
-  if not (osm_road_name or "").strip() or _has_excluded_token(osm_road_name):
-    return None
 
   addrs = data.get("addresses") or []
   if not addrs:
@@ -104,11 +120,9 @@ def parse_tomtom_response(
   entry = addrs[0]
   addr = entry.get("address") or {}
 
-  # 1. Road-use guard: reject ramps, exits, and local side streets
+  # 1. Road-use guard: reject ramps, exits, terminals, walkways
   road_uses = {str(u).upper() for u in (entry.get("roadUse") or [])}
   if road_uses & _EXCLUDED_ROAD_USE:
-    return None
-  if untagged_mode and "LIMITEDACCESS" not in road_uses:
     return None
 
   # 2. Parse speed limit string ("55.00MPH" or "90.00KPH")
@@ -118,15 +132,27 @@ def parse_tomtom_response(
     return None
   val = float(m.group(1))
   unit = m.group(2).upper()
-  tt_mph = val if unit == "MPH" else (val * 0.621371)
-  tt_mph = round(tt_mph)
-  if not (45 <= tt_mph <= 80):
-    return None
-  if untagged_mode and tt_mph < MIN_UNTAGGED_FILL_MPH:
+  tt_mph = round(val if unit == "MPH" else (val * 0.621371))
+  if not (MIN_TOMTOM_MPH <= tt_mph <= 80):
     return None
 
-  # 3. Snap-distance guard
-  max_snap = MAX_SNAP_DIST_UNTAGGED_M if untagged_mode else MAX_SNAP_DIST_M
+  if unnamed_mode and tt_mph > 55:
+    return None
+
+  # 3. Untagged highway fill safety lock: prevent slow cars on side roads getting 60+ mph
+  if untagged_mode and tt_mph >= MIN_HIGHWAY_FILL_MPH:
+    if blinker_on or (v_ego_ms * MS_TO_MPH) < MIN_HIGHWAY_FILL_EGO_MPH or "LIMITEDACCESS" not in road_uses:
+      return None
+
+  # 4. Snap-distance guard (strict on local & unnamed roads)
+  is_tagged_highway = (not unnamed_mode) and tt_mph >= 45 and osm_mph >= 45.0
+  if unnamed_mode:
+    max_snap = MAX_SNAP_DIST_UNNAMED_M
+  elif is_tagged_highway:
+    max_snap = MAX_SNAP_DIST_HIGHWAY_M
+  else:
+    max_snap = MAX_SNAP_DIST_LOCAL_M
+
   pos_str = str(entry.get("position") or "")
   if "," in pos_str:
     try:
@@ -134,34 +160,39 @@ def parse_tomtom_response(
       if _dist_m(query_lat, query_lon, slat, slon) > max_snap:
         return None
     except Exception:
-      pass
+      if not is_tagged_highway:
+        return None
+  elif not is_tagged_highway:
+    return None
 
-  # 4. Express/Ramp name guard on TomTom snapped road
+  # 5. Express/Ramp name guard on TomTom snapped road
   tt_routes = [str(r) for r in (addr.get("routeNumbers") or [])]
   tt_street = str(addr.get("streetName") or "")
   tt_combined = " ".join(tt_routes + [tt_street])
   if _has_excluded_token(tt_combined):
     return None
 
-  # 5. Route-digit lock (blocks overpass snaps like US-301 crossing I-95!)
-  osm_digits = _extract_digits(osm_road_name)
-  tt_digits = _extract_digits(tt_combined)
-  if untagged_mode and not osm_digits:
-    return None
-  if osm_digits:
-    if not (osm_digits & tt_digits):
-      return None
-  else:
-    # Without route digits, require limited-access or arterial classification
-    if road_uses and not (road_uses & {"LIMITEDACCESS", "ARTERIAL"}):
-      return None
+  # 6. Route-digit lock (blocks overpass snaps like US-301 crossing I-95) or core street-name lock
+  if not unnamed_mode:
+    osm_digits = _extract_digits(road_stripped)
+    tt_digits = _extract_digits(tt_combined)
+    if osm_digits:
+      if not (osm_digits & tt_digits):
+        return None
+    else:
+      osm_core = _core_road_tokens(road_stripped)
+      tt_core = _core_road_tokens(tt_combined)
+      if not (osm_core and (osm_core & tt_core)):
+        return None
 
-  # 6. Sanity jump cap & blinker upward guard (only applicable when comparing against tagged OSM)
+  # 7. Sanity jump cap & blinker upward guard
   if not untagged_mode:
     if abs(tt_mph - osm_mph) > MAX_OVERRIDE_DELTA_MPH:
       return None
     if blinker_on and tt_mph > osm_mph:
       return None
+  elif blinker_on and tt_mph >= 45:
+    return None
 
   return float(tt_mph)
 
@@ -177,6 +208,7 @@ class TomTomSpeedLimitClient:
     self._pending_req: tuple[float, float, float, str, float] | None = None
     self._last_poll_mono = -999.0
     self._last_poll_pos: tuple[float, float] | None = None
+    self._last_poll_road = ""
     self._backoff_until_mono = 0.0
 
     # Cached last verified response: (mono_t, lat, lon, heading, osm_road_name, raw_json)
@@ -247,27 +279,34 @@ class TomTomSpeedLimitClient:
     """Non-blocking lookup; triggers background poll when due and returns cached safe mph if valid."""
     if not self.api_key:
       return None
-    untagged_mode = osm_mph <= 0.0
-    if untagged_mode:
-      if blinker_on or (v_ego_ms * MS_TO_MPH) < MIN_UNTAGGED_EGO_MPH or not _extract_digits(road_name):
-        return None
-    elif osm_mph < MIN_MAINLINE_OSM_MPH:
+    road_clean = (road_name or "").strip()
+    if _has_excluded_token(road_clean):
       return None
-    if not (road_name or "").strip() or _has_excluded_token(road_name):
+    if not road_clean and (v_ego_ms * MS_TO_MPH) < MIN_LOCAL_EGO_MPH:
       return None
 
     now = time.monotonic()
     with self._lock:
-      # Decide whether to schedule a background refresh
-      can_poll = now >= self._backoff_until_mono and (now - self._last_poll_mono) >= MIN_POLL_INTERVAL_S
-      if can_poll and self._last_poll_pos is not None:
-        moved = _dist_m(self._last_poll_pos[0], self._last_poll_pos[1], lat, lon)
-        if moved < MIN_POLL_DIST_M and (now - self._last_poll_mono) < 20.0:
-          can_poll = False
+      road_changed = road_clean != self._last_poll_road
+      elapsed = now - self._last_poll_mono
+      if now < self._backoff_until_mono:
+        can_poll = False
+      elif road_changed and elapsed >= MIN_ROAD_CHANGE_POLL_S:
+        can_poll = True
+      elif elapsed >= MIN_POLL_INTERVAL_S:
+        if self._last_poll_pos is not None:
+          moved = _dist_m(self._last_poll_pos[0], self._last_poll_pos[1], lat, lon)
+          can_poll = moved >= MIN_POLL_DIST_M or elapsed >= 20.0
+        else:
+          can_poll = True
+      else:
+        can_poll = False
+
       if can_poll:
         self._last_poll_mono = now
         self._last_poll_pos = (lat, lon)
-        self._pending_req = (lat, lon, heading_deg, road_name, osm_mph)
+        self._last_poll_road = road_clean
+        self._pending_req = (lat, lon, heading_deg, road_clean, osm_mph)
         self._event.set()
       cached = self._cached
 
@@ -280,14 +319,15 @@ class TomTomSpeedLimitClient:
       return None
     if _heading_diff_deg(c_hdg, heading_deg) > CACHE_MAX_HEADING_DIFF_DEG:
       return None
-    if c_road != road_name:
-      return None
+    if c_road != road_clean:
+      if not (c_road and road_clean and (_core_road_tokens(c_road) & _core_road_tokens(road_clean))):
+        return None
 
     return parse_tomtom_response(
       raw_data,
       query_lat=c_lat,
       query_lon=c_lon,
-      osm_road_name=road_name,
+      osm_road_name=road_clean,
       osm_mph=osm_mph,
       blinker_on=blinker_on,
       v_ego_ms=v_ego_ms,
