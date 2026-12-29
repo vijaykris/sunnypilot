@@ -1333,6 +1333,51 @@ def test_pacifica_companion_and_personal_signs():
       pass
     assert st_e._webrtc_active is False and len(stop_calls) == 1
 
+    # 4. Reality View static assets, /api/scene, coordinate normalization & view toggle checks
+    assert comp._normalize_radar_point(25.0, 3.5) == (25.0, -3.5)
+    assert comp._normalize_radar_point(25.0, -3.5) == (25.0, 3.5)
+    assert "Dashboard" in comp.INDEX_HTML and "Reality" in comp.INDEX_HTML
+    assert comp.THREE_JS_GZ_PATH.is_file() and comp.REALITY_JS_PATH.is_file()
+
+    st_rv = comp.CompanionState(
+      sign_map_path=smap_e,
+      ev_ramp_path=ev_e,
+      hybrid_hud_path=hud_e,
+    )
+    st_rv.update_snapshot(
+      {"v_ego_mph": 54.0, "v_cruise_mph": 55, "engaged": True, "gear": "D", "hv_kw": 28.0, "ev_soc_pct": 74},
+      {
+        "path": [[0, 0], [30, 0.5]],
+        "lane_lines": [{"prob": 0.95, "pts": [[0, -1.8], [30, -1.3]]}],
+        "road_edges": [{"std": 0.2, "pts": [[0, -5.5], [30, -5.0]]}],
+        "leads": [{"id": "lead1", "x": 24.0, "y": 0.0, "v_mph": 52.0, "a": 0.0, "primary": True}],
+        "tracks": [{"id": 7, "x": 18.0, "y": -3.6, "v_rel": 2.0}],
+      },
+    )
+    srv_rv = ThreadingHTTPServer(("127.0.0.1", 0), comp.make_handler(st_rv))
+    port_rv = srv_rv.server_address[1]
+    t_rv = threading.Thread(target=srv_rv.serve_forever, daemon=True)
+    t_rv.start()
+    try:
+      base_rv = f"http://127.0.0.1:{port_rv}"
+      # Uncompressed Three.js
+      js_three = urllib.request.urlopen(base_rv + "/static/three.module.min.js").read().decode("utf-8")
+      assert "Three.js" in js_three and len(js_three) > 400_000
+      # Gzipped Three.js
+      req_gz = urllib.request.Request(base_rv + "/static/three.module.min.js", headers={"Accept-Encoding": "gzip"})
+      with urllib.request.urlopen(req_gz) as resp_gz:
+        assert resp_gz.headers.get("Content-Encoding") == "gzip"
+        assert len(resp_gz.read()) > 100_000
+      # Reality View JS
+      js_rv = urllib.request.urlopen(base_rv + "/static/reality_view.js").read().decode("utf-8")
+      assert "WebGLRenderer" in js_rv and "ACESFilmicToneMapping" in js_rv
+      # /api/scene JSON
+      sc = json.loads(urllib.request.urlopen(base_rv + "/api/scene").read().decode("utf-8"))
+      assert sc["gear"] == "D" and sc["hv_kw"] == 28.0 and len(sc["leads"]) == 1 and len(sc["tracks"]) == 1
+    finally:
+      srv_rv.shutdown()
+      srv_rv.server_close()
+
 
 def test_ondevice_chassis_health_fft():
   import math

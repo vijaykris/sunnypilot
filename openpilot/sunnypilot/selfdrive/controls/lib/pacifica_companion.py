@@ -11,6 +11,8 @@ Serves a lightweight OLED dark-mode PWA on port 8088 over your iPhone hotspot or
 
 from __future__ import annotations
 
+import argparse
+import gzip
 import json
 import math
 import threading
@@ -37,9 +39,31 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides impo
 
 COMPANION_PORT = 8088
 DEFAULT_SIGN_MAP_PATH = Path("/data/pacifica_sign_map.json")
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+THREE_JS_GZ_PATH = STATIC_DIR / "three.module.min.js.gz"
+REALITY_JS_PATH = STATIC_DIR / "reality_view.js"
 WEBRTC_IDLE_TIMEOUT_S = 45.0
 SIGN_DEDUP_DIST_M = 65.0
 SIGN_DEDUP_HDG_DEG = 45.0
+MODEL_SAMPLE_IDXS = (0, 2, 4, 6, 8, 10, 12, 15, 18, 21, 24, 27, 30, 32)
+
+
+def _normalize_radar_point(d_rel: float, y_rel_left_pos: float) -> tuple[float, float]:
+  """Convert openpilot radar (dRel fwd, yRel left+) to scene coords (x fwd, y right+)."""
+  return (round(float(d_rel), 2), round(-float(y_rel_left_pos), 2))
+
+
+def _gear_label(gear_shifter: Any) -> str:
+  s = str(gear_shifter or "").lower()
+  if "park" in s:
+    return "P"
+  if "reverse" in s:
+    return "R"
+  if "neutral" in s:
+    return "N"
+  if any(k in s for k in ("drive", "sport", "low", "manumatic", "brake")):
+    return "D"
+  return "P"
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -147,17 +171,31 @@ INDEX_HTML = r"""<!doctype html>
 <meta name="theme-color" content="#000000">
 <title>Pacifica Companion</title>
 <style>
-:root { --bg:#000; --card:#141416; --line:#27272a; --txt:#f4f4f5; --mut:#9ca3af; --cyan:#38bdf8; --amber:#fbbf24; --green:#22c55e; --red:#ef4444; --orange:#f97316; }
+:root { --bg:#000; --card:#141416; --line:#27272a; --txt:#f4f4f5; --mut:#9ca3af; --cyan:#38bdf8; --blue:#3b82f6; --amber:#fbbf24; --green:#22c55e; --red:#ef4444; --orange:#f97316; }
 * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
-body { margin:0; padding:calc(env(safe-area-inset-top) + 12px) 12px calc(env(safe-area-inset-bottom) + 20px); background:var(--bg); color:var(--txt); font-family:-apple-system,system-ui,sans-serif; }
+html, body { margin:0; padding:0; background:var(--bg); color:var(--txt); font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",system-ui,sans-serif; }
+body.view-reality { overflow:hidden; height:100dvh; width:100vw; background:#101318; }
+body.view-reality.rv-light { background:#eef1f6; }
+
+/* View switcher pill */
+.seg { display:inline-flex; background:rgba(24,24,27,0.82); border:1px solid rgba(255,255,255,0.14); border-radius:999px; padding:3px; backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
+.seg button { border:none; background:transparent; color:#a1a1aa; font-size:12px; font-weight:700; padding:5px 12px; border-radius:999px; cursor:pointer; letter-spacing:.01em; }
+.seg button.active { background:#fff; color:#09090b; }
+body.rv-light .rv-hud .seg { background:rgba(255,255,255,0.78); border-color:rgba(15,23,42,0.12); }
+body.rv-light .rv-hud .seg button { color:#64748b; }
+body.rv-light .rv-hud .seg button.active { background:#0f172a; color:#fff; }
+
+/* Dashboard View */
+#dashView { padding:calc(env(safe-area-inset-top) + 12px) 12px calc(env(safe-area-inset-bottom) + 20px); }
+body.view-reality #dashView { display:none; }
 .row { display:flex; align-items:center; justify-content:space-between; gap:10px; }
 .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px; margin-bottom:12px; }
 .title { font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--mut); font-weight:700; margin-bottom:8px; }
 .big { font-size:48px; font-weight:800; line-height:1; letter-spacing:-.02em; }
 .unit { font-size:16px; color:var(--mut); font-weight:600; margin-left:4px; }
 .pill { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700; background:#222; color:var(--txt); }
-.sign-badge { min-width:58px; text-align:center; background:#fff; color:#000; border:3px solid #000; outline:1px solid #555; border-radius:8px; padding:4px 8px; font-weight:900; font-size:24px; line-height:1; }
-.sign-badge small { display:block; font-size:8px; letter-spacing:.06em; margin-bottom:2px; }
+.sign-badge { min-width:56px; text-align:center; background:#fff; color:#000; border:2.5px solid #111; border-radius:8px; padding:3px 7px; font-weight:900; font-size:22px; line-height:1; box-shadow:0 2px 10px rgba(0,0,0,0.25); }
+.sign-badge small { display:block; font-size:7.5px; letter-spacing:.06em; margin-bottom:2px; font-weight:800; }
 .bar-wrap { position:relative; height:16px; background:#222; border-radius:999px; overflow:hidden; margin:10px 0 6px; }
 .bar-fill { height:100%; width:0%; border-radius:999px; transition:width .18s linear, background-color .18s linear; background:var(--cyan); }
 .bar-v6 { position:absolute; top:0; bottom:0; width:2px; background:#fff; opacity:.75; left:93%; }
@@ -170,94 +208,227 @@ body { margin:0; padding:calc(env(safe-area-inset-top) + 12px) 12px calc(env(saf
 video { width:100%; border-radius:12px; background:#09090b; margin-top:10px; display:none; aspect-ratio:16/9; object-fit:cover; }
 .sign-item { display:flex; align-items:center; justify-content:space-between; padding:8px 0; border-top:1px solid var(--line); font-size:13px; }
 .sign-item:first-child { border-top:none; padding-top:2px; }
-.toast { position:fixed; left:50%; bottom:calc(env(safe-area-inset-bottom) + 20px); transform:translateX(-50%); background:#18181b; border:1px solid #38bdf8; color:#fff; padding:9px 16px; border-radius:999px; font-size:13px; font-weight:700; display:none; z-index:99; }
+
+/* Reality View (Tesla FSD full-viewport) */
+#realityView { display:none; position:fixed; inset:0; width:100vw; height:100dvh; overflow:hidden; touch-action:none; }
+body.view-reality #realityView { display:block; }
+#rvCanvas { width:100%; height:100%; display:block; touch-action:none; }
+.rv-hud { position:fixed; inset:0; pointer-events:none; display:flex; flex-direction:column; justify-content:space-between; padding:calc(env(safe-area-inset-top) + 12px) calc(env(safe-area-inset-right) + 16px) calc(env(safe-area-inset-bottom) + 12px) calc(env(safe-area-inset-left) + 16px); }
+.rv-top { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+.rv-hud button, .rv-hud .seg, .rv-hud .rv-chip { pointer-events:auto; }
+.rv-spd-block { color:#f8fafc; text-shadow:0 2px 14px rgba(0,0,0,0.42); }
+body.rv-light .rv-spd-block { color:#0f172a; text-shadow:none; }
+.rv-spd-num { font-size:56px; font-weight:600; line-height:.92; letter-spacing:-.04em; font-variant-numeric:tabular-nums; }
+.rv-spd-meta { display:flex; align-items:center; gap:10px; margin-top:4px; font-size:12px; font-weight:600; color:rgba(241,245,249,0.7); }
+body.rv-light .rv-spd-meta { color:rgba(15,23,42,0.58); }
+.rv-gears { display:inline-flex; gap:6px; letter-spacing:.04em; }
+.rv-gears span { opacity:.42; }
+.rv-gears span.on { opacity:1; color:#fff; font-weight:800; }
+body.rv-light .rv-gears span.on { color:#0f172a; }
+/* Tesla-style bidirectional Regen / Power bar */
+.rv-pwr-wrap { position:relative; width:min(160px, 38vw); height:4px; background:rgba(255,255,255,0.16); border-radius:999px; margin-top:8px; overflow:visible; }
+body.rv-light .rv-pwr-wrap { background:rgba(15,23,42,0.14); }
+.rv-pwr-center { position:absolute; left:30%; top:-2px; bottom:-2px; width:1.5px; background:rgba(255,255,255,0.55); }
+body.rv-light .rv-pwr-center { background:rgba(15,23,42,0.45); }
+.rv-pwr-v6 { position:absolute; left:94%; top:-2px; bottom:-2px; width:1.5px; background:rgba(255,255,255,0.65); }
+body.rv-light .rv-pwr-v6 { background:rgba(15,23,42,0.55); }
+.rv-pwr-fill { position:absolute; top:0; bottom:0; left:30%; width:0%; border-radius:999px; background:#38bdf8; transition:all .14s linear; }
+.rv-pwr-txt { font-size:11px; font-weight:700; margin-top:5px; color:rgba(226,232,240,0.82); letter-spacing:.02em; font-variant-numeric:tabular-nums; }
+body.rv-light .rv-pwr-txt { color:rgba(15,23,42,0.72); }
+
+.rv-right { display:flex; flex-direction:column; align-items:flex-end; gap:8px; }
+.rv-ap-row { display:flex; align-items:center; gap:8px; }
+.rv-wheel { width:34px; height:34px; border-radius:50%; background:rgba(15,23,42,0.58); border:1px solid rgba(255,255,255,0.16); display:flex; align-items:center; justify-content:center; backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); }
+.rv-wheel.engaged { background:rgba(37,99,235,0.92); border-color:#60a5fa; box-shadow:0 0 18px rgba(59,130,246,0.55); }
+body.rv-light .rv-wheel { background:rgba(255,255,255,0.82); border-color:rgba(15,23,42,0.12); }
+body.rv-light .rv-wheel.engaged { background:#2563eb; border-color:#2563eb; }
+.rv-max { display:flex; flex-direction:column; align-items:center; justify-content:center; min-width:44px; padding:3px 7px; border-radius:10px; background:rgba(15,23,42,0.62); border:1px solid rgba(255,255,255,0.16); color:#fff; backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); line-height:1.02; }
+.rv-max small { font-size:7.5px; letter-spacing:.06em; color:#60a5fa; font-weight:800; }
+.rv-max span { font-size:17px; font-weight:700; font-variant-numeric:tabular-nums; }
+body.rv-light .rv-max { background:rgba(255,255,255,0.84); border-color:rgba(15,23,42,0.12); color:#0f172a; }
+
+.rv-bottom { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.rv-road { font-size:12px; font-weight:600; color:rgba(241,245,249,0.78); background:rgba(15,23,42,0.54); border:1px solid rgba(255,255,255,0.12); border-radius:999px; padding:6px 12px; backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); max-width:46vw; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+body.rv-light .rv-road { background:rgba(255,255,255,0.78); border-color:rgba(15,23,42,0.10); color:#0f172a; }
+.rv-actions { display:flex; align-items:center; gap:6px; }
+.rv-chip { border:1px solid rgba(255,255,255,0.16); background:rgba(15,23,42,0.62); color:#f8fafc; border-radius:999px; padding:6px 11px; font-size:11.5px; font-weight:700; cursor:pointer; backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); }
+.rv-chip.on { background:#2563eb; border-color:#60a5fa; color:#fff; }
+body.rv-light .rv-chip { background:rgba(255,255,255,0.82); border-color:rgba(15,23,42,0.12); color:#0f172a; }
+body.rv-light .rv-chip.on { background:#2563eb; color:#fff; border-color:#2563eb; }
+
+/* Quick floating speed-tag sheet inside Reality View */
+.rv-tag-sheet { display:none; position:fixed; left:50%; bottom:calc(env(safe-area-inset-bottom) + 60px); transform:translateX(-50%); background:rgba(15,23,42,0.9); border:1px solid rgba(255,255,255,0.16); border-radius:16px; padding:10px; backdrop-filter:blur(18px); -webkit-backdrop-filter:blur(18px); z-index:40; pointer-events:auto; width:min(92vw, 390px); }
+.rv-tag-sheet.open { display:block; }
+.rv-tag-sheet .grid-speeds { gap:6px; }
+.rv-tag-sheet .spd-btn { padding:9px 0; font-size:16px; }
+
+.toast { position:fixed; left:50%; bottom:calc(env(safe-area-inset-bottom) + 22px); transform:translateX(-50%); background:#18181b; border:1px solid #38bdf8; color:#fff; padding:9px 16px; border-radius:999px; font-size:13px; font-weight:700; display:none; z-index:99; }
 </style>
 </head>
 <body>
-<div class="row" style="margin-bottom:10px">
-  <div>
-    <div style="font-size:18px;font-weight:800">Pacifica Hybrid</div>
-    <div id="road" style="font-size:13px;color:var(--mut)">Connecting...</div>
-  </div>
-  <div id="conn" class="pill">OFFLINE</div>
-</div>
 
-<div class="card">
-  <div class="row">
-    <div>
-      <span id="spd" class="big">--</span><span class="unit">mph</span>
-      <div style="font-size:13px;color:var(--mut);margin-top:4px">Set: <strong id="vset">--</strong> mph &middot; <span id="engState">Standby</span></div>
+<!-- ==================== DEFAULT DASHBOARD VIEW ==================== -->
+<div id="dashView">
+  <div class="row" style="margin-bottom:10px">
+    <div style="min-width:0">
+      <div style="font-size:18px;font-weight:800">Pacifica Hybrid</div>
+      <div id="road" style="font-size:13px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Connecting...</div>
     </div>
-    <div class="sign-badge"><small id="slimSrc">LIMIT</small><span id="slim">--</span></div>
-  </div>
-</div>
-
-<div class="card">
-  <div class="row">
-    <div class="title" style="margin:0">Hybrid Power (0x2BD)</div>
-    <div id="hvBadge" class="pill">EV -- kW</div>
-  </div>
-  <div class="bar-wrap"><div id="hvBar" class="bar-fill"></div><div class="bar-v6" title="V6 ~70 kW"></div></div>
-  <div class="row" style="font-size:13px;color:var(--mut)">
-    <span id="hvText">-- kW</span>
-    <span>EV SOC: <strong id="soc" style="color:var(--txt)">--%</strong></span>
-  </div>
-</div>
-
-<div class="card">
-  <div class="row" style="margin-bottom:8px">
-    <div class="title" style="margin:0">Live Speed Limit Tag</div>
-    <span id="gpsStat" style="font-size:12px;color:var(--mut)">GPS --</span>
-  </div>
-  <div class="grid-speeds" id="spdGrid"></div>
-</div>
-
-<div class="card">
-  <div class="row">
-    <div class="title" style="margin:0">Live Camera (webrtcd)</div>
-    <div class="row" style="gap:6px">
-      <button id="camRoad" class="btn on" onclick="setCam('road')">Road</button>
-      <button id="camWide" class="btn" onclick="setCam('wideRoad')">Wide</button>
-      <button id="camToggle" class="btn" onclick="toggleStream()">Start</button>
+    <div class="row" style="gap:6px;flex-shrink:0">
+      <div class="seg" role="tablist" aria-label="View mode">
+        <button id="segDash1" class="active" onclick="setView('dashboard')">Dashboard</button>
+        <button id="segReal1" onclick="setView('reality')">Reality</button>
+      </div>
+      <div id="conn" class="pill">OFFLINE</div>
     </div>
   </div>
-  <video id="video" autoplay playsinline muted></video>
-  <div id="camMsg" style="font-size:12px;color:var(--mut);margin-top:6px">Off (zero hotspot load until you tap Start).</div>
-</div>
 
-<div class="card">
-  <div class="title">Quick Toggles</div>
-  <div class="row">
-    <button id="togEv" class="btn" style="flex:1" onclick="toggleOpt('ev_ramp')">EV Ramp: --</button>
-    <button id="togHud" class="btn" style="flex:1" onclick="toggleOpt('hybrid_hud')">Hybrid HUD: --</button>
+  <div class="card">
+    <div class="row">
+      <div>
+        <span id="spd" class="big">--</span><span class="unit">mph</span>
+        <div style="font-size:13px;color:var(--mut);margin-top:4px">Set: <strong id="vset">--</strong> mph &middot; <span id="engState">Standby</span></div>
+      </div>
+      <div class="sign-badge"><small id="slimSrc">LIMIT</small><span id="slim">--</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div class="title" style="margin:0">Hybrid Power (0x2BD)</div>
+      <div id="hvBadge" class="pill">EV -- kW</div>
+    </div>
+    <div class="bar-wrap"><div id="hvBar" class="bar-fill"></div><div class="bar-v6" title="V6 ~70 kW"></div></div>
+    <div class="row" style="font-size:13px;color:var(--mut)">
+      <span id="hvText">-- kW</span>
+      <span>EV SOC: <strong id="soc" style="color:var(--txt)">--%</strong></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:8px">
+      <div class="title" style="margin:0">Live Speed Limit Tag</div>
+      <span id="gpsStat" style="font-size:12px;color:var(--mut)">GPS --</span>
+    </div>
+    <div class="grid-speeds" id="spdGrid"></div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div class="title" style="margin:0">Live Camera (webrtcd)</div>
+      <div class="row" style="gap:6px">
+        <button id="camRoad" class="btn on" onclick="setCam('road')">Road</button>
+        <button id="camWide" class="btn" onclick="setCam('wideRoad')">Wide</button>
+        <button id="camToggle" class="btn" onclick="toggleStream()">Start</button>
+      </div>
+    </div>
+    <video id="video" autoplay playsinline muted></video>
+    <div id="camMsg" style="font-size:12px;color:var(--mut);margin-top:6px">Off (zero hotspot load until you tap Start).</div>
+  </div>
+
+  <div class="card">
+    <div class="title">Quick Toggles</div>
+    <div class="row">
+      <button id="togEv" class="btn" style="flex:1" onclick="toggleOpt('ev_ramp')">EV Ramp: --</button>
+      <button id="togHud" class="btn" style="flex:1" onclick="toggleOpt('hybrid_hud')">Hybrid HUD: --</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:6px">
+      <div class="title" style="margin:0">Confirmed Signs (<span id="signCnt">0</span>)</div>
+      <button class="btn" style="padding:4px 10px;font-size:12px" onclick="refreshSigns()">Refresh</button>
+    </div>
+    <div id="signList" style="color:var(--mut);font-size:13px">No custom signs yet.</div>
   </div>
 </div>
 
-<div class="card">
-  <div class="row" style="margin-bottom:6px">
-    <div class="title" style="margin:0">Confirmed Signs (<span id="signCnt">0</span>)</div>
-    <button class="btn" style="padding:4px 10px;font-size:12px" onclick="refreshSigns()">Refresh</button>
+<!-- ==================== TESLA FSD 3D REALITY VIEW ==================== -->
+<div id="realityView">
+  <canvas id="rvCanvas"></canvas>
+  <div class="rv-hud">
+    <div class="rv-top">
+      <div class="rv-spd-block">
+        <div id="rvSpd" class="rv-spd-num">--</div>
+        <div class="rv-spd-meta">
+          <span>MPH</span>
+          <span class="rv-gears">
+            <span id="gP" class="on">P</span><span id="gR">R</span><span id="gN">N</span><span id="gD">D</span>
+          </span>
+        </div>
+        <div class="rv-pwr-wrap">
+          <div class="rv-pwr-center"></div>
+          <div class="rv-pwr-v6"></div>
+          <div id="rvPwrFill" class="rv-pwr-fill"></div>
+        </div>
+        <div id="rvPwrTxt" class="rv-pwr-txt">EV -- kW &middot; --%</div>
+      </div>
+
+      <div class="rv-right">
+        <div class="seg" role="tablist" aria-label="View mode">
+          <button id="segDash2" onclick="setView('dashboard')">Dashboard</button>
+          <button id="segReal2" class="active" onclick="setView('reality')">Reality</button>
+        </div>
+        <div class="rv-ap-row">
+          <div id="rvWheel" class="rv-wheel" title="Steering Assist">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.2"/><path d="M3.5 11.5h6.3M14.2 11.5h6.3M12 14.2V21"/>
+            </svg>
+          </div>
+          <div class="rv-max"><small>MAX</small><span id="rvMax">--</span></div>
+          <div class="sign-badge"><small id="rvSlimSrc">LIMIT</small><span id="rvSlim">--</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="rv-bottom">
+      <div id="rvRoad" class="rv-road">Pacifica Hybrid</div>
+      <div class="rv-actions">
+        <button id="rvRecenter" class="rv-chip" style="display:none" onclick="recenterCam()">Recenter</button>
+        <button id="rvTagBtn" class="rv-chip" onclick="toggleTagSheet()">Tag</button>
+        <button id="rvThemeBtn" class="rv-chip" onclick="toggleTheme()">Light</button>
+        <button id="rvDemoBtn" class="rv-chip" onclick="toggleDemo()">Demo</button>
+      </div>
+    </div>
   </div>
-  <div id="signList" style="color:var(--mut);font-size:13px">No custom signs yet.</div>
+
+  <div id="rvTagSheet" class="rv-tag-sheet">
+    <div class="row" style="margin-bottom:8px">
+      <span style="font-size:11px;font-weight:800;letter-spacing:.08em;color:#94a3b8;text-transform:uppercase">Tag Speed Limit</span>
+      <button class="rv-chip" style="padding:3px 9px" onclick="toggleTagSheet(false)">Close</button>
+    </div>
+    <div class="grid-speeds" id="rvSpdGrid"></div>
+  </div>
 </div>
 
 <div id="toast" class="toast"></div>
 
 <script>
 const SPEEDS = [25,30,35,40,45,50,55,60,65,70];
+const qs = new URLSearchParams(location.search);
+let currentView = qs.get('view') || localStorage.getItem('pacifica_view') || 'dashboard';
+let rvTheme = qs.get('theme') || localStorage.getItem('pacifica_rv_theme') || 'dark';
+let rvDemo = qs.get('demo') === '1';
 let live = {};
 let cam = 'road';
 let pc = null;
 let pingTimer = null;
+let rvInstance = null;
+let rvLoading = false;
+let pollTimer = null;
 
-const grid = document.getElementById('spdGrid');
-SPEEDS.forEach(s => {
-  const b = document.createElement('button');
-  b.className = 'spd-btn';
-  b.textContent = s;
-  b.onclick = () => tagSpeed(s);
-  grid.appendChild(b);
-});
+function buildSpeedButtons(containerId, closeSheet) {
+  const el = document.getElementById(containerId);
+  SPEEDS.forEach(s => {
+    const b = document.createElement('button');
+    b.className = 'spd-btn';
+    b.textContent = s;
+    b.onclick = () => { tagSpeed(s); if (closeSheet) toggleTagSheet(false); };
+    el.appendChild(b);
+  });
+}
+buildSpeedButtons('spdGrid', false);
+buildSpeedButtons('rvSpdGrid', true);
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -267,9 +438,126 @@ function toast(msg) {
   toast._t = setTimeout(() => el.style.display = 'none', 2200);
 }
 
-async function pollLive() {
+function applyThemeUI() {
+  document.body.classList.toggle('rv-light', rvTheme === 'light');
+  document.getElementById('rvThemeBtn').textContent = rvTheme === 'light' ? 'Dark' : 'Light';
+  if (rvInstance) rvInstance.applyTheme(rvTheme);
+}
+
+function toggleTheme() {
+  rvTheme = rvTheme === 'light' ? 'dark' : 'light';
+  localStorage.setItem('pacifica_rv_theme', rvTheme);
+  applyThemeUI();
+}
+
+function toggleDemo() {
+  rvDemo = !rvDemo;
+  document.getElementById('rvDemoBtn').classList.toggle('on', rvDemo);
+  if (rvInstance) rvInstance.setDemoMode(rvDemo);
+  toast(rvDemo ? 'Demo traffic ON' : 'Demo OFF (live data)');
+}
+
+function toggleTagSheet(force) {
+  const el = document.getElementById('rvTagSheet');
+  const open = typeof force === 'boolean' ? force : !el.classList.contains('open');
+  el.classList.toggle('open', open);
+}
+
+function recenterCam() {
+  if (rvInstance) rvInstance.recenter();
+}
+
+async function ensureRealityView() {
+  if (rvInstance || rvLoading) return;
+  rvLoading = true;
   try {
-    const r = await fetch('/api/live', {cache:'no-store'});
+    const mod = await import('/static/reality_view.js');
+    const canvas = document.getElementById('rvCanvas');
+    rvInstance = new mod.RealityView(canvas, {
+      theme: rvTheme,
+      demoMode: rvDemo,
+      onCameraStateChange: (orbited) => {
+        document.getElementById('rvRecenter').style.display = orbited ? 'inline-block' : 'none';
+      },
+    });
+    if (currentView === 'reality') rvInstance.start();
+  } catch (e) {
+    toast('3D load error: ' + e.message);
+  } finally {
+    rvLoading = false;
+  }
+}
+
+function setView(v) {
+  currentView = v === 'reality' ? 'reality' : 'dashboard';
+  localStorage.setItem('pacifica_view', currentView);
+  const isReal = currentView === 'reality';
+  document.body.classList.toggle('view-reality', isReal);
+  document.getElementById('segDash1').classList.toggle('active', !isReal);
+  document.getElementById('segReal1').classList.toggle('active', isReal);
+  document.getElementById('segDash2').classList.toggle('active', !isReal);
+  document.getElementById('segReal2').classList.toggle('active', isReal);
+  document.getElementById('rvDemoBtn').classList.toggle('on', rvDemo);
+  applyThemeUI();
+  if (isReal) {
+    ensureRealityView().then(() => {
+      if (rvInstance) { rvInstance.resize(); rvInstance.start(); }
+    });
+  } else {
+    if (rvInstance) rvInstance.stop();
+    toggleTagSheet(false);
+  }
+  restartPoller();
+}
+
+function updateRealityHUD(d) {
+  const spd = d.v_ego_mph != null ? Math.round(d.v_ego_mph) : '--';
+  document.getElementById('rvSpd').textContent = spd;
+  document.getElementById('rvMax').textContent = d.v_cruise_mph > 0 ? d.v_cruise_mph : '--';
+  document.getElementById('rvSlim').textContent = d.speed_limit_mph > 0 ? d.speed_limit_mph : '--';
+  document.getElementById('rvSlimSrc').textContent = d.speed_limit_source === 'personal' ? 'MY SIGN' : 'LIMIT';
+  document.getElementById('rvRoad').textContent = d.road_name || (d.gps_ok ? `${d.lat.toFixed(4)}, ${d.lon.toFixed(4)}` : 'Pacifica Hybrid');
+
+  const g = (d.gear || 'P').toUpperCase();
+  ['P','R','N','D'].forEach(k => document.getElementById('g' + k).classList.toggle('on', g === k));
+  const wh = document.getElementById('rvWheel');
+  wh.classList.toggle('engaged', !!d.engaged);
+  wh.style.color = d.engaged ? '#fff' : (rvTheme === 'light' ? '#475569' : '#94a3b8');
+
+  // Tesla bidirectional Regen (0..30%) / Power (30..100%)
+  const kw = d.hv_kw;
+  const soc = d.ev_soc_pct;
+  const rpm = d.engine_rpm || 0;
+  const pad = !!d.brake_pad;
+  const fill = document.getElementById('rvPwrFill');
+  const txt = document.getElementById('rvPwrTxt');
+  const socTxt = soc != null ? `${soc}%` : '--%';
+  if (kw == null) {
+    fill.style.left = '30%'; fill.style.width = '0%';
+    txt.textContent = `STANDBY · ${socTxt}`;
+  } else {
+    const kwi = Math.round(kw);
+    if (rpm >= 400) {
+      fill.style.left = '30%'; fill.style.width = '70%'; fill.style.background = '#ef4444';
+      txt.textContent = `V6 ${rpm} rpm · ${socTxt}`;
+    } else if (kw < -0.5) {
+      const w = Math.min(30, (Math.abs(kw) / 40) * 30);
+      fill.style.left = `${30 - w}%`; fill.style.width = `${w}%`;
+      fill.style.background = pad ? '#f97316' : '#22c55e';
+      txt.textContent = `${kwi} kW ${pad ? 'PAD' : 'REGEN'} · ${socTxt}`;
+    } else {
+      const w = Math.min(70, (Math.max(0, kw) / 75) * 70);
+      fill.style.left = '30%'; fill.style.width = `${w}%`;
+      fill.style.background = kw >= 50 ? '#fbbf24' : '#38bdf8';
+      txt.textContent = `${kwi} kW EV · ${socTxt}`;
+    }
+  }
+}
+
+async function pollOnce() {
+  try {
+    const url = currentView === 'reality' ? '/api/scene' : '/api/live';
+    const r = await fetch(url, {cache:'no-store'});
     const d = await r.json();
     live = d;
     document.getElementById('conn').textContent = 'LIVE';
@@ -315,11 +603,33 @@ async function pollLive() {
     hudB.textContent = `Hybrid HUD: ${d.hybrid_hud_mode}`;
     hudB.className = 'btn ' + (d.hybrid_hud_mode === 'on' ? 'on' : '');
     document.getElementById('signCnt').textContent = d.signs_count;
+
+    if (currentView === 'reality') {
+      if (rvInstance) {
+        rvInstance.updateScene(d);
+        updateRealityHUD(rvDemo ? rvInstance.sceneData : d);
+      } else {
+        updateRealityHUD(d);
+      }
+    }
   } catch (e) {
     document.getElementById('conn').textContent = 'RETRYING';
     document.getElementById('conn').style.background = '#7f1d1d';
   }
 }
+
+function restartPoller() {
+  clearInterval(pollTimer);
+  pollTimer = setInterval(pollOnce, currentView === 'reality' ? 120 : 500);
+  pollOnce();
+}
+
+// Keep Reality HUD numbers synced even when Demo animation runs smoothly
+setInterval(() => {
+  if (currentView === 'reality' && rvDemo && rvInstance) {
+    updateRealityHUD(rvInstance.sceneData);
+  }
+}, 200);
 
 async function tagSpeed(mph) {
   if (!live.gps_ok) { toast('No live GPS lock yet'); return; }
@@ -329,7 +639,7 @@ async function tagSpeed(mph) {
     body: JSON.stringify({speed_mph:mph, lat:live.lat, lon:live.lon, heading_deg:live.heading_deg, road_name:live.road_name || ''})
   });
   const d = await r.json();
-  if (r.ok) { toast(`Saved ${mph} mph here`); refreshSigns(); }
+  if (r.ok) { toast(`Saved ${mph} mph here`); refreshSigns(); pollOnce(); }
   else toast(d.error || 'Save failed');
 }
 
@@ -337,7 +647,7 @@ async function toggleOpt(key) {
   const cur = key === 'ev_ramp' ? live.ev_ramp_mode : live.hybrid_hud_mode;
   const next = cur === 'on' ? 'off' : 'on';
   await fetch('/api/toggles', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({[key]: next})});
-  pollLive();
+  pollOnce();
   toast(`${key === 'ev_ramp' ? 'EV Ramp' : 'Hybrid HUD'} -> ${next}`);
 }
 
@@ -446,8 +756,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') stopStreamBeacon();
 });
 
-setInterval(pollLive, 500);
-pollLive();
+setView(currentView);
 refreshSigns();
 </script>
 </body>
@@ -479,6 +788,14 @@ class CompanionState:
       "v_ego_mph": None,
       "v_cruise_mph": 0,
       "engaged": False,
+      "gear": "P",
+      "steer_deg": 0.0,
+      "left_blinker": False,
+      "right_blinker": False,
+      "left_blindspot": False,
+      "right_blindspot": False,
+      "brake_pressed": False,
+      "gas_pressed": False,
       "road_name": "",
       "osm_speed_limit_mph": 0,
       "speed_limit_mph": 0,
@@ -491,6 +808,13 @@ class CompanionState:
       "ev_soc_pct": None,
       "engine_rpm": 0,
       "brake_pad": False,
+    }
+    self._scene: dict[str, Any] = {
+      "path": [],
+      "lane_lines": [],
+      "road_edges": [],
+      "leads": [],
+      "tracks": [],
     }
     self._webrtc_active = False
     self._webrtc_last_ping = 0.0
@@ -532,9 +856,18 @@ class CompanionState:
     snap["signs_count"] = len(load_sign_map(self.sign_map_path))
     return snap
 
-  def update_snapshot(self, patch: dict[str, Any]) -> None:
+  def update_snapshot(self, patch: dict[str, Any], scene_patch: dict[str, Any] | None = None) -> None:
     with self._lock:
       self._snapshot.update(patch)
+      if scene_patch is not None:
+        self._scene.update(scene_patch)
+
+  def get_scene(self) -> dict[str, Any]:
+    out = self.get_live()
+    with self._lock:
+      for k, v in self._scene.items():
+        out[k] = v
+    return out
 
   def start_webrtc(self, sdp: str, camera: str) -> dict[str, Any]:
     cam = camera if camera in ("road", "wideRoad", "driver") else "road"
@@ -586,11 +919,13 @@ def make_handler(state: CompanionState):
   class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def _send_bytes(self, code: int, body: bytes, content_type: str) -> None:
+    def _send_bytes(self, code: int, body: bytes, content_type: str, *, cache: str = "no-store", encoding: str | None = None) -> None:
       self.send_response(code)
       self.send_header("Content-Type", content_type)
       self.send_header("Content-Length", str(len(body)))
-      self.send_header("Cache-Control", "no-store")
+      self.send_header("Cache-Control", cache)
+      if encoding:
+        self.send_header("Content-Encoding", encoding)
       self.end_headers()
       if self.command != "HEAD":
         self.wfile.write(body)
@@ -610,8 +945,25 @@ def make_handler(state: CompanionState):
         self._send_bytes(200, INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
       elif path == "/api/live":
         self._send_json(state.get_live())
+      elif path == "/api/scene":
+        self._send_json(state.get_scene())
       elif path == "/api/signs":
         self._send_json(load_sign_map(state.sign_map_path))
+      elif path == "/static/three.module.min.js":
+        if not THREE_JS_GZ_PATH.is_file():
+          self._send_json({"error": "three.module.min.js.gz missing"}, 404)
+          return
+        gz_bytes = THREE_JS_GZ_PATH.read_bytes()
+        accept = self.headers.get("Accept-Encoding", "")
+        if "gzip" in accept.lower():
+          self._send_bytes(200, gz_bytes, "application/javascript; charset=utf-8", cache="public, max-age=86400", encoding="gzip")
+        else:
+          self._send_bytes(200, gzip.decompress(gz_bytes), "application/javascript; charset=utf-8", cache="public, max-age=86400")
+      elif path == "/static/reality_view.js":
+        if not REALITY_JS_PATH.is_file():
+          self._send_json({"error": "reality_view.js missing"}, 404)
+          return
+        self._send_bytes(200, REALITY_JS_PATH.read_bytes(), "application/javascript; charset=utf-8", cache="no-store")
       else:
         self._send_json({"error": "not found"}, 404)
 
@@ -677,15 +1029,33 @@ def make_handler(state: CompanionState):
   return Handler
 
 
+def _sample_xy(xyzt: Any) -> list[list[float]]:
+  xs = getattr(xyzt, "x", None)
+  ys = getattr(xyzt, "y", None)
+  if xs is None or ys is None:
+    return []
+  n = min(len(xs), len(ys))
+  if n == 0:
+    return []
+  pts: list[list[float]] = []
+  for idx in MODEL_SAMPLE_IDXS:
+    if idx < n:
+      pts.append([round(float(xs[idx]), 2), round(float(ys[idx]), 2)])
+  if (n - 1) not in MODEL_SAMPLE_IDXS and n > 0:
+    pts.append([round(float(xs[n - 1]), 2), round(float(ys[n - 1]), 2)])
+  return pts
+
+
 def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> None:
   import openpilot.cereal.messaging as messaging
   from openpilot.common.constants import CV
 
+  opt_svcs = ["gpsLocationExternal", "gpsLocation", "liveMapDataSP", "longitudinalPlanSP", "modelV2", "radarState", "radarTracks"]
   sm = messaging.SubMaster(
-    ["carState", "selfdriveState", "gpsLocationExternal", "gpsLocation", "liveMapDataSP", "longitudinalPlanSP"],
-    ignore_alive=["gpsLocationExternal", "gpsLocation", "liveMapDataSP", "longitudinalPlanSP"],
-    ignore_avg_freq=["gpsLocationExternal", "gpsLocation", "liveMapDataSP", "longitudinalPlanSP"],
-    ignore_valid=["gpsLocationExternal", "gpsLocation", "liveMapDataSP", "longitudinalPlanSP"],
+    ["carState", "selfdriveState"] + opt_svcs,
+    ignore_alive=opt_svcs,
+    ignore_avg_freq=opt_svcs,
+    ignore_valid=opt_svcs,
   )
   while not stop_event.is_set():
     try:
@@ -693,11 +1063,22 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
     except Exception:
       pass
     patch: dict[str, Any] = {}
+    scene_patch: dict[str, Any] = {}
+    v_ego_ms = 0.0
     try:
       if sm.updated["carState"] or sm.recv_frame["carState"] > 0:
         cs = sm["carState"]
-        patch["v_ego_mph"] = round(float(cs.vEgo) * CV.MS_TO_MPH, 1)
+        v_ego_ms = float(cs.vEgo)
+        patch["v_ego_mph"] = round(v_ego_ms * CV.MS_TO_MPH, 1)
         patch["v_cruise_mph"] = round(float(cs.vCruise) * CV.KPH_TO_MPH) if 0 < cs.vCruise < 250 else 0
+        patch["gear"] = _gear_label(cs.gearShifter)
+        patch["steer_deg"] = round(float(cs.steeringAngleDeg), 1)
+        patch["left_blinker"] = bool(cs.leftBlinker)
+        patch["right_blinker"] = bool(cs.rightBlinker)
+        patch["left_blindspot"] = bool(cs.leftBlindspot)
+        patch["right_blindspot"] = bool(cs.rightBlindspot)
+        patch["brake_pressed"] = bool(cs.brakePressed)
+        patch["gas_pressed"] = bool(cs.gasPressed)
     except Exception:
       pass
 
@@ -733,6 +1114,66 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
       pass
 
     try:
+      if sm.recv_frame["modelV2"] > 0:
+        md = sm["modelV2"]
+        scene_patch["path"] = _sample_xy(md.position)
+        probs = list(md.laneLineProbs) if hasattr(md, "laneLineProbs") else []
+        lanes = []
+        for i, ln in enumerate(md.laneLines):
+          p = round(float(probs[i]), 2) if i < len(probs) else 0.5
+          lanes.append({"prob": p, "pts": _sample_xy(ln)})
+        scene_patch["lane_lines"] = lanes
+        stds = list(md.roadEdgeStds) if hasattr(md, "roadEdgeStds") else []
+        edges = []
+        for i, ed in enumerate(md.roadEdges):
+          s = round(float(stds[i]), 2) if i < len(stds) else 1.0
+          edges.append({"std": s, "pts": _sample_xy(ed)})
+        scene_patch["road_edges"] = edges
+    except Exception:
+      pass
+
+    leads_out: list[dict[str, Any]] = []
+    try:
+      if sm.recv_frame["radarState"] > 0:
+        rs = sm["radarState"]
+        for label, ld, primary in (("lead1", rs.leadOne, True), ("lead2", rs.leadTwo, False)):
+          if ld.present and 0.5 < ld.dRel < 130.0:
+            x, y = _normalize_radar_point(ld.dRel, ld.yRel)
+            leads_out.append({
+              "id": label,
+              "x": x,
+              "y": y,
+              "v_mph": round(float(ld.vLeadK) * CV.MS_TO_MPH, 1),
+              "a": round(float(ld.aLeadK), 2),
+              "primary": primary,
+            })
+        scene_patch["leads"] = leads_out
+    except Exception:
+      pass
+
+    try:
+      if sm.recv_frame["radarTracks"] > 0:
+        rt = sm["radarTracks"]
+        tracks_out: list[dict[str, Any]] = []
+        for pt in rt.points:
+          d_rel = float(pt.dRel)
+          y_rel = float(pt.yRel)
+          v_rel = float(pt.vRel)
+          if not (3.0 < d_rel < 115.0 and abs(y_rel) < 12.0):
+            continue
+          if v_ego_ms > 5.0 and abs(v_rel + v_ego_ms) < 2.0 and abs(y_rel) > 2.2:
+            continue
+          x, y = _normalize_radar_point(d_rel, y_rel)
+          if any(abs(x - l["x"]) < 3.0 and abs(y - l["y"]) < 1.6 for l in leads_out):
+            continue
+          tracks_out.append({"id": int(pt.trackId), "x": x, "y": y, "v_rel": round(v_rel, 2)})
+          if len(tracks_out) >= 8:
+            break
+        scene_patch["tracks"] = tracks_out
+    except Exception:
+      pass
+
+    try:
       hud = json.loads(state.hybrid_shm_path.read_text(encoding="utf-8"))
       if (time.monotonic() - float(hud.get("t", -999.0))) <= 1.5:
         patch["hv_kw"] = float(hud.get("kw", 0.0))
@@ -744,13 +1185,13 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
     except Exception:
       patch["hv_kw"] = None
 
-    if patch:
-      state.update_snapshot(patch)
+    if patch or scene_patch:
+      state.update_snapshot(patch, scene_patch or None)
     try:
       state.check_webrtc_watchdog()
     except Exception:
       pass
-    stop_event.wait(0.2)
+    stop_event.wait(0.1)
 
 
 class CompanionHTTPServer(ThreadingHTTPServer):
@@ -758,12 +1199,60 @@ class CompanionHTTPServer(ThreadingHTTPServer):
   allow_reuse_address = True
 
 
+def _demo_poller(state: CompanionState, stop_event: threading.Event) -> None:
+  t0 = time.monotonic()
+  while not stop_event.is_set():
+    t = time.monotonic() - t0
+    curve = math.sin(t * 0.24) * 0.0032
+    xs = [0, 3, 7, 12, 18, 25, 33, 42, 52, 64, 78, 92, 108, 125]
+    path = [[x, round(curve * x * x, 2)] for x in xs]
+    lanes = [{"prob": 0.94, "pts": [[x, round(curve * x * x + off, 2)] for x in xs]} for off in (-5.45, -1.82, 1.82, 5.45)]
+    edges = [{"std": 0.2, "pts": [[x, round(curve * x * x + off, 2)] for x in xs]} for off in (-6.2, 6.2)]
+    v_mph = round(52.0 + math.sin(t * 0.55) * 4.5, 1)
+    hv_kw = round(26.0 + math.sin(t * 0.65) * 19.0, 1)
+    lx = round(24.5 + math.sin(t * 0.7) * 3.0, 2)
+    state.update_snapshot(
+      {
+        "v_ego_mph": v_mph, "v_cruise_mph": 55, "engaged": True, "gear": "D",
+        "steer_deg": round(curve * 3800, 1), "road_name": "Shore Dr (Demo)",
+        "osm_speed_limit_mph": 45, "gps_ok": True, "lat": 36.905, "lon": -76.090,
+        "heading_deg": 90.0, "hv_kw": hv_kw, "ev_soc_pct": 74, "engine_rpm": 0,
+        "brake_pad": False, "right_blindspot": math.sin(t * 0.42) > 0.15,
+      },
+      {
+        "path": path, "lane_lines": lanes, "road_edges": edges,
+        "leads": [{"id": "lead1", "x": lx, "y": round(curve * lx * lx, 2), "v_mph": v_mph - 2, "a": 0.0, "primary": True}],
+        "tracks": [{"id": 101, "x": 16.0, "y": round(curve * 256 - 3.65, 2), "v_rel": 2.1}],
+      },
+    )
+    stop_event.wait(0.1)
+
+
 def main() -> None:
-  state = CompanionState()
+  parser = argparse.ArgumentParser(description="Pacifica iPhone Companion & 3D Reality View server")
+  parser.add_argument("--port", type=int, default=COMPANION_PORT)
+  parser.add_argument("--demo", action="store_true", help="Serve demo telemetry without cereal/comma hardware")
+  args = parser.parse_args()
+
+  import tempfile
+  if args.demo:
+    td = tempfile.TemporaryDirectory()
+    td_p = Path(td.name)
+    state = CompanionState(
+      sign_map_path=td_p / "sign_map.json",
+      ev_ramp_path=td_p / "ev_ramp",
+      hybrid_hud_path=td_p / "hybrid_hud",
+    )
+    poller = _demo_poller
+  else:
+    state = CompanionState()
+    poller = _telemetry_poller
+
   stop_event = threading.Event()
-  t = threading.Thread(target=_telemetry_poller, args=(state, stop_event), name="pacifica-companion-sm", daemon=True)
+  t = threading.Thread(target=poller, args=(state, stop_event), name="pacifica-companion-sm", daemon=True)
   t.start()
-  server = CompanionHTTPServer(("0.0.0.0", COMPANION_PORT), make_handler(state))
+  host = "127.0.0.1" if args.demo else "0.0.0.0"
+  server = CompanionHTTPServer((host, args.port), make_handler(state))
   try:
     server.serve_forever()
   except KeyboardInterrupt:
