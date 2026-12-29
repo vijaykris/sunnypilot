@@ -1446,6 +1446,25 @@ def test_pacifica_companion_and_personal_signs():
 
       assert "os.nice(10)" in comp_src
       assert "resolveTheme" in comp.INDEX_HTML and "rvPip" in comp.INDEX_HTML and "Clip" in comp.INDEX_HTML
+
+      # 6. AR Reality Mode exact camera projection math + static asset + 3-tab switcher
+      m_uv = comp._compute_camera_uv_matrix([0.0, 0.0, 0.0], 2648.0, 1928, 1208)
+      def _proj(pt):
+        px = sum(m_uv[0][j] * pt[j] for j in range(3))
+        py = sum(m_uv[1][j] * pt[j] for j in range(3))
+        pz = sum(m_uv[2][j] * pt[j] for j in range(3))
+        return (px / pz, py / pz)
+      u_c, v_c = _proj([20.0, 0.0, 0.0])
+      assert abs(u_c - 0.5) < 1e-4 and abs(v_c - 0.5) < 1e-4, f"Center mismatch: {u_c}, {v_c}"
+      u_r, _ = _proj([20.0, 2.0, 0.0])
+      assert u_r > 0.5, f"Right point must project u > 0.5, got {u_r}"
+      _, v_g = _proj([20.0, 0.0, 1.22])
+      assert v_g > 0.5, f"Ground point must project v > 0.5, got {v_g}"
+
+      js_ar = urllib.request.urlopen(base_rv + "/static/ar_view.js").read().decode("utf-8")
+      assert "ARView" in js_ar
+      assert "calib" in sc and len(sc["calib"]["road_uv"]) == 3 and len(sc["calib"]["wide_uv"]) == 3
+      assert "setView('ar')" in comp.INDEX_HTML and "arCanvas" in comp.INDEX_HTML
     finally:
       srv_rv.shutdown()
       srv_rv.server_close()

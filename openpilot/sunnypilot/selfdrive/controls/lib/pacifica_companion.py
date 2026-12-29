@@ -48,6 +48,65 @@ WEBRTC_IDLE_TIMEOUT_S = 45.0
 SIGN_DEDUP_DIST_M = 65.0
 SIGN_DEDUP_HDG_DEG = 45.0
 MODEL_SAMPLE_IDXS = (0, 2, 4, 6, 8, 10, 12, 15, 18, 21, 24, 27, 30, 32)
+DEFAULT_CAM_WIDTH = 1928
+DEFAULT_CAM_HEIGHT = 1208
+DEFAULT_ROAD_FOCAL = 2648.0
+DEFAULT_WIDE_FOCAL = 567.0
+DEFAULT_CAM_HEIGHT_M = 1.22
+
+
+def _mat3_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
+  return [
+    [sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)]
+    for i in range(3)
+  ]
+
+
+def _rot_from_euler(roll: float, pitch: float, yaw: float) -> list[list[float]]:
+  """Exact ZYX Euler rotation matching openpilot/common/transformations/orientation.py."""
+  cr, sr = math.cos(roll), math.sin(roll)
+  cp, sp = math.cos(pitch), math.sin(pitch)
+  cy, sy = math.cos(yaw), math.sin(yaw)
+  return [
+    [cp * cy, sr * sp * cy - cr * sy, cr * sp * cy + sr * sy],
+    [cp * sy, sr * sp * sy + cr * cy, cr * sp * sy - sr * cy],
+    [-sp, sr * cp, cr * cp],
+  ]
+
+
+def _compute_camera_uv_matrix(
+  rpy: list[float] | tuple[float, float, float],
+  focal_px: float,
+  width: int,
+  height: int,
+  extra_rpy: list[float] | tuple[float, float, float] | None = None,
+) -> list[list[float]]:
+  """Compute 3x3 matrix mapping car-frame (x_fwd, y_right, z_down) -> normalized (u*z, v*z, z)."""
+  view_from_device = [
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [1.0, 0.0, 0.0],
+  ]
+  r_dev = _rot_from_euler(float(rpy[0]), float(rpy[1]), float(rpy[2]))
+  if extra_rpy is not None:
+    r_extra = _rot_from_euler(float(extra_rpy[0]), float(extra_rpy[1]), float(extra_rpy[2]))
+    r_dev = _mat3_mul(r_extra, r_dev)
+  v_mat = _mat3_mul(view_from_device, r_dev)
+  k_uv = [
+    [float(focal_px) / float(width), 0.0, 0.5],
+    [0.0, float(focal_px) / float(height), 0.5],
+    [0.0, 0.0, 1.0],
+  ]
+  m = _mat3_mul(k_uv, v_mat)
+  return [[round(val, 6) for val in row] for row in m]
+
+
+def _default_calib_dict() -> dict[str, Any]:
+  return {
+    "height_m": DEFAULT_CAM_HEIGHT_M,
+    "road_uv": _compute_camera_uv_matrix([0.0, 0.0, 0.0], DEFAULT_ROAD_FOCAL, DEFAULT_CAM_WIDTH, DEFAULT_CAM_HEIGHT),
+    "wide_uv": _compute_camera_uv_matrix([0.0, 0.0, 0.0], DEFAULT_WIDE_FOCAL, DEFAULT_CAM_WIDTH, DEFAULT_CAM_HEIGHT),
+  }
 
 
 def _normalize_radar_point(d_rel: float, y_rel_left_pos: float) -> tuple[float, float]:
@@ -181,6 +240,7 @@ INDEX_HTML = r"""<!doctype html>
 html, body { margin:0; padding:0; background:var(--bg); color:var(--txt); font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",system-ui,sans-serif; }
 body.view-reality { overflow:hidden; height:100dvh; width:100vw; background:#101318; }
 body.view-reality.rv-light { background:#eef1f6; }
+body.view-ar { overflow:hidden; height:100dvh; width:100vw; background:#070b18; }
 
 /* View switcher pill */
 .seg { display:inline-flex; background:rgba(24,24,27,0.82); border:1px solid rgba(255,255,255,0.14); border-radius:999px; padding:3px; backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
@@ -192,7 +252,7 @@ body.rv-light .rv-hud .seg button.active { background:#0f172a; color:#fff; }
 
 /* Dashboard View */
 #dashView { padding:calc(env(safe-area-inset-top) + 12px) 12px calc(env(safe-area-inset-bottom) + 20px); }
-body.view-reality #dashView { display:none; }
+body.view-reality #dashView, body.view-ar #dashView { display:none; }
 .row { display:flex; align-items:center; justify-content:space-between; gap:10px; }
 .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px; margin-bottom:12px; }
 .title { font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--mut); font-weight:700; margin-bottom:8px; }
@@ -280,6 +340,12 @@ body.rv-light .rv-chip.on { background:#2563eb; color:#fff; border-color:#2563eb
 body.rv-light .rv-lead-tag { color:#0f172a; background:rgba(255,255,255,0.86); border-color:rgba(37,99,235,0.45); box-shadow:0 4px 12px rgba(15,23,42,0.12); }
 body.rv-light .rv-lead-tag.warn { border-color:rgba(217,119,6,0.9); color:#92400e; }
 
+/* AR Reality Mode (live webrtcd video + exact openpilot projection overlay) */
+#arView { display:none; position:fixed; inset:0; width:100vw; height:100dvh; overflow:hidden; background:#070b18; }
+body.view-ar #arView { display:block; }
+#arVideo { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; margin:0; display:block; background:#070b18; }
+#arCanvas { position:absolute; inset:0; width:100%; height:100%; display:block; pointer-events:none; }
+
 .toast { position:fixed; left:50%; bottom:calc(env(safe-area-inset-bottom) + 22px); transform:translateX(-50%); background:#18181b; border:1px solid #38bdf8; color:#fff; padding:9px 16px; border-radius:999px; font-size:13px; font-weight:700; display:none; z-index:99; }
 </style>
 </head>
@@ -296,6 +362,7 @@ body.rv-light .rv-lead-tag.warn { border-color:rgba(217,119,6,0.9); color:#92400
       <div class="seg" role="tablist" aria-label="View mode">
         <button id="segDash1" class="active" onclick="setView('dashboard')">Dashboard</button>
         <button id="segReal1" onclick="setView('reality')">Reality</button>
+        <button id="segAr1" onclick="setView('ar')">AR</button>
       </div>
       <div id="conn" class="pill">OFFLINE</div>
     </div>
@@ -388,6 +455,7 @@ body.rv-light .rv-lead-tag.warn { border-color:rgba(217,119,6,0.9); color:#92400
         <div class="seg" role="tablist" aria-label="View mode">
           <button id="segDash2" onclick="setView('dashboard')">Dashboard</button>
           <button id="segReal2" class="active" onclick="setView('reality')">Reality</button>
+          <button id="segAr2" onclick="setView('ar')">AR</button>
         </div>
         <div class="rv-ap-row">
           <div id="rvWheel" class="rv-wheel" title="Steering Assist">
@@ -431,6 +499,59 @@ body.rv-light .rv-lead-tag.warn { border-color:rgba(217,119,6,0.9); color:#92400
   </div>
 </div>
 
+<!-- ==================== AR REALITY MODE (VIDEO + OVERLAY) ==================== -->
+<div id="arView">
+  <video id="arVideo" autoplay playsinline muted></video>
+  <canvas id="arCanvas"></canvas>
+  <div class="rv-hud">
+    <div class="rv-top">
+      <div class="rv-spd-block">
+        <div id="arSpd" class="rv-spd-num">--</div>
+        <div class="rv-spd-meta">
+          <span>MPH</span>
+          <span class="rv-gears">
+            <span id="agP" class="on">P</span><span id="agR">R</span><span id="agN">N</span><span id="agD">D</span>
+          </span>
+        </div>
+        <div class="rv-pwr-wrap">
+          <div class="rv-pwr-center"></div>
+          <div class="rv-pwr-v6"></div>
+          <div id="arPwrFill" class="rv-pwr-fill"></div>
+        </div>
+        <div id="arPwrTxt" class="rv-pwr-txt">EV -- kW &middot; --%</div>
+      </div>
+
+      <div class="rv-right">
+        <div class="seg" role="tablist" aria-label="View mode">
+          <button id="segDash3" onclick="setView('dashboard')">Dashboard</button>
+          <button id="segReal3" onclick="setView('reality')">Reality</button>
+          <button id="segAr3" class="active" onclick="setView('ar')">AR</button>
+        </div>
+        <div class="rv-ap-row">
+          <div id="arWheel" class="rv-wheel" title="Steering Assist">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.2"/><path d="M3.5 11.5h6.3M14.2 11.5h6.3M12 14.2V21"/>
+            </svg>
+          </div>
+          <div class="rv-max"><small>MAX</small><span id="arMax">--</span></div>
+          <div class="sign-badge"><small id="arSlimSrc">LIMIT</small><span id="arSlim">--</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="rv-bottom">
+      <div id="arRoad" class="rv-road">Pacifica Hybrid</div>
+      <div class="rv-actions">
+        <button id="arCamSwap" class="rv-chip" onclick="setCam(cam === 'road' ? 'wideRoad' : 'road')">Wide</button>
+        <button id="arLiveBtn" class="rv-chip" onclick="toggleStream()">Live Cam</button>
+        <button class="rv-chip" onclick="toggleTagSheet()">Tag</button>
+        <button class="rv-chip" onclick="saveClip()">Clip</button>
+        <button id="arDemoBtn" class="rv-chip" onclick="toggleDemo()">Demo</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast"></div>
 
 <script>
@@ -447,6 +568,8 @@ let pc = null;
 let pingTimer = null;
 let rvInstance = null;
 let rvLoading = false;
+let arInstance = null;
+let arLoading = false;
 let pollTimer = null;
 let sseSource = null;
 
@@ -502,7 +625,9 @@ setInterval(() => {
 function toggleDemo() {
   rvDemo = !rvDemo;
   document.getElementById('rvDemoBtn').classList.toggle('on', rvDemo);
+  document.getElementById('arDemoBtn').classList.toggle('on', rvDemo);
   if (rvInstance) rvInstance.setDemoMode(rvDemo);
+  if (arInstance) arInstance.setDemoMode(rvDemo);
   toast(rvDemo ? 'Demo traffic ON' : 'Demo OFF (live data)');
 }
 
@@ -539,23 +664,52 @@ async function ensureRealityView() {
   }
 }
 
+async function ensureARView() {
+  if (arInstance || arLoading) return;
+  arLoading = true;
+  try {
+    const mod = await import('/static/ar_view.js');
+    arInstance = new mod.ARView(
+      document.getElementById('arCanvas'),
+      document.getElementById('arVideo'),
+      { camera: cam, demoMode: rvDemo, demoBlinker: rvDemoBlinker }
+    );
+    if (currentView === 'ar') arInstance.start();
+  } catch (e) {
+    toast('AR load error: ' + e.message);
+  } finally {
+    arLoading = false;
+  }
+}
+
 function setView(v) {
-  currentView = v === 'reality' ? 'reality' : 'dashboard';
+  currentView = (v === 'reality' || v === 'ar') ? v : 'dashboard';
   localStorage.setItem('pacifica_view', currentView);
   const isReal = currentView === 'reality';
+  const isAr = currentView === 'ar';
   document.body.classList.toggle('view-reality', isReal);
-  document.getElementById('segDash1').classList.toggle('active', !isReal);
-  document.getElementById('segReal1').classList.toggle('active', isReal);
-  document.getElementById('segDash2').classList.toggle('active', !isReal);
-  document.getElementById('segReal2').classList.toggle('active', isReal);
+  document.body.classList.toggle('view-ar', isAr);
+  ['1','2','3'].forEach(n => {
+    document.getElementById('segDash' + n).classList.toggle('active', currentView === 'dashboard');
+    document.getElementById('segReal' + n).classList.toggle('active', isReal);
+    document.getElementById('segAr' + n).classList.toggle('active', isAr);
+  });
   document.getElementById('rvDemoBtn').classList.toggle('on', rvDemo);
+  document.getElementById('arDemoBtn').classList.toggle('on', rvDemo);
   applyThemeUI();
   if (isReal) {
+    if (arInstance) arInstance.stop();
     ensureRealityView().then(() => {
       if (rvInstance) { rvInstance.resize(); rvInstance.start(); }
     });
+  } else if (isAr) {
+    if (rvInstance) rvInstance.stop();
+    ensureARView().then(() => {
+      if (arInstance) { arInstance.setCamera(cam); arInstance.resize(); arInstance.start(); }
+    });
   } else {
     if (rvInstance) rvInstance.stop();
+    if (arInstance) arInstance.stop();
     toggleTagSheet(false);
   }
   restartPoller();
@@ -658,12 +812,37 @@ function applyLiveData(d) {
     } else {
       updateRealityHUD(d);
     }
+  } else if (currentView === 'ar') {
+    const ad = (rvDemo && arInstance) ? arInstance.sceneData : d;
+    if (arInstance) arInstance.updateScene(d);
+    updateArHUD(ad);
   }
+}
+
+function updateArHUD(d) {
+  document.getElementById('arSpd').textContent = d.v_ego_mph != null ? Math.round(d.v_ego_mph) : '--';
+  document.getElementById('arMax').textContent = d.v_cruise_mph > 0 ? d.v_cruise_mph : '--';
+  document.getElementById('arSlim').textContent = d.speed_limit_mph > 0 ? d.speed_limit_mph : '--';
+  document.getElementById('arSlimSrc').textContent = d.speed_limit_source === 'personal' ? 'MY SIGN' : 'LIMIT';
+  document.getElementById('arRoad').textContent = d.road_name || (d.gps_ok ? `${d.lat.toFixed(4)}, ${d.lon.toFixed(4)}` : 'Pacifica Hybrid');
+  const g = (d.gear || 'P').toUpperCase();
+  ['P','R','N','D'].forEach(k => document.getElementById('ag' + k).classList.toggle('on', g === k));
+  const wh = document.getElementById('arWheel');
+  wh.classList.toggle('engaged', !!d.engaged);
+  wh.style.color = d.engaged ? '#fff' : '#94a3b8';
+  const fill = document.getElementById('arPwrFill');
+  const txt = document.getElementById('arPwrTxt');
+  const kw = d.hv_kw, soc = d.ev_soc_pct, rpm = d.engine_rpm || 0, pad = !!d.brake_pad;
+  const socTxt = soc != null ? `${soc}%` : '--%';
+  if (kw == null) { fill.style.left = '30%'; fill.style.width = '0%'; txt.textContent = `STANDBY · ${socTxt}`; }
+  else if (rpm >= 400) { fill.style.left = '30%'; fill.style.width = '70%'; fill.style.background = '#ef4444'; txt.textContent = `V6 ${rpm} rpm · ${socTxt}`; }
+  else if (kw < -0.5) { const w = Math.min(30, (Math.abs(kw)/40)*30); fill.style.left = `${30-w}%`; fill.style.width = `${w}%`; fill.style.background = pad ? '#f97316' : '#22c55e'; txt.textContent = `${Math.round(kw)} kW ${pad?'PAD':'REGEN'} · ${socTxt}`; }
+  else { const w = Math.min(70, (Math.max(0,kw)/75)*70); fill.style.left = '30%'; fill.style.width = `${w}%`; fill.style.background = kw>=50?'#fbbf24':'#38bdf8'; txt.textContent = `${Math.round(kw)} kW EV · ${socTxt}`; }
 }
 
 async function pollOnce() {
   try {
-    const url = currentView === 'reality' ? '/api/scene' : '/api/live';
+    const url = (currentView === 'reality' || currentView === 'ar') ? '/api/scene' : '/api/live';
     const r = await fetch(url, {cache:'no-store'});
     const d = await r.json();
     applyLiveData(d);
@@ -676,7 +855,7 @@ async function pollOnce() {
 function restartPoller() {
   if (sseSource) { sseSource.close(); sseSource = null; }
   clearInterval(pollTimer); pollTimer = null;
-  const mode = currentView === 'reality' ? 'scene' : 'live';
+  const mode = (currentView === 'reality' || currentView === 'ar') ? 'scene' : 'live';
   pollOnce();
   if (typeof EventSource !== 'undefined' && qs.get('poll') !== '1') {
     try {
@@ -686,12 +865,12 @@ function restartPoller() {
       };
       sseSource.onerror = () => {
         if (sseSource) { sseSource.close(); sseSource = null; }
-        if (!pollTimer) pollTimer = setInterval(pollOnce, currentView === 'reality' ? 140 : 500);
+        if (!pollTimer) pollTimer = setInterval(pollOnce, mode === 'scene' ? 140 : 500);
       };
       return;
     } catch (e) {}
   }
-  pollTimer = setInterval(pollOnce, currentView === 'reality' ? 140 : 500);
+  pollTimer = setInterval(pollOnce, mode === 'scene' ? 140 : 500);
 }
 
 async function saveClip() {
@@ -713,10 +892,12 @@ async function togglePip(force) {
   else if (!open && pc && currentView === 'reality') await stopStream();
 }
 
-// Keep Reality HUD numbers synced even when Demo animation runs smoothly
+// Keep Reality & AR HUD numbers synced even when Demo animation runs smoothly
 setInterval(() => {
   if (currentView === 'reality' && rvDemo && rvInstance) {
     updateRealityHUD(rvInstance.sceneData);
+  } else if (currentView === 'ar' && rvDemo && arInstance) {
+    updateArHUD(arInstance.sceneData);
   }
 }, 200);
 
@@ -766,6 +947,8 @@ function setCam(name) {
   document.getElementById('camRoad').className = 'btn ' + (cam === 'road' ? 'on' : '');
   document.getElementById('camWide').className = 'btn ' + (cam === 'wideRoad' ? 'on' : '');
   document.getElementById('rvPipSwap').textContent = cam === 'road' ? 'Wide' : 'Road';
+  document.getElementById('arCamSwap').textContent = cam === 'road' ? 'Wide' : 'Road';
+  if (arInstance) arInstance.setCamera(cam);
   if (pc) { stopStream().then(startStream); }
 }
 
@@ -802,6 +985,10 @@ async function startStream() {
       vid.srcObject = stream; vid.style.display = 'block';
       const pipVid = document.getElementById('rvPipVideo');
       if (pipVid) pipVid.srcObject = stream;
+      const arVid = document.getElementById('arVideo');
+      if (arVid) arVid.srcObject = stream;
+      document.getElementById('arLiveBtn').classList.add('on');
+      document.getElementById('arLiveBtn').textContent = 'Stop Cam';
       msg.textContent = `Streaming ${cam}`;
     };
     const offer = await pc.createOffer();
@@ -831,6 +1018,10 @@ async function stopStream() {
   document.getElementById('video').srcObject = null;
   const pipVid = document.getElementById('rvPipVideo');
   if (pipVid) pipVid.srcObject = null;
+  const arVid = document.getElementById('arVideo');
+  if (arVid) arVid.srcObject = null;
+  document.getElementById('arLiveBtn').classList.remove('on');
+  document.getElementById('arLiveBtn').textContent = 'Live Cam';
   document.getElementById('rvPip').classList.remove('open');
   document.getElementById('rvCamBtn').classList.remove('on');
   const btn = document.getElementById('camToggle');
@@ -847,6 +1038,8 @@ function stopStreamBeacon() {
   document.getElementById('video').srcObject = null;
   const pipVid = document.getElementById('rvPipVideo');
   if (pipVid) pipVid.srcObject = null;
+  const arVid = document.getElementById('arVideo');
+  if (arVid) arVid.srcObject = null;
   const btn = document.getElementById('camToggle');
   btn.textContent = 'Start';
   btn.className = 'btn';
@@ -926,6 +1119,7 @@ class CompanionState:
       "road_edges": [],
       "leads": [],
       "tracks": [],
+      "calib": _default_calib_dict(),
     }
     self._webrtc_active = False
     self._webrtc_last_ping = 0.0
@@ -1282,34 +1476,50 @@ def make_handler(state: CompanionState):
   return Handler
 
 
-def _sample_xy(xyzt: Any) -> list[list[float]]:
+def _sample_xyz(xyzt: Any) -> list[list[float]]:
   xs = getattr(xyzt, "x", None)
   ys = getattr(xyzt, "y", None)
+  zs = getattr(xyzt, "z", None)
   if xs is None or ys is None:
     return []
   n = min(len(xs), len(ys))
   if n == 0:
     return []
+  nz = len(zs) if zs is not None else 0
   pts: list[list[float]] = []
   for idx in MODEL_SAMPLE_IDXS:
     if idx < n:
-      pts.append([round(float(xs[idx]), 2), round(float(ys[idx]), 2)])
+      z_val = round(float(zs[idx]), 2) if idx < nz else 0.0
+      pts.append([round(float(xs[idx]), 2), round(float(ys[idx]), 2), z_val])
   if (n - 1) not in MODEL_SAMPLE_IDXS and n > 0:
-    pts.append([round(float(xs[n - 1]), 2), round(float(ys[n - 1]), 2)])
+    z_val = round(float(zs[n - 1]), 2) if (n - 1) < nz else 0.0
+    pts.append([round(float(xs[n - 1]), 2), round(float(ys[n - 1]), 2), z_val])
   return pts
+
+
+_sample_xy = _sample_xyz
 
 
 def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> None:
   import openpilot.cereal.messaging as messaging
   from openpilot.common.constants import CV
 
-  opt_svcs = ["gpsLocationExternal", "gpsLocation", "liveMapDataSP", "longitudinalPlanSP", "modelV2", "radarState", "radarTracks"]
+  opt_svcs = [
+    "gpsLocationExternal", "gpsLocation", "liveMapDataSP", "longitudinalPlanSP",
+    "modelV2", "radarState", "radarTracks", "extrinsicsCalibration",
+    "deviceState", "narrowRoadCameraState",
+  ]
   sm = messaging.SubMaster(
     ["carState", "selfdriveState"] + opt_svcs,
     ignore_alive=opt_svcs,
     ignore_avg_freq=opt_svcs,
     ignore_valid=opt_svcs,
   )
+  cam_specs = {
+    "road_f": DEFAULT_ROAD_FOCAL, "road_w": DEFAULT_CAM_WIDTH, "road_h": DEFAULT_CAM_HEIGHT,
+    "wide_f": DEFAULT_WIDE_FOCAL, "wide_w": DEFAULT_CAM_WIDTH, "wide_h": DEFAULT_CAM_HEIGHT,
+    "resolved": False,
+  }
   while not stop_event.is_set():
     mode, sleep_s = state.desired_poll_mode()
     if mode == "idle":
@@ -1437,6 +1647,35 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
       except Exception:
         pass
 
+      try:
+        if not cam_specs["resolved"] and sm.recv_frame["deviceState"] > 0 and sm.recv_frame["narrowRoadCameraState"] > 0:
+          from openpilot.common.transformations.camera import DEVICE_CAMERAS
+          dc = DEVICE_CAMERAS[(str(sm["deviceState"].deviceType), str(sm["narrowRoadCameraState"].sensor))]
+          cam_specs["road_f"] = float(dc.narrow_road.focal_length)
+          cam_specs["road_w"] = int(dc.narrow_road.width)
+          cam_specs["road_h"] = int(dc.narrow_road.height)
+          cam_specs["wide_f"] = float(dc.wide_road.focal_length)
+          cam_specs["wide_w"] = int(dc.wide_road.width)
+          cam_specs["wide_h"] = int(dc.wide_road.height)
+          cam_specs["resolved"] = True
+      except Exception:
+        pass
+
+      try:
+        if sm.recv_frame["extrinsicsCalibration"] > 0:
+          cal = sm["extrinsicsCalibration"]
+          if len(cal.rpyCalib) == 3:
+            rpy = [float(cal.rpyCalib[0]), float(cal.rpyCalib[1]), float(cal.rpyCalib[2])]
+            wide_e = [float(cal.wideFromDeviceEuler[0]), float(cal.wideFromDeviceEuler[1]), float(cal.wideFromDeviceEuler[2])] if len(cal.wideFromDeviceEuler) == 3 else None
+            hm = float(cal.height[0]) if len(cal.height) > 0 and float(cal.height[0]) > 0.4 else DEFAULT_CAM_HEIGHT_M
+            scene_patch["calib"] = {
+              "height_m": round(hm, 2),
+              "road_uv": _compute_camera_uv_matrix(rpy, cam_specs["road_f"], cam_specs["road_w"], cam_specs["road_h"]),
+              "wide_uv": _compute_camera_uv_matrix(rpy, cam_specs["wide_f"], cam_specs["wide_w"], cam_specs["wide_h"], extra_rpy=wide_e),
+            }
+      except Exception:
+        pass
+
     try:
       hud = json.loads(state.hybrid_shm_path.read_text(encoding="utf-8"))
       if (time.monotonic() - float(hud.get("t", -999.0))) <= 1.5:
@@ -1470,9 +1709,9 @@ def _demo_poller(state: CompanionState, stop_event: threading.Event) -> None:
     t = time.monotonic() - t0
     curve = math.sin(t * 0.24) * 0.0032
     xs = [0, 3, 7, 12, 18, 25, 33, 42, 52, 64, 78, 92, 108, 125]
-    path = [[x, round(curve * x * x, 2)] for x in xs]
-    lanes = [{"prob": 0.94, "pts": [[x, round(curve * x * x + off, 2)] for x in xs]} for off in (-5.45, -1.82, 1.82, 5.45)]
-    edges = [{"std": 0.2, "pts": [[x, round(curve * x * x + off, 2)] for x in xs]} for off in (-6.2, 6.2)]
+    path = [[x, round(curve * x * x, 2), 0.0] for x in xs]
+    lanes = [{"prob": 0.94, "pts": [[x, round(curve * x * x + off, 2), 0.0] for x in xs]} for off in (-5.45, -1.82, 1.82, 5.45)]
+    edges = [{"std": 0.2, "pts": [[x, round(curve * x * x + off, 2), 0.0] for x in xs]} for off in (-6.2, 6.2)]
     v_mph = round(52.0 + math.sin(t * 0.55) * 4.5, 1)
     hv_kw = round(26.0 + math.sin(t * 0.65) * 19.0, 1)
     lx = round(24.5 + math.sin(t * 0.7) * 3.0, 2)
