@@ -146,6 +146,8 @@ export class ARView {
     this.demoBlinker = opts.demoBlinker || '';
     this.demoAlert = opts.demoAlert || '';
     this.demoClock = 2.8;
+    this.calYaw = Number(opts.calYaw || 0);
+    this.calPitch = Number(opts.calPitch || 0);
     this.visionDets = [];
     this.running = false;
     this.rafId = 0;
@@ -171,6 +173,11 @@ export class ARView {
 
   setVisionDetections(dets) {
     this.visionDets = Array.isArray(dets) ? dets : [];
+  }
+
+  setCalOffset(yaw, pitch) {
+    this.calYaw = clamp(Number(yaw || 0), -0.15, 0.15);
+    this.calPitch = clamp(Number(pitch || 0), -0.15, 0.15);
   }
 
   updateScene(data) {
@@ -242,8 +249,8 @@ export class ARView {
         const py = mat[1][0] * x + mat[1][1] * y + mat[1][2] * z;
         const pz = mat[2][0] * x + mat[2][1] * y + mat[2][2] * z;
         if (pz < 0.8) return null;
-        const u = px / pz;
-        const v = py / pz;
+        const u = px / pz + this.calYaw;
+        const v = py / pz + this.calPitch;
         return [offX + u * drawW, offY + v * drawH];
       },
       offX,

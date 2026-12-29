@@ -1596,6 +1596,43 @@ def test_pacifica_companion_and_personal_signs():
       assert "detectSpeedLimitSign" in vis_src
       for rv_tok in ("traffic_truck.glb", "makePedestrianGroup", "makeBrakeGlowTexture"):
         assert rv_tok in js_rv, f"reality_view.js missing {rv_tok}"
+
+      # 10. v6 upgrades: Apple/Google Maps URL parser, /api/nav lifecycle, nav_engine.js, curve preview, AR Cal, visible video fix
+      d_apple = comp.parse_maps_destination({"url": "https://maps.apple.com/?ll=36.8508,-76.2859&q=Work"})
+      assert d_apple["lat"] == 36.8508 and d_apple["lon"] == -76.2859 and d_apple["name"] == "Work"
+      d_g1 = comp.parse_maps_destination({"url": "https://www.google.com/maps/@36.9050,-76.0900,15z"})
+      assert d_g1["lat"] == 36.905 and d_g1["lon"] == -76.09
+      d_g2 = comp.parse_maps_destination({"url": "https://www.google.com/maps/place/Test/!3d36.8512!4d-76.2855"})
+      assert d_g2["lat"] == 36.8512 and d_g2["lon"] == -76.2855
+      d_txt = comp.parse_maps_destination({"query": "Town Center Virginia Beach"})
+      assert d_txt["lat"] is None and d_txt["query"] == "Town Center Virginia Beach"
+
+      nav0 = json.loads(urllib.request.urlopen(base_rv + "/api/nav").read().decode("utf-8"))
+      assert nav0.get("active") is False
+      req_nav = urllib.request.Request(
+        base_rv + "/api/nav/destination",
+        data=json.dumps({"url": "https://maps.apple.com/?ll=36.8508,-76.2859&q=Office"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+      )
+      nav1 = json.loads(urllib.request.urlopen(req_nav).read().decode("utf-8"))
+      assert nav1["active"] is True and nav1["name"] == "Office"
+      nav2 = json.loads(urllib.request.urlopen(base_rv + "/api/nav").read().decode("utf-8"))
+      assert nav2["active"] is True and nav2["lat"] == 36.8508
+      req_nd = urllib.request.Request(base_rv + "/api/nav", method="DELETE")
+      urllib.request.urlopen(req_nd).read()
+      nav3 = json.loads(urllib.request.urlopen(base_rv + "/api/nav").read().decode("utf-8"))
+      assert nav3.get("active") is False
+
+      with urllib.request.urlopen(base_rv + "/static/nav_engine.js") as resp_ne:
+        assert "no-store" in resp_ne.headers.get("Cache-Control", "")
+        js_ne = resp_ne.read().decode("utf-8")
+        assert "NavEngine" in js_ne and "est_arrival_soc" in js_ne
+
+      assert "getVideoEl" in vis_src, "vision_ai.js must support dynamic getVideoEl"
+      assert "setCalOffset" in js_ar, "ar_view.js must support setCalOffset"
+      for v6_tok in ("curve_active", "curve_speed_mph", "arCalSheet", "navDrawer", "rvNavCard"):
+        assert v6_tok in comp_src, f"pacifica_companion.py missing {v6_tok}"
     finally:
       srv_rv.shutdown()
       srv_rv.server_close()

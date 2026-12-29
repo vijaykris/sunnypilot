@@ -230,6 +230,7 @@ function makeDemoDetections(sceneData, demoSignMph = 0) {
 export class VisionAI {
   constructor(opts = {}) {
     this.videoEl = opts.videoEl || null;
+    this.getVideoEl = typeof opts.getVideoEl === 'function' ? opts.getVideoEl : () => this.videoEl;
     this.onDetections = opts.onDetections || (() => {});
     this.onStatus = opts.onStatus || (() => {});
     this.demoSignMph = Number(opts.demoSignMph || 0);
@@ -336,7 +337,8 @@ export class VisionAI {
 
   async _tick() {
     if (!this.enabled || this._busy) return;
-    const hasVideo = this.videoEl && this.videoEl.readyState >= 2 && this.videoEl.videoWidth > 0;
+    const vid = this.getVideoEl();
+    const hasVideo = vid && vid.readyState >= 2 && vid.videoWidth > 0;
 
     if (!hasVideo && this.demoMode) {
       if (this.status !== 'demo') this._setStatus('demo');
@@ -360,7 +362,7 @@ export class VisionAI {
 
     this._busy = true;
     try {
-      this._ctx.drawImage(this.videoEl, 0, 0, CAP_W, CAP_H);
+      this._ctx.drawImage(vid, 0, 0, CAP_W, CAP_H);
       const raw = await this._detector(this._canvas, {
         threshold: MIN_SCORE,
         percentage: true,

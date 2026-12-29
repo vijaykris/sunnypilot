@@ -16,6 +16,7 @@ import gzip
 import json
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -23,7 +24,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote_plus, urlparse
 
 from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import (
   EV_RAMP_MODE_PATH,
@@ -125,6 +126,73 @@ def _gear_label(gear_shifter: Any) -> str:
   if any(k in s for k in ("drive", "sport", "low", "manumatic", "brake")):
     return "D"
   return "P"
+
+
+def _parse_lat_lon_pair(raw: str) -> tuple[float, float] | None:
+  m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$", str(raw or ""))
+  if not m:
+    return None
+  lat, lon = float(m.group(1)), float(m.group(2))
+  if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+    return (lat, lon)
+  return None
+
+
+def parse_maps_destination(payload: dict[str, Any]) -> dict[str, Any]:
+  """Parse Apple Maps / Google Maps share links, direct lat/lon, or plain place queries."""
+  if "lat" in payload and "lon" in payload and payload["lat"] not in (None, "") and payload["lon"] not in (None, ""):
+    lat, lon = float(payload["lat"]), float(payload["lon"])
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+      raise ValueError("invalid lat/lon")
+    name = str(payload.get("name") or payload.get("q") or f"{lat:.4f}, {lon:.4f}").strip()
+    return {"active": True, "lat": round(lat, 6), "lon": round(lon, 6), "name": name[:80], "query": ""}
+
+  raw = str(payload.get("url") or payload.get("query") or payload.get("address") or payload.get("name") or "").strip()
+  if not raw:
+    raise ValueError("destination url, query, or lat/lon required")
+
+  # Try URL parsing for Apple Maps & Google Maps share links
+  if raw.startswith(("http://", "https://", "maps://")):
+    parsed = urlparse(raw)
+    qs = parse_qs(parsed.query)
+    label = ""
+    for k in ("q", "address", "name", "destination"):
+      if k in qs and qs[k]:
+        cand = unquote_plus(qs[k][0]).strip()
+        if cand and _parse_lat_lon_pair(cand) is None:
+          label = cand
+          break
+
+    # 1. Google Maps embedded pin coordinates (!3d<lat>!4d<lon>)
+    m34 = re.search(r"!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)", raw)
+    if m34:
+      lat, lon = float(m34.group(1)), float(m34.group(2))
+      return {"active": True, "lat": round(lat, 6), "lon": round(lon, 6), "name": (label or f"{lat:.4f}, {lon:.4f}")[:80], "query": ""}
+
+    # 2. Apple Maps / Google Maps query params (ll, daddr, destination, q)
+    for k in ("ll", "daddr", "destination", "q", "sll"):
+      if k in qs and qs[k]:
+        pair = _parse_lat_lon_pair(unquote_plus(qs[k][0]))
+        if pair is not None:
+          lat, lon = pair
+          return {"active": True, "lat": round(lat, 6), "lon": round(lon, 6), "name": (label or f"{lat:.4f}, {lon:.4f}")[:80], "query": ""}
+
+    # 3. Google Maps viewport coordinates (/@lat,lon)
+    mat = re.search(r"/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)", raw)
+    if mat:
+      lat, lon = float(mat.group(1)), float(mat.group(2))
+      return {"active": True, "lat": round(lat, 6), "lon": round(lon, 6), "name": (label or f"{lat:.4f}, {lon:.4f}")[:80], "query": ""}
+
+    if label:
+      return {"active": True, "lat": None, "lon": None, "name": label[:80], "query": label[:160]}
+
+  # Check if raw string itself is a lat,lon pair
+  pair = _parse_lat_lon_pair(raw)
+  if pair is not None:
+    lat, lon = pair
+    return {"active": True, "lat": round(lat, 6), "lon": round(lon, 6), "name": f"{lat:.4f}, {lon:.4f}", "query": ""}
+
+  return {"active": True, "lat": None, "lon": None, "name": raw[:80], "query": raw[:160]}
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -316,7 +384,7 @@ body.view-split #realityView .rv-hud, body.view-split #arView .rv-hud { position
 body.view-split #arView .rv-spd-block, body.view-split #arView .rv-right { visibility:hidden; pointer-events:none; }
 body.view-split #rvBanner { display:none !important; }
 body.view-split #arBanner { position:absolute; top:12px; left:50%; }
-body.view-split #realityView #rvTripBtn, body.view-split #realityView #rvSoundBtn, body.view-split #realityView #rvAiBtn, body.view-split #realityView #rvTagBtn, body.view-split #realityView #rvClipBtn, body.view-split #realityView #rvDemoBtn { display:none; }
+body.view-split #realityView #rvNavBtn, body.view-split #realityView #rvTripBtn, body.view-split #realityView #rvSoundBtn, body.view-split #realityView #rvAiBtn, body.view-split #realityView #rvTagBtn, body.view-split #realityView #rvClipBtn, body.view-split #realityView #rvDemoBtn { display:none; }
 #rvCanvas { width:100%; height:100%; display:block; touch-action:none; }
 .rv-hud { position:fixed; inset:0; pointer-events:none; display:flex; flex-direction:column; justify-content:space-between; padding:calc(env(safe-area-inset-top) + 12px) calc(env(safe-area-inset-right) + 16px) calc(env(safe-area-inset-bottom) + 12px) calc(env(safe-area-inset-left) + 16px); }
 .rv-top { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
@@ -418,6 +486,31 @@ body.view-split #arView { display:block; position:relative; inset:auto; width:10
 .sign-prompt .sp-ok { background:#0284c7; color:#fff; }
 .sign-prompt .sp-x { background:rgba(148,163,184,0.22); color:#e2e8f0; }
 
+/* Upcoming Curve Preview Pill */
+.rv-curve { display:none; align-items:center; gap:5px; padding:4px 10px; border-radius:999px; background:rgba(180,83,9,0.88); border:1px solid #fbbf24; color:#fef3c7; font-size:11px; font-weight:800; letter-spacing:.05em; backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); }
+.rv-curve.open { display:inline-flex; }
+
+/* Tesla-Style Next-Turn Nav Card & Bottom ETA Pill */
+.rv-nav-card { display:none; align-items:center; gap:9px; margin-top:8px; padding:7px 11px; border-radius:12px; background:rgba(15,23,42,0.72); border:1px solid rgba(148,163,184,0.22); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); color:#f8fafc; max-width:min(220px, 44vw); }
+.rv-nav-card.open { display:flex; }
+.rv-nav-arrow { font-size:24px; line-height:1; color:#60a5fa; font-weight:800; }
+.rv-nav-txt strong { display:block; font-size:14px; font-weight:800; line-height:1.1; }
+.rv-nav-txt span { display:block; font-size:11px; color:#cbd5e1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:160px; }
+body.rv-light .rv-nav-card { background:rgba(255,255,255,0.84); border-color:rgba(15,23,42,0.12); color:#0f172a; }
+body.rv-light .rv-nav-txt span { color:#475569; }
+.rv-eta { display:none; align-items:center; gap:6px; font-size:11.5px; font-weight:700; padding:5px 11px; border-radius:999px; background:rgba(15,23,42,0.76); border:1px solid rgba(56,189,248,0.45); color:#e2e8f0; backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); margin-left:6px; }
+.rv-eta.open { display:inline-flex; }
+body.view-split #rvEtaPill { display:none !important; }
+body.view-split #arEtaPill.open { display:inline-flex; }
+
+/* AR Calibration Fine-Tuner & Nav Destination Drawer */
+.rv-cal-sheet, .nav-drawer { display:none; position:fixed; right:calc(env(safe-area-inset-right) + 14px); bottom:calc(env(safe-area-inset-bottom) + 56px); width:min(92vw, 310px); background:rgba(15,23,42,0.92); border:1px solid rgba(148,163,184,0.28); border-radius:16px; padding:12px 14px; backdrop-filter:blur(18px); -webkit-backdrop-filter:blur(18px); z-index:44; color:#f8fafc; box-shadow:0 12px 32px rgba(0,0,0,0.5); }
+.rv-cal-sheet.open, .nav-drawer.open { display:block; }
+.cal-row { display:flex; align-items:center; gap:8px; margin:8px 0; font-size:11.5px; font-weight:700; color:#cbd5e1; }
+.cal-row input[type=range] { flex:1; accent-color:#38bdf8; }
+.nav-input { width:100%; background:#0f172a; border:1px solid #334155; color:#f8fafc; border-radius:10px; padding:9px 11px; font-size:13px; margin:6px 0 8px; outline:none; }
+.nav-input:focus { border-color:#38bdf8; }
+
 .toast { position:fixed; left:50%; bottom:calc(env(safe-area-inset-bottom) + 22px); transform:translateX(-50%); background:#18181b; border:1px solid #38bdf8; color:#fff; padding:9px 16px; border-radius:999px; font-size:13px; font-weight:700; display:none; z-index:99; }
 </style>
 </head>
@@ -508,6 +601,18 @@ body.view-split #arView { display:block; position:relative; inset:auto; width:10
 
   <div class="card">
     <div class="row" style="margin-bottom:6px">
+      <div class="title" style="margin:0">Navigation (Apple / Google Maps)</div>
+      <button class="btn" style="padding:4px 10px;font-size:12px" onclick="endNav()">End</button>
+    </div>
+    <input id="dashNavInput" class="nav-input" placeholder="Address or paste Apple/Google Maps link">
+    <div class="row">
+      <span id="dashNavStatus" style="font-size:12px;color:var(--mut)">No active route.</span>
+      <button class="btn on" style="padding:6px 14px;font-size:12.5px" onclick="submitNav('dashNavInput')">Go</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:6px">
       <div class="title" style="margin:0">Confirmed Signs (<span id="signCnt">0</span>)</div>
       <button class="btn" style="padding:4px 10px;font-size:12px" onclick="refreshSigns()">Refresh</button>
     </div>
@@ -537,6 +642,10 @@ body.view-split #arView { display:block; position:relative; inset:auto; width:10
           <div id="rvPwrFill" class="rv-pwr-fill"></div>
         </div>
         <div id="rvPwrTxt" class="rv-pwr-txt">EV -- kW &middot; --%</div>
+        <div id="rvNavCard" class="rv-nav-card">
+          <span id="rvNavArrow" class="rv-nav-arrow">&#8625;</span>
+          <div class="rv-nav-txt"><strong id="rvNavDist">--</strong><span id="rvNavStreet">--</span></div>
+        </div>
       </div>
 
       <div class="rv-right">
@@ -547,6 +656,7 @@ body.view-split #arView { display:block; position:relative; inset:auto; width:10
           <button id="segSplit2" onclick="setView('split')">Split</button>
         </div>
         <div class="rv-ap-row">
+          <span id="rvCurvePill" class="rv-curve">CURVE --</span>
           <span id="rvEvRamp" class="rv-evramp">EV RAMP</span>
           <div id="rvWheel" class="rv-wheel" title="Steering Assist">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
@@ -560,9 +670,13 @@ body.view-split #arView { display:block; position:relative; inset:auto; width:10
     </div>
 
     <div class="rv-bottom">
-      <div id="rvRoad" class="rv-road">Pacifica Hybrid</div>
+      <div style="display:flex;align-items:center;gap:4px;min-width:0">
+        <div id="rvRoad" class="rv-road">Pacifica Hybrid</div>
+        <div id="rvEtaPill" class="rv-eta">-- min</div>
+      </div>
       <div class="rv-actions">
         <button id="rvRecenter" class="rv-chip" style="display:none" onclick="recenterCam()">Recenter</button>
+        <button id="rvNavBtn" class="rv-chip" onclick="toggleNavDrawer()">Nav</button>
         <button id="rvTripBtn" class="rv-chip" onclick="toggleTripDrawer()">Trip</button>
         <button id="rvSoundBtn" class="rv-chip" onclick="toggleSound()">Sound</button>
         <button id="rvAiBtn" class="rv-chip" onclick="toggleAI()">AI</button>
@@ -615,6 +729,7 @@ body.view-split #arView { display:block; position:relative; inset:auto; width:10
           <button id="segSplit3" onclick="setView('split')">Split</button>
         </div>
         <div class="rv-ap-row">
+          <span id="arCurvePill" class="rv-curve">CURVE --</span>
           <span id="arEvRamp" class="rv-evramp">EV RAMP</span>
           <div id="arWheel" class="rv-wheel" title="Steering Assist">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
@@ -628,10 +743,15 @@ body.view-split #arView { display:block; position:relative; inset:auto; width:10
     </div>
 
     <div class="rv-bottom">
-      <div id="arRoad" class="rv-road">Pacifica Hybrid</div>
+      <div style="display:flex;align-items:center;gap:4px;min-width:0">
+        <div id="arRoad" class="rv-road">Pacifica Hybrid</div>
+        <div id="arEtaPill" class="rv-eta">-- min</div>
+      </div>
       <div class="rv-actions">
         <button id="arCamSwap" class="rv-chip" onclick="cycleArCam()">Auto (Road)</button>
         <button id="arLiveBtn" class="rv-chip" onclick="toggleStream()">Live Cam</button>
+        <button id="arCalBtn" class="rv-chip" onclick="toggleCalSheet()">Cal</button>
+        <button id="arNavBtn" class="rv-chip" onclick="toggleNavDrawer()">Nav</button>
         <button id="arTripBtn" class="rv-chip" onclick="toggleTripDrawer()">Trip</button>
         <button id="arSoundBtn" class="rv-chip" onclick="toggleSound()">Sound</button>
         <button id="arAiBtn" class="rv-chip" onclick="toggleAI()">AI</button>
@@ -643,6 +763,42 @@ body.view-split #arView { display:block; position:relative; inset:auto; width:10
   </div>
 </div>
 </div> <!-- /splitStage -->
+
+<div id="arCalSheet" class="rv-cal-sheet">
+  <div class="row" style="margin-bottom:4px">
+    <span style="font-size:11px;font-weight:800;letter-spacing:.08em;color:#94a3b8;text-transform:uppercase">AR Alignment</span>
+    <div style="display:flex;gap:5px">
+      <button class="rv-chip" style="padding:3px 8px;font-size:10.5px" onclick="resetArCal()">Reset</button>
+      <button class="rv-chip" style="padding:3px 8px;font-size:10.5px" onclick="toggleCalSheet(false)">&times;</button>
+    </div>
+  </div>
+  <div class="cal-row">
+    <span style="width:42px">Pitch</span>
+    <button class="rv-chip" style="padding:2px 8px" onclick="nudgeArCal(0, -0.01)">-</button>
+    <input id="calPitchSlider" type="range" min="-0.12" max="0.12" step="0.005" value="0" oninput="setArCalFromSliders()">
+    <button class="rv-chip" style="padding:2px 8px" onclick="nudgeArCal(0, 0.01)">+</button>
+  </div>
+  <div class="cal-row">
+    <span style="width:42px">Yaw</span>
+    <button class="rv-chip" style="padding:2px 8px" onclick="nudgeArCal(-0.01, 0)">-</button>
+    <input id="calYawSlider" type="range" min="-0.12" max="0.12" step="0.005" value="0" oninput="setArCalFromSliders()">
+    <button class="rv-chip" style="padding:2px 8px" onclick="nudgeArCal(0.01, 0)">+</button>
+  </div>
+  <div id="calReadout" style="font-size:10.5px;color:#94a3b8;text-align:right">yaw 0.000 &middot; pitch 0.000</div>
+</div>
+
+<div id="navDrawer" class="nav-drawer">
+  <div class="row" style="margin-bottom:4px">
+    <span style="font-size:11px;font-weight:800;letter-spacing:.08em;color:#94a3b8;text-transform:uppercase">Navigate (Maps Link / Place)</span>
+    <button class="rv-chip" style="padding:3px 8px;font-size:10.5px" onclick="toggleNavDrawer(false)">&times;</button>
+  </div>
+  <input id="navInput" class="nav-input" placeholder="Paste Apple/Google Maps link or address">
+  <div class="row" style="gap:6px">
+    <button class="btn on" style="flex:1;padding:7px 10px;font-size:12.5px" onclick="submitNav('navInput')">Go</button>
+    <button class="btn stop" style="padding:7px 10px;font-size:12.5px" onclick="endNav()">End Trip</button>
+  </div>
+  <div id="navStatus" style="font-size:11px;color:#cbd5e1;margin-top:6px">Ready. Share links from Apple or Google Maps also work via /api/nav/destination.</div>
+</div>
 
 <div id="tripDrawer" class="trip-drawer">
   <div class="row" style="margin-bottom:4px">
@@ -688,7 +844,18 @@ let rvDemo = qs.get('demo') === '1';
 let rvDemoBlinker = qs.get('blinker') || '';
 let rvDemoAlert = qs.get('alert') || '';
 let rvDemoSignMph = Number(qs.get('sign_prompt') || 0);
+let rvDemoNav = qs.get('nav_demo') === '1';
+let rvDemoCurveMph = Number(qs.get('curve') || 0);
 let live = {};
+let arCal = { yaw: 0, pitch: 0 };
+try {
+  const savedCal = JSON.parse(localStorage.getItem('pacifica_ar_cal') || '{}');
+  if (Number.isFinite(Number(savedCal.yaw))) arCal.yaw = Number(savedCal.yaw);
+  if (Number.isFinite(Number(savedCal.pitch))) arCal.pitch = Number(savedCal.pitch);
+} catch (e) {}
+let navEngine = null;
+let lastNavDestKey = '';
+let navState = null;
 let cam = 'road';
 let arCamMode = localStorage.getItem('pacifica_ar_cam_mode') || 'auto';
 let pc = null;
@@ -709,6 +876,175 @@ let wakeLock = null;
 let parkedSinceTs = 0;
 let pendingSignMph = 0;
 let dismissedSignTimes = {};
+
+function getVisibleVideoEl() {
+  if (currentView === 'ar' || currentView === 'split') return document.getElementById('arVideo');
+  const pip = document.getElementById('rvPip');
+  if (currentView === 'reality' && pip && pip.classList.contains('open')) return document.getElementById('rvPipVideo');
+  return document.getElementById('video');
+}
+
+function toggleCalSheet(force) {
+  const el = document.getElementById('arCalSheet');
+  if (!el) return;
+  const open = typeof force === 'boolean' ? force : !el.classList.contains('open');
+  el.classList.toggle('open', open);
+  const b = document.getElementById('arCalBtn');
+  if (b) b.classList.toggle('on', open);
+  if (open) syncCalUI();
+}
+
+function syncCalUI() {
+  const ys = document.getElementById('calYawSlider');
+  const ps = document.getElementById('calPitchSlider');
+  if (ys) ys.value = String(arCal.yaw);
+  if (ps) ps.value = String(arCal.pitch);
+  const ro = document.getElementById('calReadout');
+  if (ro) ro.textContent = `yaw ${arCal.yaw.toFixed(3)} · pitch ${arCal.pitch.toFixed(3)}`;
+}
+
+function applyArCal(yaw, pitch) {
+  arCal.yaw = Math.max(-0.12, Math.min(0.12, Number(yaw || 0)));
+  arCal.pitch = Math.max(-0.12, Math.min(0.12, Number(pitch || 0)));
+  localStorage.setItem('pacifica_ar_cal', JSON.stringify(arCal));
+  syncCalUI();
+  if (arInstance) arInstance.setCalOffset(arCal.yaw, arCal.pitch);
+}
+
+function setArCalFromSliders() {
+  applyArCal(document.getElementById('calYawSlider').value, document.getElementById('calPitchSlider').value);
+}
+
+function nudgeArCal(dy, dp) {
+  applyArCal(arCal.yaw + dy, arCal.pitch + dp);
+}
+
+function resetArCal() {
+  applyArCal(0, 0);
+  toast('AR alignment reset');
+}
+
+function toggleNavDrawer(force) {
+  const el = document.getElementById('navDrawer');
+  if (!el) return;
+  const open = typeof force === 'boolean' ? force : !el.classList.contains('open');
+  el.classList.toggle('open', open);
+  ['rvNavBtn', 'arNavBtn'].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.classList.toggle('on', open);
+  });
+}
+
+async function ensureNavEngine() {
+  if (navEngine) return navEngine;
+  try {
+    const mod = await import('/static/nav_engine.js');
+    navEngine = new mod.NavEngine();
+  } catch (e) {}
+  return navEngine;
+}
+
+function renderNavUI(ns) {
+  const card = document.getElementById('rvNavCard');
+  const etaRv = document.getElementById('rvEtaPill');
+  const etaAr = document.getElementById('arEtaPill');
+  const dStat = document.getElementById('dashNavStatus');
+  const nStat = document.getElementById('navStatus');
+  if (!ns || !ns.active) {
+    if (card) card.classList.remove('open');
+    if (etaRv) etaRv.classList.remove('open');
+    if (etaAr) etaAr.classList.remove('open');
+    if (dStat) dStat.textContent = 'No active route.';
+    return;
+  }
+  if (card) {
+    document.getElementById('rvNavArrow').textContent = ns.maneuver_arrow || '↑';
+    document.getElementById('rvNavDist').textContent = ns.next_dist_txt || '--';
+    document.getElementById('rvNavStreet').textContent = ns.next_street || ns.dest_name || '--';
+    card.classList.add('open');
+  }
+  const evPart = ns.est_arrival_soc != null ? ` · ~${ns.est_arrival_soc}% EV` : '';
+  const etaLine = `${ns.rem_min} min · ${ns.rem_miles} mi${evPart}`;
+  if (etaRv) { etaRv.textContent = etaLine; etaRv.classList.add('open'); }
+  if (etaAr) { etaAr.textContent = etaLine; etaAr.classList.add('open'); }
+  if (dStat) dStat.textContent = `${ns.dest_name}: ${etaLine}`;
+  if (nStat) nStat.textContent = `${ns.dest_name} · ${etaLine}`;
+}
+
+async function submitNav(inputId) {
+  const inp = document.getElementById(inputId);
+  const val = inp ? inp.value.trim() : '';
+  if (!val) { toast('Enter address or Maps link'); return; }
+  const isUrl = val.startsWith('http://') || val.startsWith('https://') || val.startsWith('maps://');
+  const body = isUrl ? { url: val } : { query: val };
+  try {
+    const r = await fetch('/api/nav/destination', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const dest = await r.json();
+    if (!r.ok) { toast(dest.error || 'Nav failed'); return; }
+    lastNavDestKey = '';
+    await syncNavDestination(dest);
+    toggleNavDrawer(false);
+    toast(`Routing: ${dest.name}`);
+  } catch (e) {
+    toast('Nav error');
+  }
+}
+
+async function endNav() {
+  await fetch('/api/nav', { method: 'DELETE' }).catch(() => {});
+  if (navEngine) navEngine.clear();
+  navState = null;
+  lastNavDestKey = '';
+  rvDemoNav = false;
+  renderNavUI(null);
+  toast('Navigation ended');
+}
+
+async function syncNavDestination(dest) {
+  if (!dest || !dest.active) {
+    if (!rvDemoNav && navState) {
+      if (navEngine) navEngine.clear();
+      navState = null;
+      lastNavDestKey = '';
+      renderNavUI(null);
+    }
+    return;
+  }
+  const key = `${dest.lat || ''},${dest.lon || ''},${dest.query || ''},${dest.name || ''}`;
+  if (key === lastNavDestKey) return;
+  lastNavDestKey = key;
+  const ne = await ensureNavEngine();
+  if (!ne) return;
+  try {
+    let toLat = dest.lat, toLon = dest.lon, name = dest.name || 'Destination';
+    if (toLat == null || toLon == null) {
+      const geo = await ne.geocode(dest.query || name);
+      toLat = geo.lat; toLon = geo.lon; name = geo.name || name;
+    }
+    if (live.gps_ok) {
+      await ne.fetchRoute(live.lat, live.lon, toLat, toLon, name);
+      navState = ne.updatePosition(live.lat, live.lon, live.ev_soc_pct);
+      renderNavUI(navState);
+    } else {
+      renderNavUI({ active: true, dest_name: name, maneuver_arrow: '↑', next_dist_txt: 'GPS?', next_street: name, rem_min: '--', rem_miles: '--', est_arrival_soc: null });
+    }
+  } catch (e) {
+    const ns = document.getElementById('navStatus');
+    if (ns) ns.textContent = 'Route error: ' + e.message;
+  }
+}
+
+function updateCurvePills(d) {
+  const spd = rvDemoCurveMph > 0 ? rvDemoCurveMph : Number(d.curve_speed_mph || 0);
+  const active = Boolean((rvDemoCurveMph > 0 || d.curve_active) && spd > 0);
+  const txt = active ? `CURVE ${Math.round(spd)} mph` : '';
+  ['rvCurvePill', 'arCurvePill'].forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = txt;
+    el.classList.toggle('open', active);
+  });
+}
 
 function toggleTripDrawer(force) {
   const el = document.getElementById('tripDrawer');
@@ -840,7 +1176,7 @@ async function ensureVisionAI() {
   try {
     const mod = await import('/static/vision_ai.js');
     visionAI = new mod.VisionAI({
-      videoEl: document.getElementById('arVideo'),
+      getVideoEl: getVisibleVideoEl,
       demoSignMph: rvDemoSignMph,
       onDetections: (dets) => {
         latestVisionDets = dets || [];
@@ -1059,7 +1395,7 @@ async function ensureARView() {
     arInstance = new mod.ARView(
       document.getElementById('arCanvas'),
       document.getElementById('arVideo'),
-      { camera: cam, demoMode: rvDemo, demoBlinker: rvDemoBlinker, demoAlert: rvDemoAlert }
+      { camera: cam, demoMode: rvDemo, demoBlinker: rvDemoBlinker, demoAlert: rvDemoAlert, calYaw: arCal.yaw, calPitch: arCal.pitch }
     );
     if (latestVisionDets.length) arInstance.setVisionDetections(latestVisionDets);
     if (currentView === 'ar' || currentView === 'split') arInstance.start();
@@ -1131,6 +1467,7 @@ function updateRealityHUD(d) {
   applyWheelState('rvWheel', d);
   const er = document.getElementById('rvEvRamp');
   if (er) er.classList.toggle('on', !!d.ev_ramp_active);
+  updateCurvePills(d);
   updateAlertBanner('rvBanner', d);
 
   // Tesla bidirectional Regen (0..30%) / Power (30..100%)
@@ -1210,6 +1547,22 @@ function applyLiveData(d) {
   hudB.className = 'btn ' + (d.hybrid_hud_mode === 'on' ? 'on' : '');
   document.getElementById('signCnt').textContent = d.signs_count;
   if (d.trip) updateTripUI(d.trip);
+  if (rvDemoNav) {
+    ensureNavEngine().then(ne => { if (ne) renderNavUI(ne.getDemoNav(d.ev_soc_pct)); });
+  } else if (d.nav_dest) {
+    syncNavDestination(d.nav_dest).then(() => {
+      if (navEngine && navEngine.route && d.gps_ok) {
+        navState = navEngine.updatePosition(d.lat, d.lon, d.ev_soc_pct);
+        renderNavUI(navState);
+      }
+    });
+  } else if (navState) {
+    renderNavUI(null);
+  }
+  if (rvDemoCurveMph > 0) {
+    d.curve_active = true;
+    d.curve_speed_mph = rvDemoCurveMph;
+  }
 
   if (audioChimes) audioChimes.processTelemetry(d);
   syncWakeLock(d);
@@ -1251,6 +1604,7 @@ function updateArHUD(d) {
   applyWheelState('arWheel', d);
   const er = document.getElementById('arEvRamp');
   if (er) er.classList.toggle('on', !!d.ev_ramp_active);
+  updateCurvePills(d);
   updateAlertBanner('arBanner', d);
   const fill = document.getElementById('arPwrFill');
   const txt = document.getElementById('arPwrTxt');
@@ -1526,6 +1880,12 @@ updateArCamButtonLabel();
 if (soundEnabled) ensureAudioChimes();
 setView(currentView);
 refreshSigns();
+if (rvDemoNav) {
+  ensureNavEngine().then(ne => { if (ne) renderNavUI(ne.getDemoNav(74)); });
+}
+if (rvDemoCurveMph > 0) {
+  updateCurvePills({ curve_active: true, curve_speed_mph: rvDemoCurveMph });
+}
 if (qs.get('trip') === '1') toggleTripDrawer(true);
 if (aiEnabled) {
   setTimeout(() => toggleAI(true), 250);
@@ -1683,6 +2043,7 @@ class CompanionState:
     self._file_cache: dict[str, tuple[float | None, Any]] = {}
     self._bookmark_pm: Any = None
     self.trip = TripTracker()
+    self._nav_dest: dict[str, Any] | None = None
     self._snapshot: dict[str, Any] = {
       "v_ego_mph": None,
       "v_cruise_mph": 0,
@@ -1697,6 +2058,9 @@ class CompanionState:
       "lead_depart_alert": False,
       "ev_ramp_active": False,
       "assist_reason": "",
+      "curve_active": False,
+      "curve_speed_mph": 0,
+      "curve_source": "",
       "left_blinker": False,
       "right_blinker": False,
       "left_blindspot": False,
@@ -1847,7 +2211,22 @@ class CompanionState:
     snap["hybrid_hud_mode"] = self._read_cached("hybrid_hud", self.hybrid_hud_path, lambda: read_hybrid_hud_mode(self.hybrid_hud_path))
     snap["signs_count"] = self._read_cached("signs_count", self.sign_map_path, lambda: len(load_sign_map(self.sign_map_path)))
     snap["trip"] = self.trip.summary()
+    with self._lock:
+      snap["nav_dest"] = dict(self._nav_dest) if self._nav_dest is not None else None
     return snap
+
+  def set_nav_dest(self, dest: dict[str, Any]) -> dict[str, Any]:
+    with self._lock:
+      self._nav_dest = dict(dest)
+      return dict(self._nav_dest)
+
+  def get_nav_dest(self) -> dict[str, Any]:
+    with self._lock:
+      return dict(self._nav_dest) if self._nav_dest is not None else {"active": False}
+
+  def clear_nav_dest(self) -> None:
+    with self._lock:
+      self._nav_dest = None
 
   def update_snapshot(self, patch: dict[str, Any], scene_patch: dict[str, Any] | None = None) -> None:
     with self._lock:
@@ -1984,6 +2363,8 @@ def make_handler(state: CompanionState):
         self._send_json(load_sign_map(state.sign_map_path))
       elif path == "/api/trip":
         self._send_json(state.trip.summary())
+      elif path == "/api/nav":
+        self._send_json(state.get_nav_dest())
       elif path == "/api/shortcut":
         live_now = state.get_live(_touch=False)
         tr = live_now.get("trip") or {}
@@ -2019,7 +2400,7 @@ def make_handler(state: CompanionState):
           ".json": "application/json; charset=utf-8",
         }
         ctype = ext_types.get(target.suffix.lower(), "application/octet-stream")
-        cache_hdr = "no-store" if rel in ("reality_view.js", "ar_view.js", "audio_chimes.js", "vision_ai.js") else "public, max-age=86400"
+        cache_hdr = "no-store" if rel in ("reality_view.js", "ar_view.js", "audio_chimes.js", "vision_ai.js", "nav_engine.js") else "public, max-age=86400"
         if target.is_file():
           self._send_bytes(200, target.read_bytes(), ctype, cache=cache_hdr)
           return
@@ -2066,6 +2447,12 @@ def make_handler(state: CompanionState):
           self._send_json({"error": str(e)}, 500)
       elif path == "/api/trip/reset":
         self._send_json(state.trip.reset())
+      elif path == "/api/nav/destination":
+        try:
+          dest = parse_maps_destination(body)
+          self._send_json(state.set_nav_dest(dest), 201)
+        except Exception as e:
+          self._send_json({"error": str(e)}, 400)
       elif path == "/api/toggles":
         if "ev_ramp" in body and body["ev_ramp"] in EV_RAMP_MODES:
           write_ev_ramp_mode(body["ev_ramp"], path=state.ev_ramp_path)
@@ -2094,7 +2481,10 @@ def make_handler(state: CompanionState):
 
     def do_DELETE(self) -> None:
       path = urlparse(self.path).path
-      if path.startswith("/api/signs/"):
+      if path == "/api/nav":
+        state.clear_nav_dest()
+        self._send_json({"ok": True})
+      elif path.startswith("/api/signs/"):
         sign_id = path.removeprefix("/api/signs/")
         if delete_sign(sign_id, path=state.sign_map_path):
           state.invalidate_cache("signs_count")
@@ -2215,9 +2605,25 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
 
     try:
       if sm.recv_frame["longitudinalPlanSP"] > 0:
-        e2e = sm["longitudinalPlanSP"].e2eAlerts
+        lpsp = sm["longitudinalPlanSP"]
+        e2e = lpsp.e2eAlerts
         patch["green_light_alert"] = bool(e2e.greenLightAlert)
         patch["lead_depart_alert"] = bool(e2e.leadDepartAlert)
+        scc = lpsp.smartCruiseControl
+        cands: list[tuple[float, str]] = []
+        if scc.vision.active and 0.0 < float(scc.vision.vTarget) < 50.0:
+          cands.append((float(scc.vision.vTarget), "vision"))
+        if scc.map.active and 0.0 < float(scc.map.vTarget) < 50.0:
+          cands.append((float(scc.map.vTarget), "map"))
+        if cands:
+          v_tgt, src = min(cands, key=lambda c: c[0])
+          patch["curve_active"] = True
+          patch["curve_speed_mph"] = round(v_tgt * CV.MS_TO_MPH)
+          patch["curve_source"] = src
+        else:
+          patch["curve_active"] = False
+          patch["curve_speed_mph"] = 0
+          patch["curve_source"] = ""
     except Exception:
       pass
 
