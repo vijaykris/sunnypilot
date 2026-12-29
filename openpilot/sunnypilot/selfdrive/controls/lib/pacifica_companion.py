@@ -401,45 +401,118 @@ INDEX_HTML = r"""<!doctype html>
 {"imports":{"three":"/static/three.module.min.js","three/addons/":"/static/addons/"}}
 </script>
 <style>
-:root { --bg:#000; --card:#141416; --line:#27272a; --txt:#f4f4f5; --mut:#9ca3af; --cyan:#38bdf8; --blue:#3b82f6; --amber:#fbbf24; --green:#22c55e; --red:#ef4444; --orange:#f97316; }
+:root {
+  --bg:#0b0d12; --card:#151821; --card-subtle:#1d212d; --line:rgba(255,255,255,0.08);
+  --txt:#f8fafc; --mut:#94a3b8; --shadow:0 4px 20px rgba(0,0,0,0.35);
+  --accent:#0a84ff; --accent-soft:rgba(10,132,255,0.18);
+  --seg-bg:rgba(255,255,255,0.08); --seg-act:#ffffff; --seg-act-txt:#0f172a;
+  --input-bg:#0f121a; --cyan:#38bdf8; --blue:#3b82f6; --amber:#fbbf24;
+  --green:#22c55e; --red:#ef4444; --orange:#f97316;
+  --ok-bg:rgba(34,197,94,0.18); --ok-txt:#4ade80;
+  --err-bg:rgba(239,68,68,0.18); --err-txt:#f87171;
+}
+html.rv-light, body.rv-light {
+  --bg:#f2f2f7; --card:#ffffff; --card-subtle:#f1f5f9; --line:rgba(15,23,42,0.07);
+  --txt:#0f172a; --mut:#64748b; --shadow:0 2px 14px rgba(15,23,42,0.06);
+  --accent:#007aff; --accent-soft:rgba(0,122,255,0.12);
+  --seg-bg:rgba(15,23,42,0.07); --seg-act:#ffffff; --seg-act-txt:#0f172a;
+  --input-bg:#f1f5f9;
+  --ok-bg:rgba(22,163,74,0.12); --ok-txt:#15803d;
+  --err-bg:rgba(220,38,38,0.10); --err-txt:#b91c1c;
+}
 * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
-html, body { margin:0; padding:0; background:var(--bg); color:var(--txt); font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",system-ui,sans-serif; }
+html, body { margin:0; padding:0; min-height:100dvh; background:var(--bg); color:var(--txt); font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text",system-ui,sans-serif; -webkit-font-smoothing:antialiased; }
 body.view-reality { overflow:hidden; height:100dvh; width:100vw; background:#101318; }
 body.view-reality.rv-light { background:#eef1f6; }
 body.view-ar { overflow:hidden; height:100dvh; width:100vw; background:#070b18; }
 body.view-split { overflow:hidden; height:100dvh; width:100vw; background:#070b18; }
 
-/* View switcher pill */
-.seg { display:inline-flex; background:rgba(24,24,27,0.82); border:1px solid rgba(255,255,255,0.14); border-radius:999px; padding:3px; backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
-.seg button { border:none; background:transparent; color:#a1a1aa; font-size:12px; font-weight:700; padding:5px 10px; border-radius:999px; cursor:pointer; letter-spacing:.01em; }
-.seg button.active { background:#fff; color:#09090b; }
-body.rv-light #realityView .rv-hud .seg { background:rgba(255,255,255,0.78); border-color:rgba(15,23,42,0.12); }
+/* View switcher pill (Apple segmented control) */
+.seg { display:inline-flex; background:var(--seg-bg); border:1px solid var(--line); border-radius:999px; padding:3px; backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
+.seg button { border:none; background:transparent; color:var(--mut); font-size:12px; font-weight:600; padding:5px 11px; border-radius:999px; cursor:pointer; letter-spacing:-.01em; transition:background .15s, color .15s, box-shadow .15s; }
+.seg button.active { background:var(--seg-act); color:var(--seg-act-txt); box-shadow:0 1px 4px rgba(0,0,0,0.12); font-weight:700; }
+#realityView .rv-hud .seg, #arView .seg { background:rgba(24,24,27,0.82); border-color:rgba(255,255,255,0.14); }
+#realityView .rv-hud .seg button, #arView .seg button { color:#a1a1aa; }
+#realityView .rv-hud .seg button.active, #arView .seg button.active { background:#fff; color:#09090b; }
+body.rv-light #realityView .rv-hud .seg { background:rgba(255,255,255,0.82); border-color:rgba(15,23,42,0.12); }
 body.rv-light #realityView .rv-hud .seg button { color:#64748b; }
 body.rv-light #realityView .rv-hud .seg button.active { background:#0f172a; color:#fff; }
 
-/* Dashboard View */
-#dashView { padding:calc(env(safe-area-inset-top) + 12px) 12px calc(env(safe-area-inset-bottom) + 20px); }
+/* Dashboard View — Tesla / Apple Bento Grid */
+#dashView { max-width:1120px; margin:0 auto; padding:calc(env(safe-area-inset-top) + 14px) 16px calc(env(safe-area-inset-bottom) + 72px); }
 body.view-reality #dashView, body.view-ar #dashView, body.view-split #dashView { display:none; }
 .row { display:flex; align-items:center; justify-content:space-between; gap:10px; }
-.card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px; margin-bottom:12px; }
-.title { font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--mut); font-weight:700; margin-bottom:8px; }
-.big { font-size:48px; font-weight:800; line-height:1; letter-spacing:-.02em; }
-.unit { font-size:16px; color:var(--mut); font-weight:600; margin-left:4px; }
-.pill { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700; background:#222; color:var(--txt); }
-.sign-badge { min-width:56px; text-align:center; background:#fff; color:#000; border:2.5px solid #111; border-radius:8px; padding:3px 7px; font-weight:900; font-size:22px; line-height:1; box-shadow:0 2px 10px rgba(0,0,0,0.25); }
-.sign-badge small { display:block; font-size:7.5px; letter-spacing:.06em; margin-bottom:2px; font-weight:800; }
-.bar-wrap { position:relative; height:16px; background:#222; border-radius:999px; overflow:hidden; margin:10px 0 6px; }
-.bar-fill { height:100%; width:0%; border-radius:999px; transition:width .18s linear, background-color .18s linear; background:var(--cyan); }
-.bar-v6 { position:absolute; top:0; bottom:0; width:2px; background:#fff; opacity:.75; left:93%; }
+.dash-header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; margin-bottom:16px; }
+.dash-brand { display:flex; align-items:center; gap:10px; min-width:0; }
+.dash-title { font-size:21px; font-weight:700; letter-spacing:-0.025em; line-height:1.15; color:var(--txt); }
+.dash-sub { font-size:12.5px; color:var(--mut); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px; }
+.dash-hdr-right { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.conn-pill { display:inline-flex; align-items:center; gap:5px; padding:4px 10px; border-radius:999px; font-size:11px; font-weight:700; letter-spacing:.03em; background:var(--card-subtle); color:var(--mut); border:1px solid var(--line); }
+.conn-pill::before { content:''; width:6px; height:6px; border-radius:50%; background:currentColor; }
+.conn-pill.online { background:var(--ok-bg); color:var(--ok-txt); border-color:transparent; }
+.conn-pill.offline { background:var(--err-bg); color:var(--err-txt); border-color:transparent; }
+.dash-theme-btn { border:1px solid var(--line); background:var(--card); color:var(--txt); border-radius:999px; padding:5px 11px; font-size:12px; font-weight:600; cursor:pointer; box-shadow:0 1px 4px rgba(0,0,0,0.06); }
+.dash-theme-btn:active { transform:scale(.96); }
+
+.dash-grid { display:grid; grid-template-columns:minmax(0, 1fr); gap:14px; }
+.dash-col { display:flex; flex-direction:column; gap:14px; min-width:0; }
+@media (min-width: 840px) {
+  .dash-grid { grid-template-columns:minmax(0, 1.05fr) minmax(0, 1fr); gap:16px; align-items:start; }
+}
+
+.card { background:var(--card); border:1px solid var(--line); border-radius:20px; padding:18px; box-shadow:var(--shadow); margin:0; min-width:0; max-width:100%; overflow:hidden; }
+.title { font-size:11.5px; letter-spacing:.05em; text-transform:uppercase; color:var(--mut); font-weight:600; margin-bottom:10px; }
+.dash-divider { height:1px; background:var(--line); margin:16px 0 14px; }
+
+.hero-top { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.big { font-size:66px; font-weight:300; line-height:.95; letter-spacing:-.04em; font-variant-numeric:tabular-nums; color:var(--txt); }
+.unit { font-size:15px; color:var(--mut); font-weight:600; margin-left:6px; letter-spacing:.04em; text-transform:uppercase; }
+.dash-gears { display:inline-flex; gap:7px; margin-left:10px; font-size:12px; font-weight:700; color:var(--mut); opacity:.55; }
+.dash-gears span.on { color:var(--txt); opacity:1; }
+@media (max-width: 480px) {
+  #dashView { padding:calc(env(safe-area-inset-top) + 12px) 12px calc(env(safe-area-inset-bottom) + 72px); }
+  .card { padding:15px; border-radius:18px; }
+  .big { font-size:52px; }
+  .dash-gears { gap:5px; margin-left:7px; font-size:11px; }
+  .dash-stats { gap:8px; }
+  .stat-tile { padding:10px 8px; }
+  .stat-tile strong { font-size:20px; }
+  .ctrl-tile { padding:11px 8px; font-size:12.5px; }
+}
+.pill { padding:4px 10px; border-radius:999px; font-size:11.5px; font-weight:700; background:var(--card-subtle); color:var(--txt); white-space:nowrap; }
+.sign-badge { min-width:56px; flex-shrink:0; text-align:center; background:#fff; color:#0f172a; border:2.5px solid #1e293b; border-radius:10px; padding:5px 8px; font-weight:800; font-size:24px; line-height:1; box-shadow:0 3px 12px rgba(0,0,0,0.12); font-variant-numeric:tabular-nums; }
+.sign-badge small { display:block; font-size:7.5px; letter-spacing:.08em; margin-bottom:2px; font-weight:800; color:#334155; }
+
+.bar-wrap { position:relative; height:10px; background:var(--card-subtle); border-radius:999px; overflow:hidden; margin:10px 0 8px; }
+.bar-fill { height:100%; width:0%; border-radius:999px; transition:width .18s linear, background-color .18s linear; background:var(--accent); }
+.bar-v6 { position:absolute; top:0; bottom:0; width:2px; background:var(--txt); opacity:.35; left:93%; }
+
+.dash-stats { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:10px; }
+.stat-tile { background:var(--card-subtle); border:1px solid var(--line); border-radius:14px; padding:12px 10px; text-align:left; min-width:0; }
+.stat-tile small { display:block; font-size:10.5px; font-weight:600; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; margin-bottom:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.stat-tile strong { display:block; font-size:22px; font-weight:700; letter-spacing:-.02em; font-variant-numeric:tabular-nums; color:var(--txt); line-height:1.1; }
+.stat-tile > span { display:block; font-size:11px; color:var(--mut); margin-top:2px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+
+.ctrl-grid { display:grid; grid-template-columns:repeat(2, 1fr); gap:10px; }
+.ctrl-tile { background:var(--card-subtle); color:var(--txt); border:1px solid var(--line); border-radius:14px; padding:13px 14px; font-size:13.5px; font-weight:600; cursor:pointer; text-align:center; transition:transform .12s, background .15s, color .15s; }
+.ctrl-tile:active { transform:scale(.97); }
+.ctrl-tile.on { background:var(--accent); color:#fff; border-color:transparent; box-shadow:0 3px 12px rgba(0,122,255,0.28); }
+
 .grid-speeds { display:grid; grid-template-columns:repeat(5, 1fr); gap:8px; }
-.spd-btn { background:#fff; color:#000; border:2px solid #000; border-radius:10px; padding:11px 0; font-size:19px; font-weight:800; cursor:pointer; }
-.spd-btn:active { transform:scale(.95); background:#e5e7eb; }
-.btn { background:#27272a; color:#fff; border:1px solid #3f3f46; border-radius:12px; padding:10px 14px; font-size:14px; font-weight:700; cursor:pointer; }
-.btn.on { background:#0284c7; border-color:#38bdf8; }
-.btn.stop { background:#991b1b; border-color:#ef4444; }
-video { width:100%; border-radius:12px; background:#09090b; margin-top:10px; display:none; aspect-ratio:16/9; object-fit:cover; }
-.sign-item { display:flex; align-items:center; justify-content:space-between; padding:8px 0; border-top:1px solid var(--line); font-size:13px; }
+.spd-btn { background:#fff; color:#0f172a; border:1.5px solid rgba(15,23,42,0.18); border-radius:12px; height:46px; padding:0; font-size:17px; font-weight:700; cursor:pointer; box-shadow:0 2px 6px rgba(15,23,42,0.06); font-variant-numeric:tabular-nums; transition:transform .12s, background .12s; }
+.spd-btn:active { transform:scale(.94); background:#e2e8f0; }
+
+.btn { background:var(--card-subtle); color:var(--txt); border:1px solid var(--line); border-radius:12px; padding:8px 13px; font-size:13px; font-weight:600; cursor:pointer; transition:transform .12s, background .15s; }
+.btn:active { transform:scale(.96); }
+.btn.on { background:var(--accent); border-color:transparent; color:#fff; }
+.btn.stop { background:#dc2626; border-color:transparent; color:#fff; }
+.btn-ghost { background:transparent; border:1px solid var(--line); color:var(--mut); border-radius:999px; padding:4px 11px; font-size:11.5px; font-weight:600; cursor:pointer; }
+.btn-ghost:active { transform:scale(.96); }
+
+video { width:100%; border-radius:14px; background:#09090b; margin-top:10px; display:none; aspect-ratio:16/9; object-fit:cover; }
+.sign-item { display:flex; align-items:center; justify-content:space-between; padding:10px 0; border-top:1px solid var(--line); font-size:13px; color:var(--txt); }
 .sign-item:first-child { border-top:none; padding-top:2px; }
+body:not(.view-reality):not(.view-ar):not(.view-split) .sign-prompt { bottom:calc(env(safe-area-inset-bottom) + 18px); }
 
 /* Reality View (Tesla FSD full-viewport) & Split Stage */
 #splitStage { display:none; position:fixed; inset:0; width:100vw; max-width:100vw; min-width:0; height:100dvh; overflow:hidden; }
@@ -594,8 +667,10 @@ body.view-split #arEtaPill.open { display:inline-flex; }
 .rv-cal-sheet.open, .nav-drawer.open { display:block; }
 .cal-row { display:flex; align-items:center; gap:8px; margin:8px 0; font-size:11.5px; font-weight:700; color:#cbd5e1; }
 .cal-row input[type=range] { flex:1; accent-color:#38bdf8; }
-.nav-input { width:100%; background:#0f172a; border:1px solid #334155; color:#f8fafc; border-radius:10px; padding:9px 11px; font-size:13px; margin:6px 0 8px; outline:none; }
-.nav-input:focus { border-color:#38bdf8; }
+.nav-input { width:100%; min-width:0; flex:1; background:var(--input-bg); border:1px solid var(--line); color:var(--txt); border-radius:12px; padding:10px 12px; font-size:13.5px; margin:0; outline:none; }
+.nav-input:focus { border-color:var(--accent); }
+.nav-row { display:flex; gap:8px; align-items:center; margin-bottom:8px; }
+.nav-drawer .nav-input { background:#0f172a; border-color:#334155; color:#f8fafc; margin:6px 0 8px; }
 
 .toast { position:fixed; left:50%; bottom:calc(env(safe-area-inset-bottom) + 22px); transform:translateX(-50%); background:#18181b; border:1px solid #38bdf8; color:#fff; padding:9px 16px; border-radius:999px; font-size:13px; font-weight:700; display:none; z-index:99; }
 </style>
@@ -604,105 +679,134 @@ body.view-split #arEtaPill.open { display:inline-flex; }
 
 <!-- ==================== DEFAULT DASHBOARD VIEW ==================== -->
 <div id="dashView">
-  <div class="row" style="margin-bottom:10px">
-    <div style="min-width:0">
-      <div style="font-size:18px;font-weight:800">Pacifica Hybrid</div>
-      <div id="road" style="font-size:13px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Connecting...</div>
+  <div class="dash-header">
+    <div class="dash-brand">
+      <div style="min-width:0">
+        <div class="dash-title">Pacifica Hybrid</div>
+        <div id="road" class="dash-sub">Connecting...</div>
+      </div>
     </div>
-    <div class="row" style="gap:6px;flex-shrink:0">
+    <div class="dash-hdr-right">
       <div class="seg" role="tablist" aria-label="View mode">
         <button id="segDash1" class="active" onclick="setView('dashboard')">Dash</button>
         <button id="segReal1" onclick="setView('reality')">Reality</button>
         <button id="segAr1" onclick="setView('ar')">AR</button>
         <button id="segSplit1" onclick="setView('split')">Split</button>
       </div>
-      <div id="conn" class="pill">OFFLINE</div>
+      <button id="dashThemeBtn" class="dash-theme-btn" onclick="cycleTheme()">Auto</button>
+      <div id="conn" class="conn-pill offline">OFFLINE</div>
     </div>
   </div>
 
-  <div class="card">
-    <div class="row">
-      <div>
-        <span id="spd" class="big">--</span><span class="unit">mph</span>
-        <div style="font-size:13px;color:var(--mut);margin-top:4px">Set: <strong id="vset">--</strong> mph &middot; <span id="engState">Standby</span></div>
+  <div class="dash-grid">
+    <!-- Left Column: Hero Drive + Trip Coach + Navigation -->
+    <div class="dash-col">
+      <div class="card">
+        <div class="hero-top">
+          <div style="min-width:0">
+            <div style="display:flex;align-items:baseline">
+              <span id="spd" class="big">--</span>
+              <span class="unit">mph</span>
+              <span class="dash-gears">
+                <span id="dgP" class="on">P</span><span id="dgR">R</span><span id="dgN">N</span><span id="dgD">D</span>
+              </span>
+            </div>
+            <div style="font-size:13px;color:var(--mut);margin-top:8px">Set <strong id="vset" style="color:var(--txt)">--</strong> mph &middot; <span id="engState">Standby</span></div>
+          </div>
+          <div class="sign-badge"><small id="slimSrc">LIMIT</small><span id="slim">--</span></div>
+        </div>
+
+        <div class="dash-divider"></div>
+
+        <div class="row">
+          <div class="title" style="margin:0">Electric Drive</div>
+          <div id="hvBadge" class="pill">EV -- kW</div>
+        </div>
+        <div class="bar-wrap"><div id="hvBar" class="bar-fill"></div><div class="bar-v6" title="Gas engine ~70 kW"></div></div>
+        <div class="row" style="font-size:12.5px;color:var(--mut)">
+          <span id="hvText">-- kW</span>
+          <span>Battery <strong id="soc" style="color:var(--txt)">--%</strong> <span id="dashRange"></span></span>
+        </div>
       </div>
-      <div class="sign-badge"><small id="slimSrc">LIMIT</small><span id="slim">--</span></div>
-    </div>
-  </div>
 
-  <div class="card">
-    <div class="row">
-      <div class="title" style="margin:0">Hybrid Power (0x2BD)</div>
-      <div id="hvBadge" class="pill">EV -- kW</div>
-    </div>
-    <div class="bar-wrap"><div id="hvBar" class="bar-fill"></div><div class="bar-v6" title="V6 ~70 kW"></div></div>
-    <div class="row" style="font-size:13px;color:var(--mut)">
-      <span id="hvText">-- kW</span>
-      <span>EV SOC: <strong id="soc" style="color:var(--txt)">--%</strong></span>
-    </div>
-  </div>
+      <div class="card">
+        <div class="row" style="margin-bottom:10px">
+          <div class="title" style="margin:0">This Trip</div>
+          <button class="btn-ghost" onclick="resetTrip()">Reset</button>
+        </div>
+        <div class="dash-stats">
+          <div class="stat-tile">
+            <small>EV Share</small>
+            <strong id="dTripEv" style="color:#16a34a">--%</strong>
+            <span><span id="dTripMi">0.0</span> mi</span>
+          </div>
+          <div class="stat-tile">
+            <small>Regen</small>
+            <strong id="dTripRegen" style="color:var(--accent)">--%</strong>
+            <span>Captured</span>
+          </div>
+          <div class="stat-tile">
+            <small>V6 Starts</small>
+            <strong id="dTripV6">0</strong>
+            <span>This drive</span>
+          </div>
+        </div>
+      </div>
 
-  <div class="card">
-    <div class="row" style="margin-bottom:8px">
-      <div class="title" style="margin:0">Live Speed Limit Tag</div>
-      <span id="gpsStat" style="font-size:12px;color:var(--mut)">GPS --</span>
-    </div>
-    <div class="grid-speeds" id="spdGrid"></div>
-  </div>
-
-  <div class="card">
-    <div class="row">
-      <div class="title" style="margin:0">Live Camera (webrtcd)</div>
-      <div class="row" style="gap:6px">
-        <button id="camRoad" class="btn on" onclick="setCam('road')">Road</button>
-        <button id="camWide" class="btn" onclick="setCam('wideRoad')">Wide</button>
-        <button id="camToggle" class="btn" onclick="toggleStream()">Start</button>
+      <div class="card">
+        <div class="row" style="margin-bottom:10px">
+          <div class="title" style="margin:0">Navigation</div>
+          <button class="btn-ghost" onclick="endNav()">End</button>
+        </div>
+        <div class="nav-row">
+          <input id="dashNavInput" class="nav-input" placeholder="Address or Apple / Google Maps link">
+          <button class="btn on" style="padding:10px 18px;flex-shrink:0" onclick="submitNav('dashNavInput')">Go</button>
+        </div>
+        <div id="dashNavStatus" style="font-size:12px;color:var(--mut)">No active route.</div>
       </div>
     </div>
-    <video id="video" autoplay playsinline muted></video>
-    <div id="camMsg" style="font-size:12px;color:var(--mut);margin-top:6px">Off (zero hotspot load until you tap Start).</div>
-  </div>
 
-  <div class="card">
-    <div class="title">Quick Toggles</div>
-    <div class="row" style="flex-wrap:wrap">
-      <button id="togEv" class="btn" style="flex:1" onclick="toggleOpt('ev_ramp')">EV Ramp: --</button>
-      <button id="togHud" class="btn" style="flex:1" onclick="toggleOpt('hybrid_hud')">Hybrid HUD: --</button>
-      <button id="togSound" class="btn" onclick="toggleSound()">Sound: Off</button>
-      <button class="btn" onclick="saveClip()">Save Clip</button>
-    </div>
-  </div>
+    <!-- Right Column: Controls + Speed Limit Tag + Camera + Saved Signs -->
+    <div class="dash-col">
+      <div class="card">
+        <div class="title">Vehicle Controls</div>
+        <div class="ctrl-grid">
+          <button id="togEv" class="ctrl-tile" onclick="toggleOpt('ev_ramp')">EV Ramp: --</button>
+          <button id="togHud" class="ctrl-tile" onclick="toggleOpt('hybrid_hud')">Hybrid HUD: --</button>
+          <button id="togSound" class="ctrl-tile" onclick="toggleSound()">Sound: Off</button>
+          <button class="ctrl-tile" onclick="saveClip()">Save Clip</button>
+        </div>
+      </div>
 
-  <div class="card">
-    <div class="row" style="margin-bottom:6px">
-      <div class="title" style="margin:0">This Trip (PHEV Coach)</div>
-      <button class="btn" style="padding:4px 10px;font-size:12px" onclick="resetTrip()">Reset</button>
-    </div>
-    <div class="row" style="font-size:13px;color:var(--mut)">
-      <span>EV: <strong id="dTripEv" style="color:#4ade80">--%</strong> (<span id="dTripMi">0.0</span> mi)</span>
-      <span>Regen: <strong id="dTripRegen" style="color:#38bdf8">--%</strong></span>
-      <span>V6 starts: <strong id="dTripV6" style="color:var(--txt)">0</strong></span>
-    </div>
-  </div>
+      <div class="card">
+        <div class="row" style="margin-bottom:10px">
+          <div class="title" style="margin:0">Tag Speed Limit</div>
+          <span id="gpsStat" style="font-size:11.5px;color:var(--mut);font-variant-numeric:tabular-nums">GPS --</span>
+        </div>
+        <div class="grid-speeds" id="spdGrid"></div>
+      </div>
 
-  <div class="card">
-    <div class="row" style="margin-bottom:6px">
-      <div class="title" style="margin:0">Navigation (Apple / Google Maps)</div>
-      <button class="btn" style="padding:4px 10px;font-size:12px" onclick="endNav()">End</button>
-    </div>
-    <input id="dashNavInput" class="nav-input" placeholder="Address or paste Apple/Google Maps link">
-    <div class="row">
-      <span id="dashNavStatus" style="font-size:12px;color:var(--mut)">No active route.</span>
-      <button class="btn on" style="padding:6px 14px;font-size:12.5px" onclick="submitNav('dashNavInput')">Go</button>
-    </div>
-  </div>
+      <div class="card">
+        <div class="row">
+          <div class="title" style="margin:0">Live Camera</div>
+          <div class="row" style="gap:6px">
+            <button id="camRoad" class="btn on" onclick="setCam('road')">Road</button>
+            <button id="camWide" class="btn" onclick="setCam('wideRoad')">Wide</button>
+            <button id="camToggle" class="btn" onclick="toggleStream()">Start</button>
+          </div>
+        </div>
+        <video id="video" autoplay playsinline muted></video>
+        <div id="camMsg" style="font-size:12px;color:var(--mut);margin-top:8px">Tap Start to stream live road video.</div>
+      </div>
 
-  <div class="card">
-    <div class="row" style="margin-bottom:6px">
-      <div class="title" style="margin:0">Confirmed Signs (<span id="signCnt">0</span>)</div>
-      <button class="btn" style="padding:4px 10px;font-size:12px" onclick="refreshSigns()">Refresh</button>
+      <div class="card">
+        <div class="row" style="margin-bottom:8px">
+          <div class="title" style="margin:0">Saved Signs (<span id="signCnt">0</span>)</div>
+          <button class="btn-ghost" onclick="refreshSigns()">Refresh</button>
+        </div>
+        <div id="signList" style="color:var(--mut);font-size:13px">No custom signs yet.</div>
+      </div>
     </div>
-    <div id="signList" style="color:var(--mut);font-size:13px">No custom signs yet.</div>
   </div>
 </div>
 
@@ -1320,7 +1424,7 @@ function updateSoundButtons() {
   const ts = document.getElementById('togSound');
   if (ts) {
     ts.textContent = `Sound: ${soundEnabled ? 'On' : 'Off'}`;
-    ts.className = 'btn ' + (soundEnabled ? 'on' : '');
+    ts.className = 'ctrl-tile' + (soundEnabled ? ' on' : '');
   }
 }
 
@@ -1513,9 +1617,14 @@ function toast(msg) {
 
 function applyThemeUI() {
   rvTheme = resolveTheme(rvThemePref);
+  document.documentElement.classList.toggle('rv-light', rvTheme === 'light');
   document.body.classList.toggle('rv-light', rvTheme === 'light');
   const label = rvThemePref === 'auto' ? 'Auto' : (rvThemePref === 'light' ? 'Light' : 'Dark');
   document.getElementById('rvThemeBtn').textContent = label;
+  const dtb = document.getElementById('dashThemeBtn');
+  if (dtb) dtb.textContent = label;
+  const tcMeta = document.querySelector('meta[name="theme-color"]');
+  if (tcMeta) tcMeta.setAttribute('content', rvTheme === 'light' ? '#f2f2f7' : '#0b0d12');
   if (rvInstance) rvInstance.applyTheme(rvTheme);
   if (arInstance) arInstance.applyTheme(rvTheme);
 }
@@ -1719,10 +1828,17 @@ function updateRealityHUD(d) {
 
 function applyLiveData(d) {
   live = d;
-  document.getElementById('conn').textContent = 'LIVE';
-  document.getElementById('conn').style.background = '#14532d';
+  const connEl = document.getElementById('conn');
+  connEl.textContent = 'LIVE';
+  connEl.className = 'conn-pill online';
+  connEl.style.background = '';
   document.getElementById('road').textContent = d.road_name || (d.gps_ok ? `${d.lat.toFixed(4)}, ${d.lon.toFixed(4)}` : 'Waiting for GPS');
   document.getElementById('spd').textContent = d.v_ego_mph != null ? Math.round(d.v_ego_mph) : '--';
+  const gDash = (d.gear || 'P').toUpperCase();
+  ['P','R','N','D'].forEach(k => {
+    const gel = document.getElementById('dg' + k);
+    if (gel) gel.classList.toggle('on', gDash === k);
+  });
   document.getElementById('vset').textContent = d.v_cruise_mph > 0 ? d.v_cruise_mph : '--';
   document.getElementById('engState').textContent = d.engaged ? 'ACC Engaged' : 'Standby';
   document.getElementById('slim').textContent = d.speed_limit_mph > 0 ? d.speed_limit_mph : '--';
@@ -1734,39 +1850,44 @@ function applyLiveData(d) {
   const rpm = d.engine_rpm || 0;
   const pad = !!d.brake_pad;
   document.getElementById('soc').textContent = soc != null ? `${soc}%` : '--%';
+  const rngEl = document.getElementById('dashRange');
+  if (rngEl) rngEl.textContent = soc != null ? `· ~${Math.round(soc * 0.32)} mi` : '';
   const badge = document.getElementById('hvBadge');
   const bar = document.getElementById('hvBar');
   if (kw == null) {
     badge.textContent = 'NO CAN';
+    badge.style.background = '';
+    badge.style.color = '';
     document.getElementById('hvText').textContent = '-- kW';
     bar.style.width = '0%';
   } else {
     const kwi = Math.round(kw);
-    let col = '#38bdf8', txt = `EV ${kwi} kW`, pct = Math.max(0, kw) / 75 * 100;
-    if (rpm >= 400) { col = '#ef4444'; txt = `V6 ${rpm} rpm`; pct = 100; }
-    else if (pad && kw <= 0) { col = '#f97316'; txt = `${kwi} kW PAD`; pct = Math.abs(kw) / 45 * 100; }
+    let col = '#007aff', bTxt = '#fff', txt = `EV ${kwi} kW`, pct = Math.max(0, kw) / 75 * 100;
+    if (rpm >= 400) { col = '#ef4444'; bTxt = '#fff'; txt = `V6 ${rpm} rpm`; pct = 100; }
+    else if (pad && kw <= 0) { col = '#f97316'; bTxt = '#fff'; txt = `${kwi} kW PAD`; pct = Math.abs(kw) / 45 * 100; }
     else if (kw < -0.5 && (d.gear || 'P').toUpperCase() === 'P' && Number(d.v_ego_mph || 0) < 1.0) {
       const isChg = kw < -3.5;
-      col = isChg ? '#22c55e' : '#38bdf8';
+      col = isChg ? '#16a34a' : '#007aff';
+      bTxt = '#fff';
       txt = isChg ? `${Math.abs(kwi)} kW CHG` : `${kwi} kW IDLE`;
       pct = Math.abs(kw) / 45 * 100;
     }
-    else if (kw <= -2) { col = '#22c55e'; txt = `${kwi} kW REGEN`; pct = Math.abs(kw) / 45 * 100; }
-    else if (kw >= 50) { col = '#fbbf24'; txt = `${kwi} kW HIGH`; }
+    else if (kw <= -2) { col = '#16a34a'; bTxt = '#fff'; txt = `${kwi} kW REGEN`; pct = Math.abs(kw) / 45 * 100; }
+    else if (kw >= 50) { col = '#f59e0b'; bTxt = '#0f172a'; txt = `${kwi} kW HIGH`; }
     badge.textContent = txt;
     badge.style.background = col;
-    badge.style.color = '#000';
+    badge.style.color = bTxt;
     bar.style.background = col;
     bar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
-    document.getElementById('hvText').textContent = `${kwi} kW (V6 ~70 kW)`;
+    document.getElementById('hvText').textContent = `${kwi} kW · V6 threshold ~70 kW`;
   }
 
   const evB = document.getElementById('togEv');
   evB.textContent = `EV Ramp: ${d.ev_ramp_mode}`;
-  evB.className = 'btn ' + (d.ev_ramp_mode === 'on' ? 'on' : '');
+  evB.className = 'ctrl-tile' + (d.ev_ramp_mode === 'on' ? ' on' : '');
   const hudB = document.getElementById('togHud');
   hudB.textContent = `Hybrid HUD: ${d.hybrid_hud_mode}`;
-  hudB.className = 'btn ' + (d.hybrid_hud_mode === 'on' ? 'on' : '');
+  hudB.className = 'ctrl-tile' + (d.hybrid_hud_mode === 'on' ? ' on' : '');
   document.getElementById('signCnt').textContent = d.signs_count;
   if (d.trip) updateTripUI(d.trip);
   if (rvDemoNav) {
@@ -1860,8 +1981,10 @@ async function pollOnce() {
     const d = await r.json();
     applyLiveData(d);
   } catch (e) {
-    document.getElementById('conn').textContent = 'RETRYING';
-    document.getElementById('conn').style.background = '#7f1d1d';
+    const connEl = document.getElementById('conn');
+    connEl.textContent = 'RETRYING';
+    connEl.className = 'conn-pill offline';
+    connEl.style.background = '';
   }
 }
 
