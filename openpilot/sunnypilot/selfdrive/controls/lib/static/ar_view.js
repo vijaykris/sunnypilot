@@ -490,25 +490,6 @@ export class ARView {
     ctx.clearRect(0, 0, this.w, this.h);
     if (!hasLiveVideo && this.demoMode) {
       this._drawDemoBackdrop(ctx, proj, d, hM);
-    } else if (!hasLiveVideo && !this.demoMode) {
-      ctx.save();
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.58)';
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
-      ctx.lineWidth = 1;
-      const hint = 'Tap "Live Cam" for AR camera · or "Demo" to preview';
-      ctx.font = '600 13px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
-      const hw = Math.min(this.w - 32, ctx.measureText(hint).width + 28);
-      const hh = 34;
-      const hx = (this.w - hw) * 0.5;
-      const hy = this.h * 0.34 - hh * 0.5;
-      roundRectPath(ctx, hx, hy, hw, hh, 999);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = 'rgba(226, 232, 240, 0.92)';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(hint, this.w * 0.5, this.h * 0.34 + 0.5);
-      ctx.restore();
     }
 
     const isParked = String(d.gear || 'P').toUpperCase() === 'P';

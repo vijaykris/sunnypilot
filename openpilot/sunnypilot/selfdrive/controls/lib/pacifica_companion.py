@@ -442,15 +442,15 @@ video { width:100%; border-radius:12px; background:#09090b; margin-top:10px; dis
 .sign-item:first-child { border-top:none; padding-top:2px; }
 
 /* Reality View (Tesla FSD full-viewport) & Split Stage */
-#splitStage { display:none; position:fixed; inset:0; width:100vw; height:100dvh; overflow:hidden; }
+#splitStage { display:none; position:fixed; inset:0; width:100vw; max-width:100vw; min-width:0; height:100dvh; overflow:hidden; }
 body.view-reality #splitStage, body.view-ar #splitStage { display:block; }
 body.view-split #splitStage { display:flex; flex-direction:column; }
 @media (min-aspect-ratio: 1/1) {
   body.view-split #splitStage { flex-direction:row; }
 }
-#realityView { display:none; position:fixed; inset:0; width:100vw; height:100dvh; overflow:hidden; touch-action:none; }
+#realityView { display:none; position:fixed; inset:0; width:100vw; max-width:100vw; min-width:0; height:100dvh; overflow:hidden; touch-action:none; }
 body.view-reality #realityView { display:block; }
-body.view-split #realityView { display:block; position:relative; inset:auto; width:100%; height:52%; border-bottom:1px solid rgba(148,163,184,0.28); }
+body.view-split #realityView { display:block; position:relative; inset:auto; width:100%; max-width:100vw; min-width:0; height:52%; border-bottom:1px solid rgba(148,163,184,0.28); }
 @media (min-aspect-ratio: 1/1) {
   body.view-split #realityView { width:46%; height:100%; border-bottom:none; border-right:1px solid rgba(148,163,184,0.28); }
 }
@@ -460,8 +460,8 @@ body.view-split #rvBanner { display:none !important; }
 body.view-split #arBanner { position:absolute; top:12px; left:50%; }
 body.view-split #realityView #rvNavBtn, body.view-split #realityView #rvTripBtn, body.view-split #realityView #rvSoundBtn, body.view-split #realityView #rvAiBtn, body.view-split #realityView #rvTagBtn, body.view-split #realityView #rvClipBtn, body.view-split #realityView #rvDemoBtn { display:none; }
 #rvCanvas { width:100%; height:100%; display:block; touch-action:none; }
-.rv-hud { position:fixed; inset:0; pointer-events:none; display:flex; flex-direction:column; justify-content:space-between; padding:calc(env(safe-area-inset-top) + 12px) calc(env(safe-area-inset-right) + 16px) calc(env(safe-area-inset-bottom) + 12px) calc(env(safe-area-inset-left) + 16px); }
-.rv-top { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+.rv-hud { position:fixed; inset:0; max-width:100%; min-width:0; box-sizing:border-box; overflow:hidden; pointer-events:none; display:flex; flex-direction:column; justify-content:space-between; padding:calc(env(safe-area-inset-top) + 12px) calc(env(safe-area-inset-right) + 16px) calc(env(safe-area-inset-bottom) + 12px) calc(env(safe-area-inset-left) + 16px); }
+.rv-top { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; max-width:100%; min-width:0; }
 .rv-hud button, .rv-hud .seg, .rv-hud .rv-chip { pointer-events:auto; }
 .rv-spd-block { color:#f8fafc; text-shadow:0 2px 14px rgba(0,0,0,0.42); }
 body.rv-light #realityView .rv-spd-block { color:#0f172a; text-shadow:none; }
@@ -505,7 +505,7 @@ body.rv-light #realityView .rv-evramp { background:rgba(16,185,129,0.16); color:
 .rv-max span { font-size:17px; font-weight:700; font-variant-numeric:tabular-nums; }
 body.rv-light #realityView .rv-max { background:rgba(255,255,255,0.84); border-color:rgba(15,23,42,0.12); color:#0f172a; }
 
-.rv-bottom { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:nowrap; overflow:hidden; }
+.rv-bottom { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:nowrap; overflow:hidden; max-width:100%; min-width:0; }
 @media (max-width: 680px) {
   .rv-bottom { flex-direction:column; align-items:stretch; gap:6px; }
 }
@@ -538,14 +538,16 @@ body.rv-light #realityView .rv-lead-tag { color:#0f172a; background:rgba(255,255
 body.rv-light #realityView .rv-lead-tag.warn { border-color:rgba(217,119,6,0.9); color:#92400e; }
 
 /* AR Reality Mode (live webrtcd video + exact openpilot projection overlay) */
-#arView { display:none; position:fixed; inset:0; width:100vw; height:100dvh; overflow:hidden; background:#070b18; }
+#arView { display:none; position:fixed; inset:0; width:100vw; max-width:100vw; min-width:0; height:100dvh; overflow:hidden; background:#070b18; }
 body.view-ar #arView { display:block; }
-body.view-split #arView { display:block; position:relative; inset:auto; width:100%; height:48%; }
+body.view-split #arView { display:block; position:relative; inset:auto; width:100%; max-width:100vw; min-width:0; height:48%; }
 @media (min-aspect-ratio: 1/1) {
   body.view-split #arView { width:54%; height:100%; }
 }
 #arVideo { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; margin:0; display:block; background:#070b18; }
 #arCanvas { position:absolute; inset:0; width:100%; height:100%; display:block; pointer-events:none; }
+.ar-start-overlay { display:none; position:absolute; left:50%; top:40%; transform:translate(-50%, -50%); z-index:18; pointer-events:auto; border:1px solid rgba(96,165,250,0.65); background:rgba(15,23,42,0.82); color:#f8fafc; border-radius:999px; padding:10px 18px; font-size:13px; font-weight:700; cursor:pointer; backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 6px 22px rgba(0,0,0,0.45); white-space:nowrap; max-width:calc(100% - 28px); overflow:hidden; text-overflow:ellipsis; }
+.ar-start-overlay.show { display:inline-flex; align-items:center; gap:6px; }
 
 /* Live PHEV Trip Coach Drawer */
 .trip-drawer { display:none; position:fixed; right:calc(env(safe-area-inset-right) + 14px); bottom:calc(env(safe-area-inset-bottom) + 56px); width:min(92vw, 310px); background:rgba(15,23,42,0.92); border:1px solid rgba(148,163,184,0.28); border-radius:16px; padding:12px 14px; backdrop-filter:blur(18px); -webkit-backdrop-filter:blur(18px); z-index:42; color:#f8fafc; box-shadow:0 12px 32px rgba(0,0,0,0.5); }
@@ -780,6 +782,7 @@ body.view-split #arEtaPill.open { display:inline-flex; }
 <div id="arView">
   <video id="arVideo" autoplay playsinline muted></video>
   <canvas id="arCanvas"></canvas>
+  <button id="arStartOverlay" class="ar-start-overlay" onclick="startStream()">&#9654; Tap for Live AR Camera</button>
   <div id="arBanner" class="rv-banner"></div>
   <div class="rv-hud">
     <div class="rv-top">
@@ -944,6 +947,7 @@ let navState = null;
 let cam = 'road';
 let arCamMode = lsGet('pacifica_ar_cam_mode', 'auto');
 let pc = null;
+let streamStarting = false;
 let pingTimer = null;
 let rvInstance = null;
 let rvLoading = false;
@@ -1435,6 +1439,13 @@ setInterval(() => {
   if (rvThemePref === 'auto' && resolveTheme('auto') !== rvTheme) applyThemeUI();
 }, 60000);
 
+function syncArStartOverlay() {
+  const el = document.getElementById('arStartOverlay');
+  if (!el) return;
+  const show = (currentView === 'ar' || currentView === 'split') && !pc && !rvDemo && !streamStarting;
+  el.classList.toggle('show', show);
+}
+
 function toggleDemo() {
   rvDemo = !rvDemo;
   document.getElementById('rvDemoBtn').classList.toggle('on', rvDemo);
@@ -1442,6 +1453,7 @@ function toggleDemo() {
   if (rvInstance) rvInstance.setDemoMode(rvDemo);
   if (arInstance) arInstance.setDemoMode(rvDemo);
   if (visionAI) visionAI.setDemoMode(rvDemo);
+  syncArStartOverlay();
   toast(rvDemo ? 'Demo traffic ON' : 'Demo OFF (live data)');
 }
 
@@ -1531,6 +1543,7 @@ function setView(v) {
     ensureARView().then(() => {
       if (arInstance) { arInstance.setCamera(cam); arInstance.resize(); arInstance.start(); }
     });
+    if (!rvDemo && !pc && !streamStarting) startStream();
   } else if (isSplit) {
     ensureRealityView().then(() => {
       if (rvInstance) { rvInstance.resize(); rvInstance.start(); }
@@ -1538,12 +1551,14 @@ function setView(v) {
     ensureARView().then(() => {
       if (arInstance) { arInstance.setCamera(cam); arInstance.resize(); arInstance.start(); }
     });
+    if (!rvDemo && !pc && !streamStarting) startStream();
   } else {
     if (rvInstance) rvInstance.stop();
     if (arInstance) arInstance.stop();
     toggleTagSheet(false);
     toggleTripDrawer(false);
   }
+  syncArStartOverlay();
   restartPoller();
 }
 
@@ -1895,11 +1910,16 @@ function waitForIceComplete(conn, timeoutMs = 2500) {
 }
 
 async function startStream() {
+  if (pc || streamStarting) return;
+  streamStarting = true;
   const msg = document.getElementById('camMsg');
   const btn = document.getElementById('camToggle');
+  const arBtn = document.getElementById('arLiveBtn');
   const vid = document.getElementById('video');
   msg.textContent = 'Starting webrtcd stream...';
   btn.textContent = 'Starting...';
+  if (arBtn) arBtn.textContent = 'Starting...';
+  syncArStartOverlay();
   try {
     pc = new RTCPeerConnection({iceServers:[]});
     pc.addTransceiver('video', {direction:'recvonly'});
@@ -1909,10 +1929,10 @@ async function startStream() {
       const pipVid = document.getElementById('rvPipVideo');
       if (pipVid) pipVid.srcObject = stream;
       const arVid = document.getElementById('arVideo');
-      if (arVid) arVid.srcObject = stream;
-      document.getElementById('arLiveBtn').classList.add('on');
-      document.getElementById('arLiveBtn').textContent = 'Stop Cam';
+      if (arVid) { arVid.srcObject = stream; arVid.play().catch(()=>{}); }
+      if (arBtn) { arBtn.classList.add('on'); arBtn.textContent = 'Stop Cam'; }
       msg.textContent = `Streaming ${cam}`;
+      syncArStartOverlay();
     };
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
@@ -1925,16 +1945,21 @@ async function startStream() {
     const ans = await resp.json();
     if (!resp.ok) throw new Error(ans.error || 'webrtcd failed');
     await pc.setRemoteDescription({type: ans.type, sdp: ans.sdp});
+    streamStarting = false;
     btn.textContent = 'Stop';
     btn.className = 'btn stop';
+    syncArStartOverlay();
     pingTimer = setInterval(() => fetch('/api/webrtc/ping', {method:'POST'}).catch(()=>{}), 10000);
   } catch (e) {
+    streamStarting = false;
     msg.textContent = 'Stream error: ' + e.message;
+    toast('Cam: ' + e.message);
     await stopStream();
   }
 }
 
 async function stopStream() {
+  streamStarting = false;
   clearInterval(pingTimer); pingTimer = null;
   if (pc) { pc.close(); pc = null; }
   document.getElementById('video').style.display = 'none';
@@ -1943,13 +1968,14 @@ async function stopStream() {
   if (pipVid) pipVid.srcObject = null;
   const arVid = document.getElementById('arVideo');
   if (arVid) arVid.srcObject = null;
-  document.getElementById('arLiveBtn').classList.remove('on');
-  document.getElementById('arLiveBtn').textContent = 'Live Cam';
+  const arBtn = document.getElementById('arLiveBtn');
+  if (arBtn) { arBtn.classList.remove('on'); arBtn.textContent = 'Live Cam'; }
   document.getElementById('rvPip').classList.remove('open');
   document.getElementById('rvCamBtn').classList.remove('on');
   const btn = document.getElementById('camToggle');
   btn.textContent = 'Start';
   btn.className = 'btn';
+  syncArStartOverlay();
   await fetch('/api/webrtc/stop', {method:'POST'}).catch(()=>{});
 }
 

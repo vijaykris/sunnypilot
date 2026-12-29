@@ -268,12 +268,15 @@ function samplePolylineYZ(pts, fwd) {
   }
   const last = pts[pts.length - 1];
   const prev = pts[pts.length - 2];
-  const span = Math.max(0.001, last[0] - prev[0]);
+  const span = Number(last[0] || 0) - Number(prev[0] || 0);
+  if (span < 0.5) {
+    return [Number(last[1] || 0), Number(last[2] || 0)];
+  }
   const slopeY = (Number(last[1] || 0) - Number(prev[1] || 0)) / span;
   const slopeZ = (Number(last[2] || 0) - Number(prev[2] || 0)) / span;
   return [
-    Number(last[1] || 0) + clamp(slopeY, -0.35, 0.35) * (fwd - last[0]),
-    Number(last[2] || 0) + clamp(slopeZ, -0.15, 0.15) * (fwd - last[0]),
+    Number(last[1] || 0) + clamp(slopeY, -0.35, 0.35) * (fwd - Number(last[0] || 0)),
+    Number(last[2] || 0) + clamp(slopeZ, -0.15, 0.15) * (fwd - Number(last[0] || 0)),
   ];
 }
 
@@ -1461,10 +1464,20 @@ export class RealityView {
       this.evGlowMat.color.setHex(0x38bdf8); this.evGlowMat.opacity = this.themeName === 'light' ? 0.0 : 0.20;
     }
 
-    const pathPts = (d.path && d.path.length >= 2) ? d.path : [[0, 0, 0], [30, 0, 0], [70, 0, 0], [120, 0, 0]];
-    const pathCenter = (fwd) => samplePolylineYZ(pathPts, fwd)[0];
-    const z0 = samplePolylineYZ(pathPts, 0)[1];
-    const elevFn = (fwd) => clamp(-(samplePolylineYZ(pathPts, fwd)[1] - z0) * 0.55, -3.0, 4.0);
+    const rawPath = d.path;
+    const hasValidPath = Array.isArray(rawPath) && rawPath.length >= 2 && Number(rawPath[rawPath.length - 1][0] || 0) >= 5.0;
+    const pathPts = hasValidPath ? rawPath : [[0, 0, 0], [30, 0, 0], [70, 0, 0], [120, 0, 0]];
+    const innerL = (d.lane_lines && d.lane_lines[1] && d.lane_lines[1].pts && d.lane_lines[1].pts.length >= 2) ? d.lane_lines[1].pts : null;
+    const innerR = (d.lane_lines && d.lane_lines[2] && d.lane_lines[2].pts && d.lane_lines[2].pts.length >= 2) ? d.lane_lines[2].pts : null;
+    const pathCenter = (fwd) => {
+      if (hasValidPath) return samplePolylineYZ(rawPath, fwd)[0];
+      if (innerL && innerR) return (samplePolylineYZ(innerL, fwd)[0] + samplePolylineYZ(innerR, fwd)[0]) * 0.5;
+      return 0;
+    };
+    const z0 = hasValidPath ? samplePolylineYZ(rawPath, 0)[1] : 0;
+    const elevFn = hasValidPath
+      ? (fwd) => clamp(-(samplePolylineYZ(rawPath, fwd)[1] - z0) * 0.55, -3.0, 4.0)
+      : () => 0;
 
     updateRibbonVertices(this.roadGeo, 48, 2, pathCenter, () => 8.6, 0.0, -24, 130, elevFn);
 
@@ -1592,7 +1605,7 @@ export class RealityView {
 
     for (let i = 0; i < 2; i++) {
       const ld = leads[i];
-      if (ld) {
+      if (!isParked && ld) {
         const lx = Math.max(2.5, Number(ld.x) + Number(ld.v_rel || 0) * ageS);
         const ly = Number(ld.y);
         const yaw = -Math.atan2(pathCenter(lx + 4) - pathCenter(Math.max(0, lx - 4)), 8.0);
@@ -1607,7 +1620,7 @@ export class RealityView {
 
     for (let i = 0; i < this.trackPool.length; i++) {
       const tr = tracks[i];
-      if (tr) {
+      if (!isParked && tr) {
         const tx = Math.max(-4.0, Number(tr.x) + Number(tr.v_rel || 0) * ageS);
         const ty = Number(tr.y);
         const yaw = -Math.atan2(pathCenter(Math.max(0, tx) + 4) - pathCenter(Math.max(0, tx - 4)), 8.0);
