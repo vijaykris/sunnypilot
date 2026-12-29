@@ -64,6 +64,7 @@ EV_RAMP_LEAD_MPH = 6           # Keep cluster target <= vEgo + 6 mph so stock AC
 EV_RAMP_PULLDOWN_GAP_MPH = 10  # Pull cluster cap down only if > vEgo + 10 mph (4 mph hysteresis, zero chatter)
 EV_RAMP_STEP_HYST_MPH = 2      # Avoid 1 mph cluster chatter while climbing
 EV_RAMP_FLOOR_MPH = 25         # Never hold below the 25 mph local-road SET floor
+ENGAGE_SETTLE_S = 0.25         # Wait for plannerd vTarget to settle (avoids 90 mph boot-placeholder flash)
 PAC_MIN_ACC_MPH = 20
 
 # --- 2. Lead-Vanished Anti-Surge ---
@@ -113,6 +114,7 @@ class PacificaAccAssist:
     self.ev_ramp_mode: str = read_ev_ramp_mode(self._mode_path)
     # Feature 1 state
     self._ev_ramp_cap_mph: int | None = None
+    self._enabled_s: float = 0.0
     # Feature 2 state
     self._holding_lead_s: float = 0.0
     self._prev_lead_present: bool = False
@@ -129,6 +131,7 @@ class PacificaAccAssist:
 
   def reset(self) -> None:
     self._ev_ramp_cap_mph = None
+    self._enabled_s = 0.0
     self._holding_lead_s = 0.0
     self._prev_lead_present = False
     self._prev_lead_drel = 999.0
@@ -186,6 +189,8 @@ class PacificaAccAssist:
     if not enabled or is_metric or brake_pressed or gas_pressed or v_cluster_mph < PAC_MIN_ACC_MPH:
       self.reset()
       return AccAssistOutput()
+
+    self._enabled_s = min(self._enabled_s + self.dt, 10.0)
 
     if user_speed_button:
       # Driver tapped +/- directly -> release anti-surge hold immediately (EV ramp stays active)
@@ -310,7 +315,7 @@ class PacificaAccAssist:
     # Feature 1: Simple Always-On EV Smooth Ramp (tracks vEgo + 6 mph)
     # ------------------------------------------------------------------
     ev_cap: int | None = None
-    if self.ev_ramp_mode == EV_RAMP_MODE_ON and v_target_mph > EV_RAMP_FLOOR_MPH:
+    if self.ev_ramp_mode == EV_RAMP_MODE_ON and self._enabled_s >= ENGAGE_SETTLE_S and v_target_mph > EV_RAMP_FLOOR_MPH:
       desired_cap = max(EV_RAMP_FLOOR_MPH, int(math.ceil(v_ego_mph + EV_RAMP_LEAD_MPH)))
       if desired_cap >= v_target_mph:
         self._ev_ramp_cap_mph = None

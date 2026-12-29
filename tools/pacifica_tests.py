@@ -922,9 +922,13 @@ def test_pacifica_acc_assist(env):
     mp = Path(td) / "ev_ramp_mode"
     a = mod.PacificaAccAssist(dt=0.01, mode_path=mp)
     assert a.ev_ramp_mode == mod.EV_RAMP_MODE_ON
-    # Unset PCM frame (dash=0, vTarget=90) must NEVER flash Target: 90 mph!
-    r_unset = a.update_step(**base_kw(v_ego=18.0 * MPH_TO_MS, v_target_mph=90, v_cluster_mph=0))
-    assert r_unset.cluster_speed_cap_mph is None and r_unset.popup_target_mph is None
+    # Unset PCM / settling plannerd frames (vTarget=90 for first 0.1 s after SET) must NEVER flash Target: 90 mph!
+    for _ in range(15):
+      r_unset = a.update_step(**base_kw(v_ego=18.0 * MPH_TO_MS, v_target_mph=90, v_cluster_mph=20))
+      assert r_unset.cluster_speed_cap_mph is None and r_unset.popup_target_mph is None
+    # Advance past 0.25 s settle window
+    for _ in range(15):
+      a.update_step(**base_kw(v_ego=18.0 * MPH_TO_MS, v_target_mph=25, v_cluster_mph=20))
     # SET 2->25 and 41->45 are NOT held back
     r_25 = a.update_step(**base_kw(v_ego=2.0 * MPH_TO_MS, v_target_mph=25, v_cluster_mph=20))
     assert r_25.cluster_speed_cap_mph is None and not r_25.cancel_acc
@@ -935,6 +939,8 @@ def test_pacifica_acc_assist(env):
     assert r_lead.cluster_speed_cap_mph == 25 and r_lead.popup_target_mph == 55 and r_lead.reason == "ev_ramp", f"Got {r_lead}"
     # Manual + taps at 25 mph -> 55 mph ramp smoothly (+6 mph ahead: 31 -> 41 -> clears at 50+)
     a_tap = mod.PacificaAccAssist(dt=0.01, mode_path=mp)
+    for _ in range(26):
+      a_tap.update_step(**base_kw(v_ego=25.0 * MPH_TO_MS, v_target_mph=25, v_cluster_mph=25))
     r_tap = a_tap.update_step(**base_kw(v_ego=25.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=31, user_speed_button=True))
     assert r_tap.cluster_speed_cap_mph == 31 and r_tap.popup_target_mph == 55 and r_tap.reason == "ev_ramp", f"Got {r_tap}"
     r_mid = a_tap.update_step(**base_kw(v_ego=35.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=35))
@@ -946,7 +952,8 @@ def test_pacifica_acc_assist(env):
     mod.write_ev_ramp_mode(mod.EV_RAMP_MODE_OFF, path=mp)
     assert mod.read_ev_ramp_mode(mp) == mod.EV_RAMP_MODE_OFF
     a_off = mod.PacificaAccAssist(dt=0.01, mode_path=mp)
-    assert a_off.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55)).cluster_speed_cap_mph is None
+    for _ in range(30):
+      assert a_off.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55)).cluster_speed_cap_mph is None
 
   # 2. Lead-Vanished Anti-Surge: follow slow 30 mph lead (target 50) -> lead vanishes with slow road ahead
   a2 = mod.PacificaAccAssist(dt=0.01)
