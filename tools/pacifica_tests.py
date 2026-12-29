@@ -1070,6 +1070,13 @@ def test_pacifica_acc_assist(env):
     lead_vrel=-1.0 * MPH_TO_MS, lead_yrel=0.1, lead_prob=0.85, a_ego=0.0,
   ))
   assert r_qhold.reason == "queue_slow" and r_qhold.cluster_speed_cap_mph == 26, f"Expected hold, got {r_qhold}"
+  # Stays held even when slowing below 20 mph (e.g. 15 mph) behind the queue so it never bumps speed back up
+  r_qlow = a5.update_step(**base_kw(
+    v_ego=15.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=26,
+    lead_present=True, lead_drel=20.0, lead_vlead=14.0 * MPH_TO_MS,
+    lead_vrel=-1.0 * MPH_TO_MS, lead_yrel=0.1, lead_prob=0.85, a_ego=-0.5,
+  ))
+  assert r_qlow.reason == "queue_slow" and r_qlow.cluster_speed_cap_mph == 20, f"Expected hold <=20 mph, got {r_qlow}"
   # Queue speeds back up to 30 mph -> releases cleanly
   r_qrel = a5.update_step(**base_kw(
     v_ego=35.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=26,
@@ -1078,12 +1085,10 @@ def test_pacifica_acc_assist(env):
   ))
   assert r_qrel.reason != "queue_slow" and r_qrel.cluster_speed_cap_mph is None, f"Expected clean release, got {r_qrel}"
 
-  # Verify controlsd.py standstill auto-resume guard for departed lead
+  # Verify controlsd.py keeps clean upstream standstill shouldStop behavior (never pushes forward on red)
   ctrl_src = Path("openpilot/selfdrive/controls/controlsd.py").read_text(encoding="utf-8")
-  assert "_standstill_had_stopped_lead" in ctrl_src
-  assert "5.5 <= lead_one.dRel <= 20.0" in ctrl_src
-  assert "abs(lead_one.yRel) < 1.3" in ctrl_src
-  assert "not self.sm['longitudinalPlan'].shouldStop or lead_departed" in ctrl_src
+  assert "lead_departed" not in ctrl_src
+  assert "CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop" in ctrl_src
 
   # 4. Turn-Lane / Off-Ramp Blinker Auto-Coast (never fires on straight highway lane change or curved highway ramp)
   a4 = mod.PacificaAccAssist(dt=0.01)

@@ -53,7 +53,6 @@ class Controls(ControlsExt):
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
-    self._standstill_had_stopped_lead = False
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -181,27 +180,7 @@ class Controls(ControlsExt):
 
     CC.cruiseControl.override = CC.enabled and not CC.longActive and (self.CP.openpilotLongitudinalControl or not self.CP_SP.pcmCruiseSpeed)
     CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
-    lead_one = self.sm['radarState'].leadOne if self.sm.valid['radarState'] else None
-    lead_in_lane = (
-      lead_one is not None
-      and lead_one.present
-      and lead_one.modelProb >= 0.70
-      and abs(lead_one.yRel) < 1.3
-    )
-    if not (CC.enabled and CS.cruiseState.standstill):
-      self._standstill_had_stopped_lead = False
-    elif lead_in_lane and lead_one.dRel <= 12.0 and lead_one.vLead < 1.0:
-      self._standstill_had_stopped_lead = True
-
-    lead_departed = (
-      not self.CP.openpilotLongitudinalControl
-      and self._standstill_had_stopped_lead
-      and lead_in_lane
-      and 5.5 <= lead_one.dRel <= 20.0
-      and lead_one.vLead >= 1.2
-      and not CS.brakePressed
-    )
-    CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and (not self.sm['longitudinalPlan'].shouldStop or lead_departed)
+    CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
 
     hudControl = CC.hudControl
     hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)

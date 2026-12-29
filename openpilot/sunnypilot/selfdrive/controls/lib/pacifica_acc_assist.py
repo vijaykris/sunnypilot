@@ -291,11 +291,7 @@ class PacificaAccAssist:
     # ------------------------------------------------------------------
     # Feature 3: Red-Light / Stop-Sign Coast-Cancel (surface streets only)
     # ------------------------------------------------------------------
-    no_close_lead = (
-      (not lead_present)
-      or (lead_drel > RED_LIGHT_LEAD_CLEAR_M)
-      or (lead_vlead < 1.5 and lead_prob >= 0.70 and a_ego > -0.35)
-    )
+    no_close_lead = (not lead_present) or (lead_drel > RED_LIGHT_LEAD_CLEAR_M)
     max_stop_dist_m = max(70.0, min(125.0, v_ego * 5.5))
     if (
       profile is not None
@@ -441,14 +437,15 @@ class PacificaAccAssist:
     # ------------------------------------------------------------------
     # Feature 5: Early Traffic-Block / Queue Pre-Slow (surface streets only)
     # ------------------------------------------------------------------
-    surface_straight = (
+    queue_hold_ok = (
       not standstill
       and not blinking
       and abs(steer_angle_deg) < 18.0
-      and QUEUE_SLOW_MIN_V_MS <= v_ego <= QUEUE_SLOW_MAX_V_MS
+      and v_ego <= QUEUE_SLOW_MAX_V_MS
     )
     queue_trigger = (
-      surface_straight
+      queue_hold_ok
+      and v_ego >= QUEUE_SLOW_MIN_V_MS
       and lead_present
       and lead_prob >= 0.70
       and abs(lead_yrel) < 1.3
@@ -458,7 +455,7 @@ class PacificaAccAssist:
       and a_ego > QUEUE_SLOW_MAX_AEGO
     )
     if self._queue_slow_cap_mph is not None:
-      if not surface_straight or not lead_present or lead_vlead >= 13.0 or lead_drel > 120.0:
+      if not queue_hold_ok or not lead_present or lead_vlead >= 13.0 or lead_drel > 120.0:
         self._queue_slow_cap_mph = None
         self._queue_slow_s = 0.0
       else:
