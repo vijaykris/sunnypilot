@@ -1154,6 +1154,129 @@ def test_pacifica_acc_assist(env):
     assert mod.read_hybrid_hud_mode(hp) == mod.HYBRID_HUD_MODE_OFF
 
 
+def test_pacifica_companion_and_personal_signs():
+  import json
+  import tempfile
+  import threading
+  import urllib.request
+  from http.server import ThreadingHTTPServer
+
+  vdot = _load_module(
+    "vdot_overrides_tier0_test",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/vdot_overrides.py",
+  )
+  # Ensure pacifica_acc_assist is importable by absolute package path for pacifica_companion
+  assist_mod = _load_module(
+    "openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_acc_assist.py",
+  )
+  sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist"] = assist_mod
+  comp = _load_module(
+    "pacifica_companion_test",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py",
+  )
+
+  with tempfile.TemporaryDirectory() as td:
+    td_p = Path(td)
+    smap = td_p / "sign_map.json"
+    ev_p = td_p / "ev_mode"
+    hud_p = td_p / "hud_mode"
+
+    # 1. Tier-0 personal sign override tests
+    smap.write_text(json.dumps([
+      {"id": "s1", "speed_mph": 45, "lat": 36.8500, "lon": -76.1900, "heading_deg": 90.0},
+    ]), encoding="utf-8")
+    # Same heading within 220 m -> overrides wrong OSM 35 mph
+    out_ok = vdot.apply_vdot_speed_limit_override(
+      36.8505, -76.1900, "Virginia Beach Blvd", 35.0 * MPH_TO_MS,
+      heading_deg=95.0, personal_map_path=smap,
+    )
+    assert abs(out_ok * MS_TO_MPH - 45.0) < 0.2, f"Expected 45 mph, got {out_ok * MS_TO_MPH}"
+    # Opposite heading (270 deg) -> MUST NOT match
+    out_opp = vdot.apply_vdot_speed_limit_override(
+      36.8505, -76.1900, "Virginia Beach Blvd", 35.0 * MPH_TO_MS,
+      heading_deg=270.0, personal_map_path=smap,
+    )
+    assert abs(out_opp * MS_TO_MPH - 35.0) < 0.2
+    # Untagged local road (osm=0) -> fills 45 mph!
+    out_zero = vdot.apply_vdot_speed_limit_override(
+      36.8502, -76.1900, "Local Rd", 0.0,
+      heading_deg=90.0, personal_map_path=smap,
+    )
+    assert abs(out_zero * MS_TO_MPH - 45.0) < 0.2
+    # Blinker safety: if blinking and personal (45) > osm (35), keep osm (35)
+    out_blink = vdot.apply_vdot_speed_limit_override(
+      36.8502, -76.1900, "Local Rd", 35.0 * MPH_TO_MS,
+      heading_deg=90.0, blinker_on=True, personal_map_path=smap,
+    )
+    assert abs(out_blink * MS_TO_MPH - 35.0) < 0.2
+
+    # 2. Live HTTP companion server smoke test on ephemeral localhost port
+    state = comp.CompanionState(
+      sign_map_path=smap,
+      ev_ramp_path=ev_p,
+      hybrid_hud_path=hud_p,
+      telemetry_fn=lambda: {
+        "v_ego_mph": 38.4, "v_cruise_mph": 45, "engaged": True,
+        "gps_ok": True, "lat": 36.8600, "lon": -76.1800, "heading_deg": 180.0,
+        "road_name": "Shore Dr", "speed_limit_mph": 35,
+        "hv_kw": 28.0, "ev_soc_pct": 64, "engine_rpm": 0, "brake_pad": False,
+      },
+      webrtc_start_fn=lambda sdp, cam: {"type": "answer", "sdp": f"ans:{cam}:{len(sdp)}"},
+      webrtc_stop_fn=lambda: None,
+    )
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), comp.make_handler(state))
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+      base = f"http://127.0.0.1:{port}"
+      html = urllib.request.urlopen(base + "/").read().decode("utf-8")
+      assert "apple-mobile-web-app-capable" in html and "Pacifica Hybrid" in html and "webrtcd" in html
+
+      live = json.loads(urllib.request.urlopen(base + "/api/live").read().decode("utf-8"))
+      assert live["hv_kw"] == 28.0 and live["ev_soc_pct"] == 64 and live["signs_count"] == 1
+
+      req_sign = urllib.request.Request(
+        base + "/api/signs",
+        data=json.dumps({"speed_mph": 50, "lat": 36.8600, "lon": -76.1800, "heading_deg": 180.0, "road_name": "Shore Dr"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+      )
+      created = json.loads(urllib.request.urlopen(req_sign).read().decode("utf-8"))
+      assert created["speed_mph"] == 50 and created["road_name"] == "Shore Dr"
+
+      rows = json.loads(urllib.request.urlopen(base + "/api/signs").read().decode("utf-8"))
+      assert len(rows) == 2
+
+      req_del = urllib.request.Request(f"{base}/api/signs/{created['id']}", method="DELETE")
+      assert json.loads(urllib.request.urlopen(req_del).read().decode("utf-8"))["ok"] is True
+
+      req_tog = urllib.request.Request(
+        base + "/api/toggles",
+        data=json.dumps({"ev_ramp": "off", "hybrid_hud": "off"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+      )
+      togs = json.loads(urllib.request.urlopen(req_tog).read().decode("utf-8"))
+      assert togs == {"ev_ramp": "off", "hybrid_hud": "off"}
+
+      req_rtc = urllib.request.Request(
+        base + "/api/webrtc/start",
+        data=json.dumps({"sdp": "v=0", "camera": "wideRoad"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+      )
+      ans = json.loads(urllib.request.urlopen(req_rtc).read().decode("utf-8"))
+      assert ans["type"] == "answer" and ans["sdp"] == "ans:wideRoad:3"
+    finally:
+      srv.shutdown()
+      srv.server_close()
+
+  pc_src = (REPO_ROOT / "openpilot/system/manager/process_config.py").read_text(encoding="utf-8")
+  assert 'PythonProcess("pacifica_companion"' in pc_src
+
+
 def test_ondevice_chassis_health_fft():
   import math
   ch = _load_module("pacifica_chassis_health_mod", REPO_ROOT / "tools/pacifica_chassis_health.py")
@@ -1178,6 +1301,7 @@ def main():
     test_vdot_speed_limit_overrides,
     test_acc_five_mph_snap_and_increments,
     test_pacifica_acc_assist,
+    lambda _env: test_pacifica_companion_and_personal_signs(),
     lambda _env: test_ondevice_chassis_health_fft(),
   ]
   for fn in tests:

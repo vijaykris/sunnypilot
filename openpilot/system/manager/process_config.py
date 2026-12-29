@@ -183,6 +183,7 @@ procs += [
   PythonProcess("mapd_manager", "openpilot.sunnypilot.mapd.mapd_manager", always_run),
 
   PythonProcess("gps_fuser", "openpilot.sunnypilot.selfdrive.locationd.gps_fuser", only_onroad),
+  PythonProcess("pacifica_companion", "openpilot.sunnypilot.selfdrive.controls.lib.pacifica_companion", always_run, enabled=not PC),
 ]
 
 if os.path.exists("../../sunnypilot/sunnylink/uploader.py"):
