@@ -127,49 +127,27 @@ class HudRendererSP(HudRenderer):
     if not self._hybrid_hud_enabled or not self._can_draw_top_icons or self._hybrid_hud_data is None:
       return
     kw = float(self._hybrid_hud_data.get("kw", 0.0))
-    soc = self._hybrid_hud_data.get("soc")
-    rpm = int(self._hybrid_hud_data.get("rpm", 0))
     pad = bool(self._hybrid_hud_data.get("pad", False))
-    soc_txt = f"  {int(soc)}%" if soc is not None else ""
-    kw_i = int(round(kw))
+    if not (pad and kw <= 0.0 and self.speed >= 2.0):
+      return
 
-    if rpm >= 400:
-      accent = rl.Color(255, 75, 75, 255)
-      label = f"V6 {rpm}{soc_txt}"
-      bar_frac = 1.0
-    elif pad and kw <= 0.0:
-      accent = rl.Color(255, 95, 45, 255)
-      label = f"{kw_i}kW PAD{soc_txt}"
-      bar_frac = min(1.0, abs(kw) / 40.0)
-    elif kw <= -2.0:
-      accent = rl.Color(40, 225, 110, 255)
-      label = f"{kw_i}kW REGEN{soc_txt}"
-      bar_frac = min(1.0, abs(kw) / 40.0)
-    elif kw >= 50.0:
-      accent = rl.Color(255, 185, 35, 255)
-      label = f"{kw_i}kW{soc_txt}"
-      bar_frac = min(1.0, max(0.0, kw) / 70.0)
-    else:
-      accent = rl.Color(60, 210, 255, 255)
-      label = f"{kw_i}kW{soc_txt}"
-      bar_frac = min(1.0, max(0.0, kw) / 70.0)
-
+    accent = rl.Color(255, 95, 45, 255)
+    label = "PAD"
     text_sz = measure_text_cached(self._font_semi_bold, label, HYBRID_PILL_FONT_SIZE)
-    pill_w = max(96.0, text_sz.x + 34.0)
+    pill_w = max(86.0, text_sz.x + 34.0)
     pill_x = rect.x + (rect.width - pill_w) / 2.0
     pill_y = rect.y + HYBRID_PILL_TOP_Y
     pill_rect = rl.Rectangle(pill_x, pill_y, pill_w, HYBRID_PILL_HEIGHT)
     self._hybrid_pill_right_x = pill_x + pill_w
 
-    rl.draw_rectangle_rounded(pill_rect, 0.5, 8, rl.Color(0, 0, 0, 175))
+    rl.draw_rectangle_rounded(pill_rect, 0.5, 8, rl.Color(0, 0, 0, 185))
     rl.draw_circle(int(pill_x + 13), int(pill_y + HYBRID_PILL_HEIGHT / 2.0 - 1), 5, accent)
     tx = pill_x + 24.0
     ty = pill_y + (HYBRID_PILL_HEIGHT - text_sz.y) / 2.0 - 1.5
-    rl.draw_text_ex(self._font_semi_bold, label, rl.Vector2(tx, ty), HYBRID_PILL_FONT_SIZE, 0, rl.Color(255, 255, 255, 240))
+    rl.draw_text_ex(self._font_semi_bold, label, rl.Vector2(tx, ty), HYBRID_PILL_FONT_SIZE, 0, rl.Color(255, 255, 255, 245))
 
-    # Thin 3 px live EV power/regen bar along the inside bottom edge
-    bar_max_w = pill_w - 22.0
-    bar_w = max(0.0, bar_max_w * bar_frac)
+    # Thin 3 px orange underline accent
+    bar_w = max(0.0, pill_w - 22.0)
     if bar_w > 1.0:
       rl.draw_rectangle_rounded(
         rl.Rectangle(pill_x + 11.0, pill_y + HYBRID_PILL_HEIGHT - 5.0, bar_w, 3.0),

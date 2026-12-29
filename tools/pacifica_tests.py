@@ -1222,7 +1222,7 @@ def test_pacifica_acc_assist(env):
   assert "HYBRID_HUD_SHM_PATH" in sd_src and "0x28D" in sd_src
   hud_src = (REPO_ROOT / "openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py").read_text(encoding="utf-8")
   assert hud_src.isascii(), "mici hud_renderer.py must stay pure ASCII (mici font lacks Unicode glyphs like middle dot)"
-  assert "_draw_hybrid_hud_pill" in hud_src and "REGEN" in hud_src and "PAD" in hud_src
+  assert "_draw_hybrid_hud_pill" in hud_src and '"PAD"' in hud_src and "V6 " not in hud_src and "REGEN" not in hud_src
   with tempfile.TemporaryDirectory() as td_hud:
     hp = Path(td_hud) / "hud_mode"
     assert mod.read_hybrid_hud_mode(hp) == mod.HYBRID_HUD_MODE_ON
