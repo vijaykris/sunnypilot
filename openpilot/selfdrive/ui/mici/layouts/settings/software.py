@@ -9,7 +9,7 @@ from openpilot.selfdrive.ui.mici.layouts.settings.device.device_layout import En
 from openpilot.selfdrive.ui.mici.widgets.info import InfoLayoutMici
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog
-from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.system.ui.lib.application import gui_app, MousePos
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.widgets.scroller import NavScroller
@@ -62,6 +62,7 @@ class CheckUpdateButton(BigButton):
     self._waiting_for_updater_t: float | None = None
     self._hide_value_t: float | None = None
     self._state: UpdaterState = UpdaterState.IDLE
+    self._auto_download_pending: bool = False
 
     ui_state.add_offroad_transition_callback(self.offroad_transition)
 
@@ -77,12 +78,15 @@ class CheckUpdateButton(BigButton):
       gui_app.push_widget(dlg)
       return
 
-    self._signal_updater(self.DOWNLOAD_UPDATE if self.get_value() == "download update" else self.CHECK_FOR_UPDATE)
+    is_download = self.get_value() == "download update"
+    self._auto_download_pending = not is_download
+    self._signal_updater(self.DOWNLOAD_UPDATE if is_download else self.CHECK_FOR_UPDATE)
 
   def check_for_update(self):
     self._signal_updater(self.CHECK_FOR_UPDATE)
 
   def _signal_updater(self, sig: str):
+    device.set_override_interactive_timeout(300)
     self.set_enabled(False)
     self._state = UpdaterState.WAITING_FOR_UPDATER
     self._hide_value_t = None
@@ -132,8 +136,15 @@ class CheckUpdateButton(BigButton):
         self.set_rotate_icon(False)
         self._state = UpdaterState.IDLE
         self._hide_value_t = rl.get_time()
+        # Automatically start download right after a user-initiated check finds an update
+        if self._auto_download_pending and not failed and ui_state.params.get_bool("UpdaterFetchAvailable"):
+          self._auto_download_pending = False
+          self._signal_updater(self.DOWNLOAD_UPDATE)
+        else:
+          self._auto_download_pending = False
       else:
         if self.get_value() != updater_state:
+          device.set_override_interactive_timeout(300)
           self.set_value(updater_state)
 
     elif self._state == UpdaterState.IDLE:
@@ -265,3 +276,11 @@ class SoftwareLayoutMici(NavScroller):
       TargetBranchButton(check_update_btn),
       uninstall_openpilot_btn,
     ])
+
+  def show_event(self):
+    super().show_event()
+    device.set_override_interactive_timeout(300)
+
+  def hide_event(self):
+    super().hide_event()
+    device.set_override_interactive_timeout(None)

@@ -1054,6 +1054,7 @@ def test_pacifica_acc_assist(env):
   sd_src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text()
   icbm_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/controller.py").read_text()
   drv_src = (REPO_ROOT / "openpilot/selfdrive/ui/mici/layouts/settings/driving.py").read_text()
+  sw_src = (REPO_ROOT / "openpilot/selfdrive/ui/mici/layouts/settings/software.py").read_text()
   assert "self.pacifica_acc_assist = PacificaAccAssist()" in sd_src
   assert "speed_cap_mph=speed_cap_mph" in sd_src
   assert "pacificaEvRamp/permanent" in sd_src
@@ -1061,6 +1062,7 @@ def test_pacifica_acc_assist(env):
   assert "0 < CS.vCruise < 250" in sd_src
   assert "speed_cap_mph: int | None = None" in icbm_src
   assert 'BigMultiToggle' in drv_src and '"ev ramp mode"' in drv_src
+  assert "set_override_interactive_timeout(300)" in sw_src and "self._auto_download_pending" in sw_src
 
 
 def test_ondevice_chassis_health_fft():
