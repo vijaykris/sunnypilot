@@ -1637,6 +1637,10 @@ def test_pacifica_companion_and_personal_signs():
         assert v6_tok in comp_src, f"pacifica_companion.py missing {v6_tok}"
       for sp_tok in ("SIGN_PROMPT_TTL_MS", "signPromptMeta", "formatSignAgo", "haversineMiles"):
         assert sp_tok in comp.INDEX_HTML, f"INDEX_HTML missing {sp_tok}"
+      assert "pendingSignMph" not in comp.INDEX_HTML, "stale pendingSignMph reference must be removed"
+      for res_tok in ("scheduleStreamReconnect", "onconnectionstatechange", "signs-only"):
+        assert res_tok in comp.INDEX_HTML, f"INDEX_HTML missing {res_tok}"
+      assert "signs-only" in vis_src and "_detectorFailed" in vis_src, "vision_ai.js must keep local sign OCR active offline"
 
       # 11. Zero-touch nav bridge: parse_nav_notification, /api/nav/maneuver, TTL expiry, BLE ANCS packet codec
       m_apple = comp.parse_nav_notification(message="In 500 ft, turn right onto Shore Dr", app_id="com.apple.Maps")

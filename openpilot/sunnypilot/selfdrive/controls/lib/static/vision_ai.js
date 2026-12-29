@@ -239,6 +239,7 @@ export class VisionAI {
     this.sceneData = null;
     this.status = 'idle';
     this._detector = null;
+    this._detectorFailed = false;
     this._loading = false;
     this._busy = false;
     this._timer = null;
@@ -326,10 +327,9 @@ export class VisionAI {
         this._setStatus('ready (WASM)');
       }
     } catch (err) {
-      console.warn('VisionAI load error:', err);
-      this._setStatus('error');
-      this.enabled = false;
-      this.pause();
+      console.warn('VisionAI load error (keeping local sign OCR active):', err);
+      this._detectorFailed = true;
+      this._setStatus('signs-only');
     } finally {
       this._loading = false;
     }
@@ -355,38 +355,39 @@ export class VisionAI {
       return;
     }
 
-    if (!this._detector) {
-      await this._ensureDetector();
-      return;
+    if (!this._detector && !this._loading && !this._detectorFailed) {
+      this._ensureDetector();
     }
 
     this._busy = true;
     try {
       this._ctx.drawImage(vid, 0, 0, CAP_W, CAP_H);
-      const raw = await this._detector(this._canvas, {
-        threshold: MIN_SCORE,
-        percentage: true,
-      });
       const dets = [];
-      for (const item of raw || []) {
-        const label = String(item.label || '').toLowerCase();
-        if (!ROAD_CLASSES.has(label)) continue;
-        const score = Number(item.score || 0);
-        if (score < MIN_SCORE) continue;
-        const b = item.box || {};
-        const box = {
-          xmin: clamp(Number(b.xmin || 0), 0, 1),
-          ymin: clamp(Number(b.ymin || 0), 0, 1),
-          xmax: clamp(Number(b.xmax || 0), 0, 1),
-          ymax: clamp(Number(b.ymax || 0), 0, 1),
-        };
-        const out = { label, score, box };
-        if (label === 'traffic light') {
-          out.color = classifyTrafficLightColor(this._ctx, box, CAP_W, CAP_H);
+      if (this._detector) {
+        const raw = await this._detector(this._canvas, {
+          threshold: MIN_SCORE,
+          percentage: true,
+        });
+        for (const item of raw || []) {
+          const label = String(item.label || '').toLowerCase();
+          if (!ROAD_CLASSES.has(label)) continue;
+          const score = Number(item.score || 0);
+          if (score < MIN_SCORE) continue;
+          const b = item.box || {};
+          const box = {
+            xmin: clamp(Number(b.xmin || 0), 0, 1),
+            ymin: clamp(Number(b.ymin || 0), 0, 1),
+            xmax: clamp(Number(b.xmax || 0), 0, 1),
+            ymax: clamp(Number(b.ymax || 0), 0, 1),
+          };
+          const out = { label, score, box };
+          if (label === 'traffic light') {
+            out.color = classifyTrafficLightColor(this._ctx, box, CAP_W, CAP_H);
+          }
+          dets.push(out);
         }
-        dets.push(out);
       }
-      // Run pure-JS US speed-limit sign OCR on right shoulder (2-frame confirm)
+      // Always run pure-JS US speed-limit sign OCR on right shoulder (2-frame confirm), even offline
       const cand = detectSpeedLimitSign(this._ctx, CAP_W, CAP_H);
       if (cand) {
         if (cand.mph === this._lastSignMph) this._signStreak++;

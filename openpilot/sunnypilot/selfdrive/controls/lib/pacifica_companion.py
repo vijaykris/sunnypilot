@@ -955,6 +955,9 @@ let cam = 'road';
 let arCamMode = lsGet('pacifica_ar_cam_mode', 'auto');
 let pc = null;
 let streamStarting = false;
+let streamRetryTimer = null;
+let streamRetryAttempt = 0;
+let streamUserStopped = false;
 let pingTimer = null;
 let rvInstance = null;
 let rvLoading = false;
@@ -1230,6 +1233,7 @@ function computePendingSignDistMi(snap, now) {
   const dtSec = Math.max(0, (now - (snap.lastTickTs || now)) / 1000);
   snap.lastTickTs = now;
   snap.estDistMi += dtSec * (rvDemo ? 52.0 : Number(live.v_ego_mph || 0)) / 3600.0;
+  if (rvDemo) return snap.estDistMi;
   if (live.trip && live.trip.trip_miles != null && Number(live.trip.trip_miles) > snap.tripMiles + 0.001) {
     return Number(live.trip.trip_miles) - snap.tripMiles;
   }
@@ -1347,6 +1351,7 @@ function updateAiButtons(statusText) {
     if (!el) return;
     el.classList.toggle('on', aiEnabled);
     if (aiEnabled && statusText === 'loading') el.textContent = 'AI ...';
+    else if (aiEnabled && statusText === 'signs-only') el.textContent = 'AI (Signs)';
     else el.textContent = 'AI';
   });
 }
@@ -1366,7 +1371,11 @@ async function ensureVisionAI() {
       },
       onStatus: (s) => {
         updateAiButtons(s);
-        if (s === 'error') {
+        if (s === 'signs-only') {
+          aiEnabled = true;
+          updateAiButtons('signs-only');
+          toast('AI offline — local sign OCR active');
+        } else if (s === 'error') {
           aiEnabled = false;
           updateAiButtons('error');
           toast('AI model unavailable');
@@ -1537,8 +1546,20 @@ function toggleDemo() {
   document.getElementById('arDemoBtn').classList.toggle('on', rvDemo);
   if (rvInstance) rvInstance.setDemoMode(rvDemo);
   if (arInstance) arInstance.setDemoMode(rvDemo);
+  if (!rvDemo) {
+    rvDemoSignMph = 0;
+    clearSignPrompt(false);
+    latestVisionDets = [];
+    if (rvInstance) rvInstance.setVisionDetections([]);
+    if (arInstance) arInstance.setVisionDetections([]);
+    if (visionAI) visionAI.demoSignMph = 0;
+    streamUserStopped = false;
+  }
   if (visionAI) visionAI.setDemoMode(rvDemo);
   syncArStartOverlay();
+  if (!rvDemo && (currentView === 'ar' || currentView === 'split') && !pc && !streamStarting) {
+    startStream();
+  }
   toast(rvDemo ? 'Demo traffic ON' : 'Demo OFF (live data)');
 }
 
@@ -1991,7 +2012,35 @@ function setCam(name) {
   if (pc) { stopStream().then(startStream); }
 }
 
-async function toggleStream() { if (pc) await stopStream(); else await startStream(); }
+async function toggleStream() {
+  if (pc) {
+    streamUserStopped = true;
+    await stopStream(true);
+  } else {
+    streamUserStopped = false;
+    streamRetryAttempt = 0;
+    await startStream();
+  }
+}
+
+function scheduleStreamReconnect() {
+  if (streamRetryTimer || document.hidden || streamUserStopped || rvDemo) return;
+  if (streamRetryAttempt >= 6) {
+    toast('Camera lost — tap Live Cam to retry');
+    syncArStartOverlay();
+    return;
+  }
+  const delays = [2500, 5000, 8000, 8000, 8000, 8000];
+  const delay = delays[Math.min(streamRetryAttempt, delays.length - 1)];
+  streamRetryAttempt++;
+  toast('Reconnecting live camera...');
+  streamRetryTimer = setTimeout(async () => {
+    streamRetryTimer = null;
+    if (document.hidden || streamUserStopped || rvDemo || pc || streamStarting) return;
+    if (currentView !== 'ar' && currentView !== 'split' && !document.getElementById('rvPip').classList.contains('open')) return;
+    await startStream();
+  }, delay);
+}
 
 function waitForIceComplete(conn, timeoutMs = 2500) {
   if (conn.iceGatheringState === 'complete') return Promise.resolve();
@@ -2012,6 +2061,7 @@ function waitForIceComplete(conn, timeoutMs = 2500) {
 
 async function startStream() {
   if (pc || streamStarting) return;
+  if (streamRetryTimer) { clearTimeout(streamRetryTimer); streamRetryTimer = null; }
   streamStarting = true;
   const msg = document.getElementById('camMsg');
   const btn = document.getElementById('camToggle');
@@ -2022,9 +2072,28 @@ async function startStream() {
   if (arBtn) arBtn.textContent = 'Starting...';
   syncArStartOverlay();
   try {
-    pc = new RTCPeerConnection({iceServers:[]});
-    pc.addTransceiver('video', {direction:'recvonly'});
-    pc.ontrack = ev => {
+    const conn = new RTCPeerConnection({iceServers:[]});
+    pc = conn;
+    conn.addTransceiver('video', {direction:'recvonly'});
+    conn.onconnectionstatechange = () => {
+      if (pc !== conn) return;
+      const st = conn.connectionState;
+      if (st === 'connected') {
+        streamRetryAttempt = 0;
+      } else if ((st === 'failed' || st === 'disconnected') && !document.hidden && !streamUserStopped && !rvDemo) {
+        stopStream(false).then(() => scheduleStreamReconnect());
+      }
+    };
+    conn.oniceconnectionstatechange = () => {
+      if (pc !== conn) return;
+      const ist = conn.iceConnectionState;
+      if (ist === 'connected' || ist === 'completed') {
+        streamRetryAttempt = 0;
+      } else if (ist === 'failed' && !document.hidden && !streamUserStopped && !rvDemo) {
+        stopStream(false).then(() => scheduleStreamReconnect());
+      }
+    };
+    conn.ontrack = ev => {
       const stream = ev.streams[0];
       vid.srcObject = stream; vid.style.display = 'block';
       const pipVid = document.getElementById('rvPipVideo');
@@ -2035,17 +2104,17 @@ async function startStream() {
       msg.textContent = `Streaming ${cam}`;
       syncArStartOverlay();
     };
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    await waitForIceComplete(pc, 2500);
+    const offer = await conn.createOffer();
+    await conn.setLocalDescription(offer);
+    await waitForIceComplete(conn, 2500);
     const resp = await fetch('/api/webrtc/start', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({sdp: pc.localDescription.sdp, camera: cam})
+      body: JSON.stringify({sdp: conn.localDescription.sdp, camera: cam})
     });
     const ans = await resp.json();
     if (!resp.ok) throw new Error(ans.error || 'webrtcd failed');
-    await pc.setRemoteDescription({type: ans.type, sdp: ans.sdp});
+    await conn.setRemoteDescription({type: ans.type, sdp: ans.sdp});
     streamStarting = false;
     btn.textContent = 'Stop';
     btn.className = 'btn stop';
@@ -2055,12 +2124,17 @@ async function startStream() {
     streamStarting = false;
     msg.textContent = 'Stream error: ' + e.message;
     toast('Cam: ' + e.message);
-    await stopStream();
+    await stopStream(false);
+    if (!document.hidden && !streamUserStopped && !rvDemo && (currentView === 'ar' || currentView === 'split')) {
+      scheduleStreamReconnect();
+    }
   }
 }
 
-async function stopStream() {
+async function stopStream(userInitiated = false) {
   streamStarting = false;
+  if (streamRetryTimer) { clearTimeout(streamRetryTimer); streamRetryTimer = null; }
+  if (userInitiated) streamUserStopped = true;
   clearInterval(pingTimer); pingTimer = null;
   if (pc) { pc.close(); pc = null; }
   document.getElementById('video').style.display = 'none';
@@ -2081,6 +2155,7 @@ async function stopStream() {
 }
 
 function stopStreamBeacon() {
+  if (streamRetryTimer) { clearTimeout(streamRetryTimer); streamRetryTimer = null; }
   if (!pc) return;
   clearInterval(pingTimer); pingTimer = null;
   pc.close(); pc = null;
@@ -2106,10 +2181,20 @@ window.addEventListener('pagehide', () => {
 });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
+    if (streamRetryTimer) { clearTimeout(streamRetryTimer); streamRetryTimer = null; }
     stopStreamBeacon();
     pauseLiveUpdates();
   } else {
     resumeLiveUpdates();
+    syncArStartOverlay();
+    if ((currentView === 'ar' || currentView === 'split') && !rvDemo && !pc && !streamStarting && !streamUserStopped) {
+      streamRetryAttempt = 0;
+      setTimeout(() => {
+        if (!document.hidden && !rvDemo && !pc && !streamStarting && !streamUserStopped && (currentView === 'ar' || currentView === 'split')) {
+          startStream();
+        }
+      }, 350);
+    }
   }
 });
 
@@ -2129,9 +2214,7 @@ if (aiEnabled) {
   setTimeout(() => toggleAI(true), 250);
 }
 if (rvDemoSignMph > 0) {
-  pendingSignMph = rvDemoSignMph;
-  document.getElementById('signPromptTxt').textContent = `Saw ${rvDemoSignMph} mph`;
-  document.getElementById('signPrompt').classList.add('open');
+  maybePromptDetectedSign([{ label: 'speed sign', mph: rvDemoSignMph }]);
 }
 </script>
 </body>
