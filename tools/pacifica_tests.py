@@ -1391,6 +1391,61 @@ def test_pacifica_companion_and_personal_signs():
       # /api/scene JSON
       sc = json.loads(urllib.request.urlopen(base_rv + "/api/scene").read().decode("utf-8"))
       assert sc["gear"] == "D" and sc["hv_kw"] == 28.0 and len(sc["leads"]) == 1 and len(sc["tracks"]) == 1
+
+      # 5. Performance & enhancement regression checks: lazy polling, mtime cache, SSE, bookmark, UI tokens
+      clips_e = td_e / "clips.json"
+      bm_calls: list[dict] = []
+      st_perf = comp.CompanionState(
+        sign_map_path=smap_e,
+        clips_path=clips_e,
+        ev_ramp_path=ev_e,
+        hybrid_hud_path=hud_e,
+        bookmark_fn=lambda e: bm_calls.append(e),
+      )
+      assert st_perf.desired_poll_mode()[0] == "idle"
+      st_perf.get_live()
+      assert st_perf.desired_poll_mode()[0] == "live"
+      st_perf.get_scene()
+      assert st_perf.desired_poll_mode()[0] == "scene"
+
+      # Cache invalidation on toggle & bookmark persistence
+      srv_p = ThreadingHTTPServer(("127.0.0.1", 0), comp.make_handler(st_perf))
+      port_p = srv_p.server_address[1]
+      t_p = threading.Thread(target=srv_p.serve_forever, daemon=True)
+      t_p.start()
+      try:
+        base_p = f"http://127.0.0.1:{port_p}"
+        req_bm = urllib.request.Request(
+          base_p + "/api/bookmark",
+          data=json.dumps({"note": "test_clip"}).encode(),
+          headers={"Content-Type": "application/json"},
+          method="POST",
+        )
+        bm = json.loads(urllib.request.urlopen(req_bm).read().decode("utf-8"))
+        assert bm["note"] == "test_clip" and len(bm_calls) == 1 and clips_e.is_file()
+
+        with urllib.request.urlopen(base_p + "/api/stream?mode=scene&max_events=1") as resp_sse:
+          ctype_sse = resp_sse.headers.get("Content-Type", "")
+          body_sse = resp_sse.read().decode("utf-8")
+          assert "text/event-stream" in ctype_sse and body_sse.startswith("data: ")
+          sse_json = json.loads(body_sse.splitlines()[0].removeprefix("data: "))
+          assert "path" in sse_json and "lane_lines" in sse_json
+
+        req_t2 = urllib.request.Request(
+          base_p + "/api/toggles",
+          data=json.dumps({"ev_ramp": "off"}).encode(),
+          headers={"Content-Type": "application/json"},
+          method="POST",
+        )
+        assert json.loads(urllib.request.urlopen(req_t2).read().decode("utf-8"))["ev_ramp"] == "off"
+        live_p = json.loads(urllib.request.urlopen(base_p + "/api/live").read().decode("utf-8"))
+        assert live_p["ev_ramp_mode"] == "off"
+      finally:
+        srv_p.shutdown()
+        srv_p.server_close()
+
+      assert "os.nice(10)" in comp_src
+      assert "resolveTheme" in comp.INDEX_HTML and "rvPip" in comp.INDEX_HTML and "Clip" in comp.INDEX_HTML
     finally:
       srv_rv.shutdown()
       srv_rv.server_close()

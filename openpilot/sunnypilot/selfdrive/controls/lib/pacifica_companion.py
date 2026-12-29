@@ -15,6 +15,7 @@ import argparse
 import gzip
 import json
 import math
+import os
 import threading
 import time
 import uuid
@@ -22,7 +23,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import (
   EV_RAMP_MODE_PATH,
@@ -39,6 +40,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides impo
 
 COMPANION_PORT = 8088
 DEFAULT_SIGN_MAP_PATH = Path("/data/pacifica_sign_map.json")
+DEFAULT_CLIPS_PATH = Path("/data/pacifica_clips.json")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 THREE_JS_GZ_PATH = STATIC_DIR / "three.module.min.js.gz"
 REALITY_JS_PATH = STATIC_DIR / "reality_view.js"
@@ -265,6 +267,13 @@ body.rv-light .rv-chip.on { background:#2563eb; color:#fff; border-color:#2563eb
 .rv-tag-sheet .grid-speeds { gap:6px; }
 .rv-tag-sheet .spd-btn { padding:9px 0; font-size:16px; }
 
+/* Floating WebRTC Camera PiP inside Reality View */
+.rv-pip { display:none; position:fixed; left:calc(env(safe-area-inset-left) + 14px); bottom:calc(env(safe-area-inset-bottom) + 56px); width:min(210px, 44vw); aspect-ratio:16/9; border-radius:12px; overflow:hidden; background:#09090b; border:1px solid rgba(255,255,255,0.22); box-shadow:0 8px 26px rgba(0,0,0,0.48); z-index:25; pointer-events:auto; }
+.rv-pip.open { display:block; }
+.rv-pip video { width:100%; height:100%; object-fit:cover; margin:0; display:block; border-radius:0; }
+.rv-pip-bar { position:absolute; top:5px; right:5px; display:flex; gap:4px; }
+.rv-pip-bar button { border:none; border-radius:999px; background:rgba(15,23,42,0.72); color:#fff; font-size:10px; font-weight:700; padding:2px 7px; cursor:pointer; }
+
 /* Floating 3D-projected primary lead distance/speed pill (inspired by carrot-hud-3d) */
 .rv-lead-tag { position:fixed; left:0; top:0; transform:translate(-50%, -100%); pointer-events:none; z-index:12; font-size:11px; font-weight:700; letter-spacing:.01em; padding:3px 9px; border-radius:999px; white-space:nowrap; font-variant-numeric:tabular-nums; color:#f8fafc; background:rgba(15,23,42,0.72); border:1px solid rgba(96,165,250,0.65); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); box-shadow:0 4px 14px rgba(0,0,0,0.32); }
 .rv-lead-tag.warn { border-color:rgba(245,158,11,0.92); color:#fef3c7; }
@@ -340,6 +349,7 @@ body.rv-light .rv-lead-tag.warn { border-color:rgba(217,119,6,0.9); color:#92400
     <div class="row">
       <button id="togEv" class="btn" style="flex:1" onclick="toggleOpt('ev_ramp')">EV Ramp: --</button>
       <button id="togHud" class="btn" style="flex:1" onclick="toggleOpt('hybrid_hud')">Hybrid HUD: --</button>
+      <button class="btn" onclick="saveClip()">Save Clip</button>
     </div>
   </div>
 
@@ -396,9 +406,19 @@ body.rv-light .rv-lead-tag.warn { border-color:rgba(217,119,6,0.9); color:#92400
       <div class="rv-actions">
         <button id="rvRecenter" class="rv-chip" style="display:none" onclick="recenterCam()">Recenter</button>
         <button id="rvTagBtn" class="rv-chip" onclick="toggleTagSheet()">Tag</button>
-        <button id="rvThemeBtn" class="rv-chip" onclick="toggleTheme()">Light</button>
+        <button id="rvClipBtn" class="rv-chip" onclick="saveClip()">Clip</button>
+        <button id="rvCamBtn" class="rv-chip" onclick="togglePip()">Cam</button>
+        <button id="rvThemeBtn" class="rv-chip" onclick="cycleTheme()">Auto</button>
         <button id="rvDemoBtn" class="rv-chip" onclick="toggleDemo()">Demo</button>
       </div>
+    </div>
+  </div>
+
+  <div id="rvPip" class="rv-pip">
+    <video id="rvPipVideo" autoplay playsinline muted></video>
+    <div class="rv-pip-bar">
+      <button id="rvPipSwap" onclick="setCam(cam === 'road' ? 'wideRoad' : 'road')">Wide</button>
+      <button onclick="togglePip(false)">&times;</button>
     </div>
   </div>
 
@@ -417,8 +437,10 @@ body.rv-light .rv-lead-tag.warn { border-color:rgba(217,119,6,0.9); color:#92400
 const SPEEDS = [25,30,35,40,45,50,55,60,65,70];
 const qs = new URLSearchParams(location.search);
 let currentView = qs.get('view') || localStorage.getItem('pacifica_view') || 'dashboard';
-let rvTheme = qs.get('theme') || localStorage.getItem('pacifica_rv_theme') || 'dark';
+let rvThemePref = qs.get('theme') || localStorage.getItem('pacifica_rv_theme_pref') || 'auto';
+let rvTheme = 'dark';
 let rvDemo = qs.get('demo') === '1';
+let rvDemoBlinker = qs.get('blinker') || '';
 let live = {};
 let cam = 'road';
 let pc = null;
@@ -426,6 +448,14 @@ let pingTimer = null;
 let rvInstance = null;
 let rvLoading = false;
 let pollTimer = null;
+let sseSource = null;
+
+function resolveTheme(pref) {
+  if (pref === 'light' || pref === 'dark') return pref;
+  const now = new Date();
+  const hr = now.getHours() + now.getMinutes() / 60;
+  return (hr >= 6.5 && hr < 18.5) ? 'light' : 'dark';
+}
 
 function buildSpeedButtons(containerId, closeSheet) {
   const el = document.getElementById(containerId);
@@ -449,16 +479,25 @@ function toast(msg) {
 }
 
 function applyThemeUI() {
+  rvTheme = resolveTheme(rvThemePref);
   document.body.classList.toggle('rv-light', rvTheme === 'light');
-  document.getElementById('rvThemeBtn').textContent = rvTheme === 'light' ? 'Dark' : 'Light';
+  const label = rvThemePref === 'auto' ? 'Auto' : (rvThemePref === 'light' ? 'Light' : 'Dark');
+  document.getElementById('rvThemeBtn').textContent = label;
   if (rvInstance) rvInstance.applyTheme(rvTheme);
 }
 
-function toggleTheme() {
-  rvTheme = rvTheme === 'light' ? 'dark' : 'light';
-  localStorage.setItem('pacifica_rv_theme', rvTheme);
+function cycleTheme() {
+  const order = ['auto', 'dark', 'light'];
+  const idx = order.indexOf(rvThemePref);
+  rvThemePref = order[(idx + 1) % order.length];
+  localStorage.setItem('pacifica_rv_theme_pref', rvThemePref);
   applyThemeUI();
+  toast(`Theme: ${rvThemePref} (${rvTheme})`);
 }
+
+setInterval(() => {
+  if (rvThemePref === 'auto' && resolveTheme('auto') !== rvTheme) applyThemeUI();
+}, 60000);
 
 function toggleDemo() {
   rvDemo = !rvDemo;
@@ -486,6 +525,7 @@ async function ensureRealityView() {
     rvInstance = new mod.RealityView(canvas, {
       theme: rvTheme,
       demoMode: rvDemo,
+      demoBlinker: rvDemoBlinker,
       leadTagEl: document.getElementById('rvLeadTag'),
       onCameraStateChange: (orbited) => {
         document.getElementById('rvRecenter').style.display = orbited ? 'inline-block' : 'none';
@@ -565,64 +605,68 @@ function updateRealityHUD(d) {
   }
 }
 
+function applyLiveData(d) {
+  live = d;
+  document.getElementById('conn').textContent = 'LIVE';
+  document.getElementById('conn').style.background = '#14532d';
+  document.getElementById('road').textContent = d.road_name || (d.gps_ok ? `${d.lat.toFixed(4)}, ${d.lon.toFixed(4)}` : 'Waiting for GPS');
+  document.getElementById('spd').textContent = d.v_ego_mph != null ? Math.round(d.v_ego_mph) : '--';
+  document.getElementById('vset').textContent = d.v_cruise_mph > 0 ? d.v_cruise_mph : '--';
+  document.getElementById('engState').textContent = d.engaged ? 'ACC Engaged' : 'Standby';
+  document.getElementById('slim').textContent = d.speed_limit_mph > 0 ? d.speed_limit_mph : '--';
+  document.getElementById('slimSrc').textContent = d.speed_limit_source === 'personal' ? 'MY SIGN' : 'LIMIT';
+  document.getElementById('gpsStat').textContent = d.gps_ok ? `hdg ${Math.round(d.heading_deg || 0)} deg` : 'No GPS';
+
+  const kw = d.hv_kw;
+  const soc = d.ev_soc_pct;
+  const rpm = d.engine_rpm || 0;
+  const pad = !!d.brake_pad;
+  document.getElementById('soc').textContent = soc != null ? `${soc}%` : '--%';
+  const badge = document.getElementById('hvBadge');
+  const bar = document.getElementById('hvBar');
+  if (kw == null) {
+    badge.textContent = 'NO CAN';
+    document.getElementById('hvText').textContent = '-- kW';
+    bar.style.width = '0%';
+  } else {
+    const kwi = Math.round(kw);
+    let col = '#38bdf8', txt = `EV ${kwi} kW`, pct = Math.max(0, kw) / 75 * 100;
+    if (rpm >= 400) { col = '#ef4444'; txt = `V6 ${rpm} rpm`; pct = 100; }
+    else if (pad && kw <= 0) { col = '#f97316'; txt = `${kwi} kW PAD`; pct = Math.abs(kw) / 45 * 100; }
+    else if (kw <= -2) { col = '#22c55e'; txt = `${kwi} kW REGEN`; pct = Math.abs(kw) / 45 * 100; }
+    else if (kw >= 50) { col = '#fbbf24'; txt = `${kwi} kW HIGH`; }
+    badge.textContent = txt;
+    badge.style.background = col;
+    badge.style.color = '#000';
+    bar.style.background = col;
+    bar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+    document.getElementById('hvText').textContent = `${kwi} kW (V6 ~70 kW)`;
+  }
+
+  const evB = document.getElementById('togEv');
+  evB.textContent = `EV Ramp: ${d.ev_ramp_mode}`;
+  evB.className = 'btn ' + (d.ev_ramp_mode === 'on' ? 'on' : '');
+  const hudB = document.getElementById('togHud');
+  hudB.textContent = `Hybrid HUD: ${d.hybrid_hud_mode}`;
+  hudB.className = 'btn ' + (d.hybrid_hud_mode === 'on' ? 'on' : '');
+  document.getElementById('signCnt').textContent = d.signs_count;
+
+  if (currentView === 'reality') {
+    if (rvInstance) {
+      rvInstance.updateScene(d);
+      updateRealityHUD(rvDemo ? rvInstance.sceneData : d);
+    } else {
+      updateRealityHUD(d);
+    }
+  }
+}
+
 async function pollOnce() {
   try {
     const url = currentView === 'reality' ? '/api/scene' : '/api/live';
     const r = await fetch(url, {cache:'no-store'});
     const d = await r.json();
-    live = d;
-    document.getElementById('conn').textContent = 'LIVE';
-    document.getElementById('conn').style.background = '#14532d';
-    document.getElementById('road').textContent = d.road_name || (d.gps_ok ? `${d.lat.toFixed(4)}, ${d.lon.toFixed(4)}` : 'Waiting for GPS');
-    document.getElementById('spd').textContent = d.v_ego_mph != null ? Math.round(d.v_ego_mph) : '--';
-    document.getElementById('vset').textContent = d.v_cruise_mph > 0 ? d.v_cruise_mph : '--';
-    document.getElementById('engState').textContent = d.engaged ? 'ACC Engaged' : 'Standby';
-    document.getElementById('slim').textContent = d.speed_limit_mph > 0 ? d.speed_limit_mph : '--';
-    document.getElementById('slimSrc').textContent = d.speed_limit_source === 'personal' ? 'MY SIGN' : 'LIMIT';
-    document.getElementById('gpsStat').textContent = d.gps_ok ? `hdg ${Math.round(d.heading_deg || 0)} deg` : 'No GPS';
-
-    const kw = d.hv_kw;
-    const soc = d.ev_soc_pct;
-    const rpm = d.engine_rpm || 0;
-    const pad = !!d.brake_pad;
-    document.getElementById('soc').textContent = soc != null ? `${soc}%` : '--%';
-    const badge = document.getElementById('hvBadge');
-    const bar = document.getElementById('hvBar');
-    if (kw == null) {
-      badge.textContent = 'NO CAN';
-      document.getElementById('hvText').textContent = '-- kW';
-      bar.style.width = '0%';
-    } else {
-      const kwi = Math.round(kw);
-      let col = '#38bdf8', txt = `EV ${kwi} kW`, pct = Math.max(0, kw) / 75 * 100;
-      if (rpm >= 400) { col = '#ef4444'; txt = `V6 ${rpm} rpm`; pct = 100; }
-      else if (pad && kw <= 0) { col = '#f97316'; txt = `${kwi} kW PAD`; pct = Math.abs(kw) / 45 * 100; }
-      else if (kw <= -2) { col = '#22c55e'; txt = `${kwi} kW REGEN`; pct = Math.abs(kw) / 45 * 100; }
-      else if (kw >= 50) { col = '#fbbf24'; txt = `${kwi} kW HIGH`; }
-      badge.textContent = txt;
-      badge.style.background = col;
-      badge.style.color = '#000';
-      bar.style.background = col;
-      bar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
-      document.getElementById('hvText').textContent = `${kwi} kW (V6 ~70 kW)`;
-    }
-
-    const evB = document.getElementById('togEv');
-    evB.textContent = `EV Ramp: ${d.ev_ramp_mode}`;
-    evB.className = 'btn ' + (d.ev_ramp_mode === 'on' ? 'on' : '');
-    const hudB = document.getElementById('togHud');
-    hudB.textContent = `Hybrid HUD: ${d.hybrid_hud_mode}`;
-    hudB.className = 'btn ' + (d.hybrid_hud_mode === 'on' ? 'on' : '');
-    document.getElementById('signCnt').textContent = d.signs_count;
-
-    if (currentView === 'reality') {
-      if (rvInstance) {
-        rvInstance.updateScene(d);
-        updateRealityHUD(rvDemo ? rvInstance.sceneData : d);
-      } else {
-        updateRealityHUD(d);
-      }
-    }
+    applyLiveData(d);
   } catch (e) {
     document.getElementById('conn').textContent = 'RETRYING';
     document.getElementById('conn').style.background = '#7f1d1d';
@@ -630,9 +674,43 @@ async function pollOnce() {
 }
 
 function restartPoller() {
-  clearInterval(pollTimer);
-  pollTimer = setInterval(pollOnce, currentView === 'reality' ? 120 : 500);
+  if (sseSource) { sseSource.close(); sseSource = null; }
+  clearInterval(pollTimer); pollTimer = null;
+  const mode = currentView === 'reality' ? 'scene' : 'live';
   pollOnce();
+  if (typeof EventSource !== 'undefined' && qs.get('poll') !== '1') {
+    try {
+      sseSource = new EventSource(`/api/stream?mode=${mode}`);
+      sseSource.onmessage = ev => {
+        try { applyLiveData(JSON.parse(ev.data)); } catch (e) {}
+      };
+      sseSource.onerror = () => {
+        if (sseSource) { sseSource.close(); sseSource = null; }
+        if (!pollTimer) pollTimer = setInterval(pollOnce, currentView === 'reality' ? 140 : 500);
+      };
+      return;
+    } catch (e) {}
+  }
+  pollTimer = setInterval(pollOnce, currentView === 'reality' ? 140 : 500);
+}
+
+async function saveClip() {
+  try {
+    const r = await fetch('/api/bookmark', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({note:'manual'})});
+    if (r.ok) toast('Clip bookmarked!');
+    else toast('Bookmark failed');
+  } catch (e) {
+    toast('Bookmark failed');
+  }
+}
+
+async function togglePip(force) {
+  const pip = document.getElementById('rvPip');
+  const open = typeof force === 'boolean' ? force : !pip.classList.contains('open');
+  pip.classList.toggle('open', open);
+  document.getElementById('rvCamBtn').classList.toggle('on', open);
+  if (open && !pc) await startStream();
+  else if (!open && pc && currentView === 'reality') await stopStream();
 }
 
 // Keep Reality HUD numbers synced even when Demo animation runs smoothly
@@ -687,6 +765,7 @@ function setCam(name) {
   cam = name;
   document.getElementById('camRoad').className = 'btn ' + (cam === 'road' ? 'on' : '');
   document.getElementById('camWide').className = 'btn ' + (cam === 'wideRoad' ? 'on' : '');
+  document.getElementById('rvPipSwap').textContent = cam === 'road' ? 'Wide' : 'Road';
   if (pc) { stopStream().then(startStream); }
 }
 
@@ -718,7 +797,13 @@ async function startStream() {
   try {
     pc = new RTCPeerConnection({iceServers:[]});
     pc.addTransceiver('video', {direction:'recvonly'});
-    pc.ontrack = ev => { vid.srcObject = ev.streams[0]; vid.style.display = 'block'; msg.textContent = `Streaming ${cam}`; };
+    pc.ontrack = ev => {
+      const stream = ev.streams[0];
+      vid.srcObject = stream; vid.style.display = 'block';
+      const pipVid = document.getElementById('rvPipVideo');
+      if (pipVid) pipVid.srcObject = stream;
+      msg.textContent = `Streaming ${cam}`;
+    };
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     await waitForIceComplete(pc, 2500);
@@ -744,6 +829,10 @@ async function stopStream() {
   if (pc) { pc.close(); pc = null; }
   document.getElementById('video').style.display = 'none';
   document.getElementById('video').srcObject = null;
+  const pipVid = document.getElementById('rvPipVideo');
+  if (pipVid) pipVid.srcObject = null;
+  document.getElementById('rvPip').classList.remove('open');
+  document.getElementById('rvCamBtn').classList.remove('on');
   const btn = document.getElementById('camToggle');
   btn.textContent = 'Start';
   btn.className = 'btn';
@@ -756,6 +845,8 @@ function stopStreamBeacon() {
   pc.close(); pc = null;
   document.getElementById('video').style.display = 'none';
   document.getElementById('video').srcObject = null;
+  const pipVid = document.getElementById('rvPipVideo');
+  if (pipVid) pipVid.srcObject = null;
   const btn = document.getElementById('camToggle');
   btn.textContent = 'Start';
   btn.className = 'btn';
@@ -780,21 +871,30 @@ class CompanionState:
     self,
     *,
     sign_map_path: Path = DEFAULT_SIGN_MAP_PATH,
+    clips_path: Path = DEFAULT_CLIPS_PATH,
     ev_ramp_path: Path = EV_RAMP_MODE_PATH,
     hybrid_hud_path: Path = HYBRID_HUD_MODE_PATH,
     hybrid_shm_path: Path = HYBRID_HUD_SHM_PATH,
     telemetry_fn: Callable[[], dict[str, Any]] | None = None,
     webrtc_start_fn: Callable[[str, str], dict[str, Any]] | None = None,
     webrtc_stop_fn: Callable[[], None] | None = None,
+    bookmark_fn: Callable[[dict[str, Any]], None] | None = None,
   ) -> None:
     self.sign_map_path = sign_map_path
+    self.clips_path = clips_path
     self.ev_ramp_path = ev_ramp_path
     self.hybrid_hud_path = hybrid_hud_path
     self.hybrid_shm_path = hybrid_shm_path
     self._telemetry_fn = telemetry_fn
     self._webrtc_start_fn = webrtc_start_fn
     self._webrtc_stop_fn = webrtc_stop_fn
+    self._bookmark_fn = bookmark_fn
     self._lock = threading.Lock()
+    self._wake_event = threading.Event()
+    self._last_live_req_t: float = 0.0
+    self._last_scene_req_t: float = 0.0
+    self._file_cache: dict[str, tuple[float | None, Any]] = {}
+    self._bookmark_pm: Any = None
     self._snapshot: dict[str, Any] = {
       "v_ego_mph": None,
       "v_cruise_mph": 0,
@@ -830,7 +930,91 @@ class CompanionState:
     self._webrtc_active = False
     self._webrtc_last_ping = 0.0
 
-  def get_live(self) -> dict[str, Any]:
+  def _read_cached(self, key: str, path: Path, loader: Callable[[], Any]) -> Any:
+    try:
+      mtime: float | None = path.stat().st_mtime
+    except OSError:
+      mtime = None
+    with self._lock:
+      cached = self._file_cache.get(key)
+      if cached is not None and cached[0] == mtime:
+        return cached[1]
+    val = loader()
+    with self._lock:
+      self._file_cache[key] = (mtime, val)
+    return val
+
+  def invalidate_cache(self, *keys: str) -> None:
+    with self._lock:
+      if not keys:
+        self._file_cache.clear()
+      else:
+        for k in keys:
+          self._file_cache.pop(k, None)
+
+  def touch_client(self, mode: str) -> None:
+    now = time.monotonic()
+    with self._lock:
+      if mode == "scene":
+        self._last_scene_req_t = now
+        self._last_live_req_t = now
+      else:
+        self._last_live_req_t = now
+    self._wake_event.set()
+
+  def desired_poll_mode(self, now: float | None = None) -> tuple[str, float]:
+    t = time.monotonic() if now is None else now
+    with self._lock:
+      if self._last_scene_req_t > 0.0 and (t - self._last_scene_req_t) <= 5.0:
+        return ("scene", 0.1)
+      if self._last_live_req_t > 0.0 and (t - self._last_live_req_t) <= 5.0:
+        return ("live", 0.5)
+    return ("idle", 2.0)
+
+  def add_bookmark(self, note: str = "manual") -> dict[str, Any]:
+    with self._lock:
+      snap = dict(self._snapshot)
+    entry: dict[str, Any] = {
+      "id": uuid.uuid4().hex[:10],
+      "timestamp": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+      "lat": round(float(snap.get("lat") or 0.0), 6),
+      "lon": round(float(snap.get("lon") or 0.0), 6),
+      "heading_deg": round(float(snap.get("heading_deg") or 0.0), 1),
+      "road_name": str(snap.get("road_name") or ""),
+      "v_ego_mph": snap.get("v_ego_mph"),
+      "hv_kw": snap.get("hv_kw"),
+      "note": str(note or "manual")[:80],
+    }
+    try:
+      rows: list[dict[str, Any]] = []
+      if self.clips_path.is_file():
+        loaded = json.loads(self.clips_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, list):
+          rows = [r for r in loaded if isinstance(r, dict)]
+      rows.append(entry)
+      rows = rows[-100:]
+      self.clips_path.parent.mkdir(parents=True, exist_ok=True)
+      tmp = self.clips_path.with_suffix(".tmp")
+      tmp.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+      tmp.replace(self.clips_path)
+    except Exception:
+      pass
+    if self._bookmark_fn is not None:
+      self._bookmark_fn(entry)
+    else:
+      try:
+        import openpilot.cereal.messaging as messaging
+        if self._bookmark_pm is None:
+          self._bookmark_pm = messaging.PubMaster(["userBookmark"])
+        msg = messaging.new_message("userBookmark")
+        self._bookmark_pm.send("userBookmark", msg)
+      except Exception:
+        pass
+    return entry
+
+  def get_live(self, *, _touch: bool = True) -> dict[str, Any]:
+    if _touch:
+      self.touch_client("live")
     with self._lock:
       snap = dict(self._snapshot)
       if self._webrtc_active:
@@ -862,9 +1046,9 @@ class CompanionState:
     else:
       snap["speed_limit_mph"] = 0
       snap["speed_limit_source"] = ""
-    snap["ev_ramp_mode"] = read_ev_ramp_mode(self.ev_ramp_path)
-    snap["hybrid_hud_mode"] = read_hybrid_hud_mode(self.hybrid_hud_path)
-    snap["signs_count"] = len(load_sign_map(self.sign_map_path))
+    snap["ev_ramp_mode"] = self._read_cached("ev_ramp", self.ev_ramp_path, lambda: read_ev_ramp_mode(self.ev_ramp_path))
+    snap["hybrid_hud_mode"] = self._read_cached("hybrid_hud", self.hybrid_hud_path, lambda: read_hybrid_hud_mode(self.hybrid_hud_path))
+    snap["signs_count"] = self._read_cached("signs_count", self.sign_map_path, lambda: len(load_sign_map(self.sign_map_path)))
     return snap
 
   def update_snapshot(self, patch: dict[str, Any], scene_patch: dict[str, Any] | None = None) -> None:
@@ -874,7 +1058,8 @@ class CompanionState:
         self._scene.update(scene_patch)
 
   def get_scene(self) -> dict[str, Any]:
-    out = self.get_live()
+    self.touch_client("scene")
+    out = self.get_live(_touch=False)
     with self._lock:
       for k, v in self._scene.items():
         out[k] = v
@@ -951,13 +1136,40 @@ def make_handler(state: CompanionState):
       return json.loads(self.rfile.read(length).decode("utf-8"))
 
     def do_GET(self) -> None:
-      path = urlparse(self.path).path
+      parsed = urlparse(self.path)
+      path = parsed.path
       if path in ("/", "/index.html"):
         self._send_bytes(200, INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
       elif path == "/api/live":
         self._send_json(state.get_live())
       elif path == "/api/scene":
         self._send_json(state.get_scene())
+      elif path == "/api/stream":
+        q = parse_qs(parsed.query)
+        mode = q.get("mode", ["live"])[0]
+        is_scene = (mode == "scene")
+        interval_s = 0.1 if is_scene else 0.5
+        max_events_raw = q.get("max_events", [None])[0]
+        max_events = int(max_events_raw) if max_events_raw and max_events_raw.isdigit() else 0
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        sent = 0
+        try:
+          while True:
+            payload = state.get_scene() if is_scene else state.get_live()
+            chunk = f"data: {json.dumps(payload)}\n\n".encode("utf-8")
+            self.wfile.write(chunk)
+            self.wfile.flush()
+            sent += 1
+            if max_events > 0 and sent >= max_events:
+              break
+            time.sleep(interval_s)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+          pass
       elif path == "/api/signs":
         self._send_json(load_sign_map(state.sign_map_path))
       elif path.startswith("/static/"):
@@ -1016,17 +1228,26 @@ def make_handler(state: CompanionState):
             road_name=str(body.get("road_name") or ""),
             path=state.sign_map_path,
           )
+          state.invalidate_cache("signs_count")
           self._send_json(entry, 201)
         except Exception as e:
           self._send_json({"error": str(e)}, 400)
+      elif path == "/api/bookmark":
+        try:
+          entry = state.add_bookmark(str(body.get("note") or "manual"))
+          self._send_json(entry, 201)
+        except Exception as e:
+          self._send_json({"error": str(e)}, 500)
       elif path == "/api/toggles":
         if "ev_ramp" in body and body["ev_ramp"] in EV_RAMP_MODES:
           write_ev_ramp_mode(body["ev_ramp"], path=state.ev_ramp_path)
+          state.invalidate_cache("ev_ramp")
         if "hybrid_hud" in body and body["hybrid_hud"] in HYBRID_HUD_MODES:
           write_hybrid_hud_mode(body["hybrid_hud"], path=state.hybrid_hud_path)
+          state.invalidate_cache("hybrid_hud")
         self._send_json({
-          "ev_ramp": read_ev_ramp_mode(state.ev_ramp_path),
-          "hybrid_hud": read_hybrid_hud_mode(state.hybrid_hud_path),
+          "ev_ramp": state._read_cached("ev_ramp", state.ev_ramp_path, lambda: read_ev_ramp_mode(state.ev_ramp_path)),
+          "hybrid_hud": state._read_cached("hybrid_hud", state.hybrid_hud_path, lambda: read_hybrid_hud_mode(state.hybrid_hud_path)),
         })
       elif path == "/api/webrtc/start":
         try:
@@ -1048,6 +1269,7 @@ def make_handler(state: CompanionState):
       if path.startswith("/api/signs/"):
         sign_id = path.removeprefix("/api/signs/")
         if delete_sign(sign_id, path=state.sign_map_path):
+          state.invalidate_cache("signs_count")
           self._send_json({"ok": True})
         else:
           self._send_json({"error": "not found"}, 404)
@@ -1089,6 +1311,16 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
     ignore_valid=opt_svcs,
   )
   while not stop_event.is_set():
+    mode, sleep_s = state.desired_poll_mode()
+    if mode == "idle":
+      try:
+        state.check_webrtc_watchdog()
+      except Exception:
+        pass
+      state._wake_event.clear()
+      state._wake_event.wait(sleep_s)
+      continue
+
     try:
       sm.update(0)
     except Exception:
@@ -1144,65 +1376,66 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
     except Exception:
       pass
 
-    try:
-      if sm.recv_frame["modelV2"] > 0:
-        md = sm["modelV2"]
-        scene_patch["path"] = _sample_xy(md.position)
-        probs = list(md.laneLineProbs) if hasattr(md, "laneLineProbs") else []
-        lanes = []
-        for i, ln in enumerate(md.laneLines):
-          p = round(float(probs[i]), 2) if i < len(probs) else 0.5
-          lanes.append({"prob": p, "pts": _sample_xy(ln)})
-        scene_patch["lane_lines"] = lanes
-        stds = list(md.roadEdgeStds) if hasattr(md, "roadEdgeStds") else []
-        edges = []
-        for i, ed in enumerate(md.roadEdges):
-          s = round(float(stds[i]), 2) if i < len(stds) else 1.0
-          edges.append({"std": s, "pts": _sample_xy(ed)})
-        scene_patch["road_edges"] = edges
-    except Exception:
-      pass
+    if mode == "scene":
+      try:
+        if sm.recv_frame["modelV2"] > 0:
+          md = sm["modelV2"]
+          scene_patch["path"] = _sample_xy(md.position)
+          probs = list(md.laneLineProbs) if hasattr(md, "laneLineProbs") else []
+          lanes = []
+          for i, ln in enumerate(md.laneLines):
+            p = round(float(probs[i]), 2) if i < len(probs) else 0.5
+            lanes.append({"prob": p, "pts": _sample_xy(ln)})
+          scene_patch["lane_lines"] = lanes
+          stds = list(md.roadEdgeStds) if hasattr(md, "roadEdgeStds") else []
+          edges = []
+          for i, ed in enumerate(md.roadEdges):
+            s = round(float(stds[i]), 2) if i < len(stds) else 1.0
+            edges.append({"std": s, "pts": _sample_xy(ed)})
+          scene_patch["road_edges"] = edges
+      except Exception:
+        pass
 
-    leads_out: list[dict[str, Any]] = []
-    try:
-      if sm.recv_frame["radarState"] > 0:
-        rs = sm["radarState"]
-        for label, ld, primary in (("lead1", rs.leadOne, True), ("lead2", rs.leadTwo, False)):
-          if ld.present and 0.5 < ld.dRel < 130.0:
-            x, y = _normalize_radar_point(ld.dRel, ld.yRel)
-            leads_out.append({
-              "id": label,
-              "x": x,
-              "y": y,
-              "v_mph": round(float(ld.vLeadK) * CV.MS_TO_MPH, 1),
-              "a": round(float(ld.aLeadK), 2),
-              "primary": primary,
-            })
-        scene_patch["leads"] = leads_out
-    except Exception:
-      pass
+      leads_out: list[dict[str, Any]] = []
+      try:
+        if sm.recv_frame["radarState"] > 0:
+          rs = sm["radarState"]
+          for label, ld, primary in (("lead1", rs.leadOne, True), ("lead2", rs.leadTwo, False)):
+            if ld.present and 0.5 < ld.dRel < 130.0:
+              x, y = _normalize_radar_point(ld.dRel, ld.yRel)
+              leads_out.append({
+                "id": label,
+                "x": x,
+                "y": y,
+                "v_mph": round(float(ld.vLeadK) * CV.MS_TO_MPH, 1),
+                "a": round(float(ld.aLeadK), 2),
+                "primary": primary,
+              })
+          scene_patch["leads"] = leads_out
+      except Exception:
+        pass
 
-    try:
-      if sm.recv_frame["radarTracks"] > 0:
-        rt = sm["radarTracks"]
-        tracks_out: list[dict[str, Any]] = []
-        for pt in rt.points:
-          d_rel = float(pt.dRel)
-          y_rel = float(pt.yRel)
-          v_rel = float(pt.vRel)
-          if not (3.0 < d_rel < 115.0 and abs(y_rel) < 12.0):
-            continue
-          if v_ego_ms > 5.0 and abs(v_rel + v_ego_ms) < 2.0 and abs(y_rel) > 2.2:
-            continue
-          x, y = _normalize_radar_point(d_rel, y_rel)
-          if any(abs(x - l["x"]) < 3.0 and abs(y - l["y"]) < 1.6 for l in leads_out):
-            continue
-          tracks_out.append({"id": int(pt.trackId), "x": x, "y": y, "v_rel": round(v_rel, 2)})
-          if len(tracks_out) >= 8:
-            break
-        scene_patch["tracks"] = tracks_out
-    except Exception:
-      pass
+      try:
+        if sm.recv_frame["radarTracks"] > 0:
+          rt = sm["radarTracks"]
+          tracks_out: list[dict[str, Any]] = []
+          for pt in rt.points:
+            d_rel = float(pt.dRel)
+            y_rel = float(pt.yRel)
+            v_rel = float(pt.vRel)
+            if not (3.0 < d_rel < 115.0 and abs(y_rel) < 12.0):
+              continue
+            if v_ego_ms > 5.0 and abs(v_rel + v_ego_ms) < 2.0 and abs(y_rel) > 2.2:
+              continue
+            x, y = _normalize_radar_point(d_rel, y_rel)
+            if any(abs(x - l["x"]) < 3.0 and abs(y - l["y"]) < 1.6 for l in leads_out):
+              continue
+            tracks_out.append({"id": int(pt.trackId), "x": x, "y": y, "v_rel": round(v_rel, 2)})
+            if len(tracks_out) >= 8:
+              break
+          scene_patch["tracks"] = tracks_out
+      except Exception:
+        pass
 
     try:
       hud = json.loads(state.hybrid_shm_path.read_text(encoding="utf-8"))
@@ -1222,7 +1455,8 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
       state.check_webrtc_watchdog()
     except Exception:
       pass
-    stop_event.wait(0.1)
+    state._wake_event.clear()
+    state._wake_event.wait(sleep_s)
 
 
 class CompanionHTTPServer(ThreadingHTTPServer):
@@ -1260,6 +1494,10 @@ def _demo_poller(state: CompanionState, stop_event: threading.Event) -> None:
 
 
 def main() -> None:
+  try:
+    os.nice(10)
+  except Exception:
+    pass
   parser = argparse.ArgumentParser(description="Pacifica iPhone Companion & 3D Reality View server")
   parser.add_argument("--port", type=int, default=COMPANION_PORT)
   parser.add_argument("--demo", action="store_true", help="Serve demo telemetry without cereal/comma hardware")

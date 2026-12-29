@@ -442,6 +442,7 @@ export class RealityView {
     this.canvas = canvas;
     this.themeName = opts.theme === 'light' ? 'light' : 'dark';
     this.demoMode = !!opts.demoMode;
+    this.demoBlinker = opts.demoBlinker || '';
     this.leadTagEl = opts.leadTagEl || null;
     this.onCameraStateChange = opts.onCameraStateChange || null;
     this.running = false;
@@ -725,6 +726,61 @@ export class RealityView {
     this.bsRightArc = this._makeBlindspotArc(1);
     this.scene.add(this.bsLeftArc, this.bsRightArc);
 
+    // Animated amber turn-signal bars on ego rear corners
+    this.egoBlinkLMat = new THREE.MeshBasicMaterial({ color: 0xffa000, transparent: true, opacity: 0.0, depthWrite: false });
+    this.egoBlinkRMat = new THREE.MeshBasicMaterial({ color: 0xffa000, transparent: true, opacity: 0.0, depthWrite: false });
+    const blMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.14), this.egoBlinkLMat);
+    blMesh.position.set(-0.74, 0.90, 2.66);
+    const brMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.14), this.egoBlinkRMat);
+    brMesh.position.set(0.74, 0.90, 2.66);
+    blMesh.renderOrder = 5;
+    brMesh.renderOrder = 5;
+    this.egoRoot.add(blMesh, brMesh);
+
+    // Target-lane change carpet with animated forward chevrons (turns red if blind-spot occupied!)
+    this.lcGeo = buildRibbonGeo(36, 1);
+    this.lcMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uColor: { value: new THREE.Color('#38bdf8') },
+        uScroll: { value: 0 },
+        uAlpha: { value: 0.0 },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        varying float vFwd;
+        void main() {
+          vUv = uv;
+          vFwd = -position.z;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColor;
+        uniform float uScroll;
+        uniform float uAlpha;
+        varying vec2 vUv;
+        varying float vFwd;
+        void main() {
+          float d = abs(vUv.x * 2.0 - 1.0);
+          float fill = (1.0 - smoothstep(0.65, 1.0, d)) * 0.36;
+          float edge = smoothstep(0.72, 0.84, d) * (1.0 - smoothstep(0.90, 1.0, d)) * 0.85;
+          float chevP = fract((vFwd - uScroll * 0.72) * 0.18 + d * 0.50);
+          float chev = smoothstep(0.72, 0.82, chevP) * (1.0 - smoothstep(0.90, 0.98, chevP)) * (1.0 - smoothstep(0.55, 0.80, d)) * 0.65;
+          float fade = smoothstep(0.0, 0.10, vUv.y) * (1.0 - smoothstep(0.70, 1.0, vUv.y));
+          gl_FragColor = vec4(uColor, clamp((fill + edge + chev) * fade * uAlpha, 0.0, 0.85));
+          #include <colorspace_fragment>
+        }
+      `,
+    });
+    this.lcMesh = new THREE.Mesh(this.lcGeo, this.lcMat);
+    this.lcMesh.renderOrder = 3;
+    this.scene.add(this.lcMesh);
+    this._lcSide = -1;
+    this._lcOpacity = 0.0;
+
     // Traffic pools (populated cleanly once .glb models finish loading)
     this.templates = { ego: null, suv: null, sedan: null };
     this.leadPool = [this._makeEmptySlot('suv'), this._makeEmptySlot('sedan')];
@@ -986,6 +1042,8 @@ export class RealityView {
     if (this.demoMode) {
       this.demoClock += dt;
       this.sceneData = makeDemoScene(this.demoClock);
+      if (this.demoBlinker === 'left') this.sceneData.left_blinker = true;
+      else if (this.demoBlinker === 'right') this.sceneData.right_blinker = true;
     }
     const d = this.sceneData || {};
     const th = THEMES[this.themeName];
@@ -1095,6 +1153,25 @@ export class RealityView {
     this.bsRightArc.material.opacity = lerp(this.bsRightArc.material.opacity, bsR ? 0.72 : 0.0, clamp(dt * 8, 0, 1));
     this._updateTrafficSlot(this.bsLeftCar, -3.65, 2.2, 0, dt, false, false, bsL);
     this._updateTrafficSlot(this.bsRightCar, 3.65, 2.2, 0, dt, false, false, bsR);
+
+    // Animated amber rear turn signals + target-lane change carpet
+    const blinkL = !!d.left_blinker;
+    const blinkR = !!d.right_blinker;
+    const blinkPulse = Math.floor(nowMs / 340) % 2 === 0 ? 0.95 : 0.12;
+    this.egoBlinkLMat.opacity = blinkL ? blinkPulse : 0.0;
+    this.egoBlinkRMat.opacity = blinkR ? blinkPulse : 0.0;
+    const wantLc = blinkL || blinkR;
+    if (blinkL) this._lcSide = -1;
+    else if (blinkR) this._lcSide = 1;
+    this._lcOpacity = lerp(this._lcOpacity, wantLc ? 0.88 : 0.0, clamp(dt * 7, 0, 1));
+    this.lcMat.uniforms.uAlpha.value = this._lcOpacity;
+    this.lcMat.uniforms.uScroll.value = this.scrollDist;
+    if (this._lcOpacity > 0.01) {
+      const side = this._lcSide;
+      const blocked = (side < 0 && bsL) || (side > 0 && bsR);
+      this.lcMat.uniforms.uColor.value.lerp(new THREE.Color(blocked ? '#ef4444' : '#38bdf8'), clamp(dt * 8, 0, 1));
+      updateRibbonVertices(this.lcGeo, 36, 1, (fwd) => pathCenter(fwd) + side * 3.65, () => 1.52, 0.026, 2.0, 48.0);
+    }
 
     if (!this.isDragging && this.userOrbited && (nowMs - this.lastInteractTs) > 3500) {
       this.orbitYaw = lerp(this.orbitYaw, 0, clamp(dt * 2.5, 0, 1));
