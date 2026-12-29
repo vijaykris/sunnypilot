@@ -1276,6 +1276,45 @@ def test_pacifica_companion_and_personal_signs():
   pc_src = (REPO_ROOT / "openpilot/system/manager/process_config.py").read_text(encoding="utf-8")
   assert 'PythonProcess("pacifica_companion"' in pc_src
 
+  # 3. Companion edge-case regression checks
+  comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")
+  assert "roadName" in comp_src and "currentRoadName" not in comp_src
+  assert "iceGatheringState" in comp.INDEX_HTML and "sendBeacon" in comp.INDEX_HTML
+
+  with tempfile.TemporaryDirectory() as td_edge:
+    td_e = Path(td_edge)
+    smap_e = td_e / "sign_map.json"
+    ev_e = td_e / "ev_ramp"
+    hud_e = td_e / "hybrid_hud"
+    stop_calls: list[int] = []
+
+    def _boom(_sdp: str, _cam: str):
+      raise RuntimeError("webrtcd startup failed")
+
+    st_e = comp.CompanionState(
+      sign_map_path=smap_e,
+      ev_ramp_path=ev_e,
+      hybrid_hud_path=hud_e,
+      telemetry_fn=lambda: {
+        "gps_ok": True, "lat": 36.8600, "lon": -76.1800, "heading_deg": 180.0,
+        "osm_speed_limit_mph": 35,
+      },
+      webrtc_start_fn=_boom,
+      webrtc_stop_fn=lambda: stop_calls.append(1),
+    )
+    live_before = st_e.get_live()
+    assert live_before["speed_limit_mph"] == 35 and live_before["speed_limit_source"] == "osm"
+    comp.upsert_sign(speed_mph=45, lat=36.8600, lon=-76.1800, heading_deg=180.0, road_name="Shore Dr", path=smap_e)
+    live_after = st_e.get_live()
+    assert live_after["speed_limit_mph"] == 45 and live_after["speed_limit_source"] == "personal"
+
+    try:
+      st_e.start_webrtc("v=0", "road")
+      raise AssertionError("expected RuntimeError")
+    except RuntimeError:
+      pass
+    assert st_e._webrtc_active is False and len(stop_calls) == 1
+
 
 def test_ondevice_chassis_health_fft():
   import math

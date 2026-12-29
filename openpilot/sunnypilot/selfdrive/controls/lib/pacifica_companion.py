@@ -33,6 +33,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import (
   write_ev_ramp_mode,
   write_hybrid_hud_mode,
 )
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides import lookup_personal_sign_mph
 
 COMPANION_PORT = 8088
 DEFAULT_SIGN_MAP_PATH = Path("/data/pacifica_sign_map.json")
@@ -187,7 +188,7 @@ video { width:100%; border-radius:12px; background:#09090b; margin-top:10px; dis
       <span id="spd" class="big">--</span><span class="unit">mph</span>
       <div style="font-size:13px;color:var(--mut);margin-top:4px">Set: <strong id="vset">--</strong> mph &middot; <span id="engState">Standby</span></div>
     </div>
-    <div class="sign-badge"><small>LIMIT</small><span id="slim">--</span></div>
+    <div class="sign-badge"><small id="slimSrc">LIMIT</small><span id="slim">--</span></div>
   </div>
 </div>
 
@@ -278,6 +279,7 @@ async function pollLive() {
     document.getElementById('vset').textContent = d.v_cruise_mph > 0 ? d.v_cruise_mph : '--';
     document.getElementById('engState').textContent = d.engaged ? 'ACC Engaged' : 'Standby';
     document.getElementById('slim').textContent = d.speed_limit_mph > 0 ? d.speed_limit_mph : '--';
+    document.getElementById('slimSrc').textContent = d.speed_limit_source === 'personal' ? 'MY SIGN' : 'LIMIT';
     document.getElementById('gpsStat').textContent = d.gps_ok ? `hdg ${Math.round(d.heading_deg || 0)} deg` : 'No GPS';
 
     const kw = d.hv_kw;
@@ -369,6 +371,23 @@ function setCam(name) {
 
 async function toggleStream() { if (pc) await stopStream(); else await startStream(); }
 
+function waitForIceComplete(conn, timeoutMs = 2500) {
+  if (conn.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      conn.removeEventListener('icegatheringstatechange', onState);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onState = () => { if (conn.iceGatheringState === 'complete') finish(); };
+    const timer = setTimeout(finish, timeoutMs);
+    conn.addEventListener('icegatheringstatechange', onState);
+  });
+}
+
 async function startStream() {
   const msg = document.getElementById('camMsg');
   const btn = document.getElementById('camToggle');
@@ -381,6 +400,7 @@ async function startStream() {
     pc.ontrack = ev => { vid.srcObject = ev.streams[0]; vid.style.display = 'block'; msg.textContent = `Streaming ${cam}`; };
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
+    await waitForIceComplete(pc, 2500);
     const resp = await fetch('/api/webrtc/start', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
@@ -408,6 +428,23 @@ async function stopStream() {
   btn.className = 'btn';
   await fetch('/api/webrtc/stop', {method:'POST'}).catch(()=>{});
 }
+
+function stopStreamBeacon() {
+  if (!pc) return;
+  clearInterval(pingTimer); pingTimer = null;
+  pc.close(); pc = null;
+  document.getElementById('video').style.display = 'none';
+  document.getElementById('video').srcObject = null;
+  const btn = document.getElementById('camToggle');
+  btn.textContent = 'Start';
+  btn.className = 'btn';
+  try { navigator.sendBeacon('/api/webrtc/stop', '{}'); } catch (e) {}
+}
+
+window.addEventListener('pagehide', stopStreamBeacon);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') stopStreamBeacon();
+});
 
 setInterval(pollLive, 500);
 pollLive();
@@ -443,7 +480,9 @@ class CompanionState:
       "v_cruise_mph": 0,
       "engaged": False,
       "road_name": "",
+      "osm_speed_limit_mph": 0,
       "speed_limit_mph": 0,
+      "speed_limit_source": "",
       "gps_ok": False,
       "lat": 0.0,
       "lon": 0.0,
@@ -466,6 +505,28 @@ class CompanionState:
         snap.update(self._telemetry_fn())
       except Exception:
         pass
+    personal: int | None = None
+    if snap.get("gps_ok"):
+      try:
+        personal = lookup_personal_sign_mph(
+          float(snap["lat"]),
+          float(snap["lon"]),
+          heading_deg=snap.get("heading_deg"),
+          path=self.sign_map_path,
+        )
+      except Exception:
+        personal = None
+    if personal is not None:
+      snap["speed_limit_mph"] = personal
+      snap["speed_limit_source"] = "personal"
+    elif int(snap.get("osm_speed_limit_mph") or 0) > 0:
+      snap["speed_limit_mph"] = int(snap["osm_speed_limit_mph"])
+      snap["speed_limit_source"] = "osm"
+    elif int(snap.get("speed_limit_mph") or 0) > 0 and self._telemetry_fn is not None:
+      snap["speed_limit_source"] = snap.get("speed_limit_source") or "osm"
+    else:
+      snap["speed_limit_mph"] = 0
+      snap["speed_limit_source"] = ""
     snap["ev_ramp_mode"] = read_ev_ramp_mode(self.ev_ramp_path)
     snap["hybrid_hud_mode"] = read_hybrid_hud_mode(self.hybrid_hud_path)
     snap["signs_count"] = len(load_sign_map(self.sign_map_path))
@@ -480,16 +541,20 @@ class CompanionState:
     with self._lock:
       self._webrtc_active = True
       self._webrtc_last_ping = time.monotonic()
-    if self._webrtc_start_fn is not None:
-      return self._webrtc_start_fn(sdp, cam)
-    from openpilot.common.params import Params
-    from openpilot.system.webrtc.helpers import StreamRequestBody, post_stream_request, wait_for_webrtcd
-    Params().put_bool("IsLiveStreaming", True, block=True)
-    wait_for_webrtcd(max_retries=16)
-    res = post_stream_request(StreamRequestBody(sdp=sdp, cameras=[cam], enabled=True))
-    if "sdp" not in res:
-      raise RuntimeError(str(res.get("error") or res.get("message") or "webrtcd error"))
-    return {"type": res.get("type", "answer"), "sdp": res["sdp"]}
+    try:
+      if self._webrtc_start_fn is not None:
+        return self._webrtc_start_fn(sdp, cam)
+      from openpilot.common.params import Params
+      from openpilot.system.webrtc.helpers import StreamRequestBody, post_stream_request, wait_for_webrtcd
+      Params().put_bool("IsLiveStreaming", True, block=True)
+      wait_for_webrtcd(max_retries=24)
+      res = post_stream_request(StreamRequestBody(sdp=sdp, cameras=[cam], enabled=True))
+      if "sdp" not in res:
+        raise RuntimeError(str(res.get("error") or res.get("message") or "webrtcd error"))
+      return {"type": res.get("type", "answer"), "sdp": res["sdp"]}
+    except Exception:
+      self.stop_webrtc()
+      raise
 
   def ping_webrtc(self) -> None:
     with self._lock:
@@ -625,14 +690,24 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
   while not stop_event.is_set():
     try:
       sm.update(0)
-      patch: dict[str, Any] = {}
+    except Exception:
+      pass
+    patch: dict[str, Any] = {}
+    try:
       if sm.updated["carState"] or sm.recv_frame["carState"] > 0:
         cs = sm["carState"]
         patch["v_ego_mph"] = round(float(cs.vEgo) * CV.MS_TO_MPH, 1)
         patch["v_cruise_mph"] = round(float(cs.vCruise) * CV.KPH_TO_MPH) if 0 < cs.vCruise < 250 else 0
+    except Exception:
+      pass
+
+    try:
       if sm.recv_frame["selfdriveState"] > 0:
         patch["engaged"] = bool(sm["selfdriveState"].enabled)
+    except Exception:
+      pass
 
+    try:
       gps = None
       for svc in ("gpsLocationExternal", "gpsLocation"):
         if sm.recv_frame[svc] > 0 and sm[svc].hasFix:
@@ -643,31 +718,44 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
         patch["lat"] = float(gps.latitude)
         patch["lon"] = float(gps.longitude)
         patch["heading_deg"] = float(gps.bearingDeg)
+    except Exception:
+      pass
 
+    try:
       if sm.recv_frame["liveMapDataSP"] > 0:
         lmd = sm["liveMapDataSP"]
-        patch["road_name"] = str(lmd.currentRoadName or "")
+        patch["road_name"] = str(getattr(lmd, "roadName", "") or "")
         if lmd.speedLimitValid:
-          patch["speed_limit_mph"] = round(float(lmd.speedLimit) * CV.MS_TO_MPH)
-
-      try:
-        hud = json.loads(state.hybrid_shm_path.read_text(encoding="utf-8"))
-        if (time.monotonic() - float(hud.get("t", -999.0))) <= 1.5:
-          patch["hv_kw"] = float(hud.get("kw", 0.0))
-          patch["ev_soc_pct"] = hud.get("soc")
-          patch["engine_rpm"] = int(hud.get("rpm", 0))
-          patch["brake_pad"] = bool(hud.get("pad", False))
+          patch["osm_speed_limit_mph"] = round(float(lmd.speedLimit) * CV.MS_TO_MPH)
         else:
-          patch["hv_kw"] = None
-      except Exception:
-        patch["hv_kw"] = None
+          patch["osm_speed_limit_mph"] = 0
+    except Exception:
+      pass
 
-      if patch:
-        state.update_snapshot(patch)
+    try:
+      hud = json.loads(state.hybrid_shm_path.read_text(encoding="utf-8"))
+      if (time.monotonic() - float(hud.get("t", -999.0))) <= 1.5:
+        patch["hv_kw"] = float(hud.get("kw", 0.0))
+        patch["ev_soc_pct"] = hud.get("soc")
+        patch["engine_rpm"] = int(hud.get("rpm", 0))
+        patch["brake_pad"] = bool(hud.get("pad", False))
+      else:
+        patch["hv_kw"] = None
+    except Exception:
+      patch["hv_kw"] = None
+
+    if patch:
+      state.update_snapshot(patch)
+    try:
       state.check_webrtc_watchdog()
     except Exception:
       pass
     stop_event.wait(0.2)
+
+
+class CompanionHTTPServer(ThreadingHTTPServer):
+  daemon_threads = True
+  allow_reuse_address = True
 
 
 def main() -> None:
@@ -675,7 +763,7 @@ def main() -> None:
   stop_event = threading.Event()
   t = threading.Thread(target=_telemetry_poller, args=(state, stop_event), name="pacifica-companion-sm", daemon=True)
   t.start()
-  server = ThreadingHTTPServer(("0.0.0.0", COMPANION_PORT), make_handler(state))
+  server = CompanionHTTPServer(("0.0.0.0", COMPANION_PORT), make_handler(state))
   try:
     server.serve_forever()
   except KeyboardInterrupt:
