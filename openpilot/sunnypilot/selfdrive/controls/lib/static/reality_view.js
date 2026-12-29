@@ -1248,8 +1248,9 @@ export class RealityView {
       );
     });
 
+    // Load ego Pacifica first so the user's car renders immediately, then traffic models in parallel
+    await loadOne('ego', MODEL_SPECS.ego);
     await Promise.all([
-      loadOne('ego', MODEL_SPECS.ego),
       loadOne('suv', MODEL_SPECS.suv),
       loadOne('sedan', MODEL_SPECS.sedan),
       loadOne('truck', MODEL_SPECS.truck),
@@ -1644,8 +1645,9 @@ export class RealityView {
       this.stopBarMesh.visible = false;
     }
 
-    // 3D roadside US Speed-Limit sign scrolling smoothly past on right shoulder
-    const slimMph = Number(d.speed_limit_mph || 0);
+    // 3D roadside US Speed-Limit sign — only shown in Demo or when AI actually detects a real sign
+    const aiSign = this.visionDets.find(v => v.label === 'speed sign' && v.mph);
+    const slimMph = aiSign ? Number(aiSign.mph) : (this.demoMode ? Number(d.speed_limit_mph || 0) : 0);
     if (slimMph > 0) {
       if (slimMph !== this._signMph) {
         this._signMph = slimMph;

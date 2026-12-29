@@ -1056,8 +1056,8 @@ try {
 let navEngine = null;
 let lastNavDestKey = '';
 let navState = null;
-let cam = 'road';
-let arCamMode = lsGet('pacifica_ar_cam_mode', 'auto');
+let arCamMode = lsGet('pacifica_ar_cam_mode_v2', 'road');
+let cam = (arCamMode === 'wideRoad') ? 'wideRoad' : 'road';
 let pc = null;
 let streamStarting = false;
 let streamRetryTimer = null;
@@ -1540,9 +1540,9 @@ function updateArCamButtonLabel() {
 }
 
 function cycleArCam() {
-  const order = ['auto', 'road', 'wideRoad'];
+  const order = ['road', 'wideRoad', 'auto'];
   arCamMode = order[(order.indexOf(arCamMode) + 1) % order.length];
-  lsSet('pacifica_ar_cam_mode', arCamMode);
+  lsSet('pacifica_ar_cam_mode_v2', arCamMode);
   if (arCamMode === 'road') setCam('road');
   else if (arCamMode === 'wideRoad') setCam('wideRoad');
   updateArCamButtonLabel();
@@ -2127,13 +2127,20 @@ async function refreshSigns() {
 }
 
 function setCam(name) {
+  const changed = (cam !== name);
   cam = name;
   document.getElementById('camRoad').className = 'btn ' + (cam === 'road' ? 'on' : '');
   document.getElementById('camWide').className = 'btn ' + (cam === 'wideRoad' ? 'on' : '');
   document.getElementById('rvPipSwap').textContent = cam === 'road' ? 'Wide' : 'Road';
   updateArCamButtonLabel();
   if (arInstance) arInstance.setCamera(cam);
-  if (pc) { stopStream().then(startStream); }
+  if (pc && changed) {
+    stopStream(false, true).then(() => {
+      setTimeout(() => {
+        if (!document.hidden && !streamUserStopped) startStream();
+      }, 250);
+    });
+  }
 }
 
 async function toggleStream() {
@@ -2154,7 +2161,7 @@ function scheduleStreamReconnect() {
     syncArStartOverlay();
     return;
   }
-  const delays = [2500, 5000, 8000, 8000, 8000, 8000];
+  const delays = [1000, 2000, 3500, 5000, 8000, 8000];
   const delay = delays[Math.min(streamRetryAttempt, delays.length - 1)];
   streamRetryAttempt++;
   toast('Reconnecting live camera...');
@@ -2247,7 +2254,7 @@ async function startStream() {
   } catch (e) {
     streamStarting = false;
     msg.textContent = 'Stream error: ' + e.message;
-    toast('Cam: ' + e.message);
+    if (streamRetryAttempt >= 2) toast('Cam: ' + e.message);
     await stopStream(false);
     if (!document.hidden && !streamUserStopped && !rvDemo && (currentView === 'ar' || currentView === 'split')) {
       scheduleStreamReconnect();
@@ -2255,7 +2262,7 @@ async function startStream() {
   }
 }
 
-async function stopStream(userInitiated = false) {
+async function stopStream(userInitiated = false, keepServerAlive = false) {
   streamStarting = false;
   if (streamRetryTimer) { clearTimeout(streamRetryTimer); streamRetryTimer = null; }
   if (userInitiated) streamUserStopped = true;
@@ -2275,7 +2282,9 @@ async function stopStream(userInitiated = false) {
   btn.textContent = 'Start';
   btn.className = 'btn';
   syncArStartOverlay();
-  await fetch('/api/webrtc/stop', {method:'POST'}).catch(()=>{});
+  if (!keepServerAlive) {
+    await fetch('/api/webrtc/stop', {method:'POST'}).catch(()=>{});
+  }
 }
 
 function stopStreamBeacon() {

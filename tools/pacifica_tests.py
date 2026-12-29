@@ -1638,8 +1638,9 @@ def test_pacifica_companion_and_personal_signs():
       for sp_tok in ("SIGN_PROMPT_TTL_MS", "signPromptMeta", "formatSignAgo", "haversineMiles"):
         assert sp_tok in comp.INDEX_HTML, f"INDEX_HTML missing {sp_tok}"
       assert "pendingSignMph" not in comp.INDEX_HTML, "stale pendingSignMph reference must be removed"
-      for res_tok in ("scheduleStreamReconnect", "onconnectionstatechange", "signs-only", "dash-grid", "dashThemeBtn", "ctrl-grid"):
+      for res_tok in ("scheduleStreamReconnect", "onconnectionstatechange", "signs-only", "dash-grid", "dashThemeBtn", "ctrl-grid", "pacifica_ar_cam_mode_v2", "keepServerAlive"):
         assert res_tok in comp.INDEX_HTML, f"INDEX_HTML missing {res_tok}"
+      assert "aiSign" in js_rv, "reality_view.js must gate 3D speed sign on demoMode or aiSign"
       assert "signs-only" in vis_src and "_detectorFailed" in vis_src, "vision_ai.js must keep local sign OCR active offline"
 
       # 11. Zero-touch nav bridge: parse_nav_notification, /api/nav/maneuver, TTL expiry, BLE ANCS packet codec
