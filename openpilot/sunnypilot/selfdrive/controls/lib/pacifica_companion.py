@@ -560,11 +560,17 @@ body.view-split #arView { display:block; position:relative; inset:auto; width:10
 .trip-v6-item { display:flex; justify-content:space-between; gap:8px; padding:3px 0; border-bottom:1px solid rgba(148,163,184,0.08); }
 
 /* 1-Tap Live Sign Confirm Prompt */
-.sign-prompt { display:none; position:fixed; left:50%; bottom:calc(env(safe-area-inset-bottom) + 96px); transform:translateX(-50%); background:rgba(15,23,42,0.92); border:1.5px solid #38bdf8; color:#fff; border-radius:999px; padding:6px 10px 6px 14px; font-size:12.5px; font-weight:700; z-index:50; align-items:center; gap:8px; backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); box-shadow:0 8px 24px rgba(0,0,0,0.45); white-space:nowrap; }
+.sign-prompt { display:none; position:fixed; left:50%; bottom:calc(env(safe-area-inset-bottom) + 96px); transform:translateX(-50%); max-width:calc(100vw - 20px); background:rgba(15,23,42,0.92); border:1.5px solid #38bdf8; color:#fff; border-radius:999px; padding:6px 10px 6px 14px; font-size:12.5px; font-weight:700; z-index:50; align-items:center; gap:8px; backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); box-shadow:0 8px 24px rgba(0,0,0,0.45); white-space:nowrap; }
 .sign-prompt.open { display:flex; }
+.sign-prompt .sp-meta { font-size:11.5px; font-weight:600; color:#94a3b8; font-variant-numeric:tabular-nums; }
 .sign-prompt button { border:none; border-radius:999px; padding:4px 10px; font-size:11.5px; font-weight:800; cursor:pointer; }
 .sign-prompt .sp-ok { background:#0284c7; color:#fff; }
 .sign-prompt .sp-x { background:rgba(148,163,184,0.22); color:#e2e8f0; }
+@media (max-width: 440px) {
+  .sign-prompt { padding:5px 8px 5px 11px; font-size:11.5px; gap:6px; }
+  .sign-prompt .sp-meta { font-size:10.5px; }
+  .sign-prompt button { padding:4px 8px; font-size:10.5px; }
+}
 
 /* Upcoming Curve Preview Pill */
 .rv-curve { display:none; align-items:center; gap:5px; padding:4px 10px; border-radius:999px; background:rgba(180,83,9,0.88); border:1px solid #fbbf24; color:#fef3c7; font-size:11px; font-weight:800; letter-spacing:.05em; backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); }
@@ -901,6 +907,7 @@ body.view-split #arEtaPill.open { display:inline-flex; }
 
 <div id="signPrompt" class="sign-prompt">
   <span id="signPromptTxt">Saw -- mph</span>
+  <span id="signPromptMeta" class="sp-meta"></span>
   <button class="sp-ok" onclick="confirmDetectedSign()">Confirm</button>
   <button class="sp-x" onclick="dismissSignPrompt()">&times;</button>
 </div>
@@ -963,7 +970,9 @@ let visionAI = null;
 let latestVisionDets = [];
 let wakeLock = null;
 let parkedSinceTs = 0;
-let pendingSignMph = 0;
+const SIGN_PROMPT_TTL_MS = 300000; // 5 minutes auto-dismiss on live drives
+let pendingSign = null;
+let signPromptTimer = null;
 let dismissedSignTimes = {};
 
 function getVisibleVideoEl() {
@@ -1199,6 +1208,65 @@ function updateTripUI(tr) {
   }
 }
 
+function haversineMiles(lat1, lon1, lat2, lon2) {
+  const R = 3958.7613;
+  const toRad = (deg) => deg * Math.PI / 180;
+  const dLat = toRad(Number(lat2) - Number(lat1));
+  const dLon = toRad(Number(lon2) - Number(lon1));
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(Number(lat1))) * Math.cos(toRad(Number(lat2))) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+function formatSignAgo(distMi, sec) {
+  const timeTxt = sec < 5 ? 'just now' : (sec < 60 ? `${sec}s ago` : `${Math.round(sec / 60)}m ago`);
+  const distTxt = distMi < 0.01
+    ? ''
+    : (distMi < 0.10 ? `${Math.max(50, Math.round((distMi * 5280) / 50) * 50)} ft` : `${distMi.toFixed(1)} mi`);
+  return distTxt ? `${distTxt} · ${timeTxt}` : timeTxt;
+}
+
+function computePendingSignDistMi(snap, now) {
+  const dtSec = Math.max(0, (now - (snap.lastTickTs || now)) / 1000);
+  snap.lastTickTs = now;
+  snap.estDistMi += dtSec * (rvDemo ? 52.0 : Number(live.v_ego_mph || 0)) / 3600.0;
+  if (live.trip && live.trip.trip_miles != null && Number(live.trip.trip_miles) > snap.tripMiles + 0.001) {
+    return Number(live.trip.trip_miles) - snap.tripMiles;
+  }
+  if (snap.gps_ok && live.gps_ok && snap.lat != null && live.lat != null) {
+    return haversineMiles(snap.lat, snap.lon, live.lat, live.lon);
+  }
+  return snap.estDistMi;
+}
+
+function clearSignPrompt(recordCooldown = true) {
+  if (recordCooldown && pendingSign) dismissedSignTimes[pendingSign.mph] = Date.now();
+  pendingSign = null;
+  document.getElementById('signPrompt').classList.remove('open');
+  if (signPromptTimer) {
+    clearInterval(signPromptTimer);
+    signPromptTimer = null;
+  }
+}
+
+function renderSignPrompt() {
+  if (!pendingSign) {
+    document.getElementById('signPrompt').classList.remove('open');
+    if (signPromptTimer) { clearInterval(signPromptTimer); signPromptTimer = null; }
+    return;
+  }
+  const now = Date.now();
+  const elapsedMs = now - pendingSign.seenAt;
+  if (!rvDemoSignMph && elapsedMs >= SIGN_PROMPT_TTL_MS) {
+    clearSignPrompt(false);
+    return;
+  }
+  const distMi = computePendingSignDistMi(pendingSign, now);
+  pendingSign.lastDistMi = distMi;
+  document.getElementById('signPromptTxt').textContent = `Saw ${pendingSign.mph} mph`;
+  document.getElementById('signPromptMeta').textContent = formatSignAgo(distMi, Math.floor(elapsedMs / 1000));
+}
+
 function maybePromptDetectedSign(dets) {
   const sDet = (dets || []).find(v => v.label === 'speed sign' && v.mph);
   if (!sDet) return;
@@ -1207,21 +1275,37 @@ function maybePromptDetectedSign(dets) {
   if (samePersonal && !rvDemoSignMph) return;
   const last = dismissedSignTimes[mph] || 0;
   if (Date.now() - last < 30000) return;
-  pendingSignMph = mph;
-  document.getElementById('signPromptTxt').textContent = `Saw ${mph} mph`;
+  if (pendingSign && pendingSign.mph === mph && (rvDemoSignMph > 0 || (Date.now() - pendingSign.seenAt) < 15000)) {
+    renderSignPrompt();
+    return;
+  }
+  const now = Date.now();
+  pendingSign = {
+    mph,
+    seenAt: now,
+    lastTickTs: now,
+    lat: live.lat,
+    lon: live.lon,
+    heading_deg: live.heading_deg,
+    road_name: live.road_name || '',
+    gps_ok: !!live.gps_ok,
+    tripMiles: Number((live.trip && live.trip.trip_miles) || 0),
+    estDistMi: 0,
+    lastDistMi: 0,
+  };
   document.getElementById('signPrompt').classList.add('open');
+  renderSignPrompt();
+  if (!signPromptTimer) signPromptTimer = setInterval(renderSignPrompt, 1000);
 }
 
 function dismissSignPrompt() {
-  if (pendingSignMph) dismissedSignTimes[pendingSignMph] = Date.now();
-  pendingSignMph = 0;
-  document.getElementById('signPrompt').classList.remove('open');
+  clearSignPrompt(true);
 }
 
 async function confirmDetectedSign() {
-  const mph = pendingSignMph;
-  dismissSignPrompt();
-  if (mph > 0) await tagSpeed(mph);
+  const snap = pendingSign;
+  clearSignPrompt(true);
+  if (snap && snap.mph > 0) await tagSpeed(snap.mph, snap);
 }
 
 function updateSoundButtons() {
@@ -1840,16 +1924,32 @@ setInterval(() => {
   }
 }, 200);
 
-async function tagSpeed(mph) {
-  if (!live.gps_ok) { toast('No live GPS lock yet'); return; }
+async function tagSpeed(mph, snap = null) {
+  let src = live;
+  if (snap) {
+    if (snap.gps_ok) src = snap;
+    else if (live.gps_ok && (Date.now() - snap.seenAt) < 15000) src = live;
+    else { toast('No GPS lock when sign was seen'); return; }
+  } else if (!live.gps_ok) {
+    toast('No live GPS lock yet');
+    return;
+  }
   const r = await fetch('/api/signs', {
     method:'POST',
     headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({speed_mph:mph, lat:live.lat, lon:live.lon, heading_deg:live.heading_deg, road_name:live.road_name || ''})
+    body: JSON.stringify({speed_mph:mph, lat:src.lat, lon:src.lon, heading_deg:src.heading_deg, road_name:src.road_name || ''})
   });
   const d = await r.json();
-  if (r.ok) { toast(`Saved ${mph} mph here`); refreshSigns(); pollOnce(); }
-  else toast(d.error || 'Save failed');
+  if (r.ok) {
+    const backMsg = (snap && snap.lastDistMi >= 0.05)
+      ? `Saved ${mph} mph (${snap.lastDistMi < 0.10 ? Math.round(snap.lastDistMi * 5280 / 50) * 50 + ' ft' : snap.lastDistMi.toFixed(1) + ' mi'} back)`
+      : `Saved ${mph} mph here`;
+    toast(backMsg);
+    refreshSigns();
+    pollOnce();
+  } else {
+    toast(d.error || 'Save failed');
+  }
 }
 
 async function toggleOpt(key) {

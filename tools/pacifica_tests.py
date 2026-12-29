@@ -1635,6 +1635,8 @@ def test_pacifica_companion_and_personal_signs():
       assert "Meshescarnivalkcvl05411Mtl.003" in js_rv, "reality_view.js must paint ego body material Meshescarnivalkcvl05411Mtl.003"
       for v6_tok in ("curve_active", "curve_speed_mph", "arCalSheet", "navDrawer", "rvNavCard"):
         assert v6_tok in comp_src, f"pacifica_companion.py missing {v6_tok}"
+      for sp_tok in ("SIGN_PROMPT_TTL_MS", "signPromptMeta", "formatSignAgo", "haversineMiles"):
+        assert sp_tok in comp.INDEX_HTML, f"INDEX_HTML missing {sp_tok}"
 
       # 11. Zero-touch nav bridge: parse_nav_notification, /api/nav/maneuver, TTL expiry, BLE ANCS packet codec
       m_apple = comp.parse_nav_notification(message="In 500 ft, turn right onto Shore Dr", app_id="com.apple.Maps")
