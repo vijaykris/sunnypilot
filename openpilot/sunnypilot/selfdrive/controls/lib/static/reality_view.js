@@ -292,10 +292,9 @@ function samplePolylineYZ(pts, fwd) {
     return [Number(last[1] || 0), Number(last[2] || 0)];
   }
   const slopeY = (Number(last[1] || 0) - Number(prev[1] || 0)) / span;
-  const slopeZ = (Number(last[2] || 0) - Number(prev[2] || 0)) / span;
   return [
-    Number(last[1] || 0) + clamp(slopeY, -0.35, 0.35) * (fwd - Number(last[0] || 0)),
-    Number(last[2] || 0) + clamp(slopeZ, -0.15, 0.15) * (fwd - Number(last[0] || 0)),
+    Number(last[1] || 0) + clamp(slopeY, -0.25, 0.25) * (fwd - Number(last[0] || 0)),
+    Number(last[2] || 0),
   ];
 }
 
@@ -823,6 +822,7 @@ export class RealityView {
 
     // Infinite studio ground plane (with #include <colorspace_fragment> to match bg seamlessly!)
     this.groundMat = new THREE.ShaderMaterial({
+      depthWrite: false,
       uniforms: {
         uColor: { value: new THREE.Color(0x0c0f15) },
         uGridColor: { value: new THREE.Color(0xffffff) },
@@ -857,6 +857,7 @@ export class RealityView {
     const ground = new THREE.Mesh(new THREE.PlaneGeometry(520, 520), this.groundMat);
     ground.rotation.x = -Math.PI / 2;
     ground.position.set(0, -0.02, -90);
+    ground.renderOrder = 0;
     this.scene.add(ground);
 
     // Real-time PCF soft shadow catcher plane right on top of road
@@ -1578,8 +1579,9 @@ export class RealityView {
       return 0;
     };
     const z0 = hasValidPath ? samplePolylineYZ(rawPath, 0)[1] : 0;
-    const elevFn = hasValidPath
-      ? (fwd) => clamp(-(samplePolylineYZ(rawPath, fwd)[1] - z0) * 0.55, -3.0, 4.0)
+    const elevBlend = clamp((this.smoothVEgo - 6.0) / 10.0, 0.0, 1.0);
+    const elevFn = (hasValidPath && elevBlend > 0.01)
+      ? (fwd) => clamp(-(samplePolylineYZ(rawPath, fwd)[1] - z0) * 0.55 * elevBlend, -2.5, 4.0)
       : () => 0;
 
     updateRibbonVertices(this.roadGeo, 48, 2, pathCenter, () => 8.6, 0.0, -24, 130, elevFn);

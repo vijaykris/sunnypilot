@@ -1641,6 +1641,8 @@ def test_pacifica_companion_and_personal_signs():
       for res_tok in ("scheduleStreamReconnect", "onconnectionstatechange", "signs-only", "dash-grid", "dashThemeBtn", "ctrl-grid", "pacifica_ar_cam_mode_v2", "keepServerAlive"):
         assert res_tok in comp.INDEX_HTML, f"INDEX_HTML missing {res_tok}"
       assert "aiSign" in js_rv, "reality_view.js must gate 3D speed sign on demoMode or aiSign"
+      assert "elevBlend" in js_rv, "reality_view.js must blend elevation smoothly by speed"
+      assert "pathEndX" in js_ar, "ar_view.js must clamp AR path ribbon to actual model path end"
       assert "signs-only" in vis_src and "_detectorFailed" in vis_src, "vision_ai.js must keep local sign OCR active offline"
 
       # 11. Zero-touch nav bridge: parse_nav_notification, /api/nav/maneuver, TTL expiry, BLE ANCS packet codec

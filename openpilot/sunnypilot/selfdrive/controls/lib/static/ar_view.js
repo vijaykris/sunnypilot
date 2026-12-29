@@ -654,7 +654,9 @@ export class ARView {
     const goPulse = Boolean(d.green_light_alert || d.lead_depart_alert);
     const leads = Array.isArray(d.leads) ? d.leads : [];
     const primaryLead = leads.find(l => l.primary) || leads[0] || null;
-    const maxPathX = primaryLead ? clamp(Number(primaryLead.x) - 2.6, 8.0, 92.0) : 78.0;
+    const pathEndX = pathPts.length ? Number(pathPts[pathPts.length - 1][0] || 78) : 78;
+    const rawMaxPathX = primaryLead ? clamp(Number(primaryLead.x) - 2.6, 8.0, 92.0) : 78.0;
+    const maxPathX = Math.min(rawMaxPathX, clamp(pathEndX, 10.0, 92.0));
 
     // 1. Live lane lines (ego lanes glow electric cyan-blue when engaged, emerald pulse on go alert!)
     const lanes = Array.isArray(d.lane_lines) ? d.lane_lines : [];
