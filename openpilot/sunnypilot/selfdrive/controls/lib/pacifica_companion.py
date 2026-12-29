@@ -170,6 +170,9 @@ INDEX_HTML = r"""<!doctype html>
 <meta name="apple-mobile-web-app-title" content="Pacifica">
 <meta name="theme-color" content="#000000">
 <title>Pacifica Companion</title>
+<script type="importmap">
+{"imports":{"three":"/static/three.module.min.js","three/addons/":"/static/addons/"}}
+</script>
 <style>
 :root { --bg:#000; --card:#141416; --line:#27272a; --txt:#f4f4f5; --mut:#9ca3af; --cyan:#38bdf8; --blue:#3b82f6; --amber:#fbbf24; --green:#22c55e; --red:#ef4444; --orange:#f97316; }
 * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
@@ -262,6 +265,12 @@ body.rv-light .rv-chip.on { background:#2563eb; color:#fff; border-color:#2563eb
 .rv-tag-sheet .grid-speeds { gap:6px; }
 .rv-tag-sheet .spd-btn { padding:9px 0; font-size:16px; }
 
+/* Floating 3D-projected primary lead distance/speed pill (inspired by carrot-hud-3d) */
+.rv-lead-tag { position:fixed; left:0; top:0; transform:translate(-50%, -100%); pointer-events:none; z-index:12; font-size:11px; font-weight:700; letter-spacing:.01em; padding:3px 9px; border-radius:999px; white-space:nowrap; font-variant-numeric:tabular-nums; color:#f8fafc; background:rgba(15,23,42,0.72); border:1px solid rgba(96,165,250,0.65); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); box-shadow:0 4px 14px rgba(0,0,0,0.32); }
+.rv-lead-tag.warn { border-color:rgba(245,158,11,0.92); color:#fef3c7; }
+body.rv-light .rv-lead-tag { color:#0f172a; background:rgba(255,255,255,0.86); border-color:rgba(37,99,235,0.45); box-shadow:0 4px 12px rgba(15,23,42,0.12); }
+body.rv-light .rv-lead-tag.warn { border-color:rgba(217,119,6,0.9); color:#92400e; }
+
 .toast { position:fixed; left:50%; bottom:calc(env(safe-area-inset-bottom) + 22px); transform:translateX(-50%); background:#18181b; border:1px solid #38bdf8; color:#fff; padding:9px 16px; border-radius:999px; font-size:13px; font-weight:700; display:none; z-index:99; }
 </style>
 </head>
@@ -346,6 +355,7 @@ body.rv-light .rv-chip.on { background:#2563eb; color:#fff; border-color:#2563eb
 <!-- ==================== TESLA FSD 3D REALITY VIEW ==================== -->
 <div id="realityView">
   <canvas id="rvCanvas"></canvas>
+  <div id="rvLeadTag" class="rv-lead-tag" style="display:none"></div>
   <div class="rv-hud">
     <div class="rv-top">
       <div class="rv-spd-block">
@@ -476,6 +486,7 @@ async function ensureRealityView() {
     rvInstance = new mod.RealityView(canvas, {
       theme: rvTheme,
       demoMode: rvDemo,
+      leadTagEl: document.getElementById('rvLeadTag'),
       onCameraStateChange: (orbited) => {
         document.getElementById('rvRecenter').style.display = orbited ? 'inline-block' : 'none';
       },
@@ -949,21 +960,41 @@ def make_handler(state: CompanionState):
         self._send_json(state.get_scene())
       elif path == "/api/signs":
         self._send_json(load_sign_map(state.sign_map_path))
-      elif path == "/static/three.module.min.js":
-        if not THREE_JS_GZ_PATH.is_file():
-          self._send_json({"error": "three.module.min.js.gz missing"}, 404)
+      elif path.startswith("/static/"):
+        rel = path.removeprefix("/static/")
+        if not rel or ".." in rel.split("/") or rel.startswith("/"):
+          self._send_json({"error": "not found"}, 404)
           return
-        gz_bytes = THREE_JS_GZ_PATH.read_bytes()
-        accept = self.headers.get("Accept-Encoding", "")
-        if "gzip" in accept.lower():
-          self._send_bytes(200, gz_bytes, "application/javascript; charset=utf-8", cache="public, max-age=86400", encoding="gzip")
-        else:
-          self._send_bytes(200, gzip.decompress(gz_bytes), "application/javascript; charset=utf-8", cache="public, max-age=86400")
-      elif path == "/static/reality_view.js":
-        if not REALITY_JS_PATH.is_file():
-          self._send_json({"error": "reality_view.js missing"}, 404)
+        base_dir = STATIC_DIR.resolve()
+        target = (base_dir / rel).resolve()
+        try:
+          target.relative_to(base_dir)
+        except ValueError:
+          self._send_json({"error": "not found"}, 404)
           return
-        self._send_bytes(200, REALITY_JS_PATH.read_bytes(), "application/javascript; charset=utf-8", cache="no-store")
+        ext_types = {
+          ".js": "application/javascript; charset=utf-8",
+          ".mjs": "application/javascript; charset=utf-8",
+          ".glb": "model/gltf-binary",
+          ".css": "text/css; charset=utf-8",
+          ".md": "text/plain; charset=utf-8",
+          ".json": "application/json; charset=utf-8",
+        }
+        ctype = ext_types.get(target.suffix.lower(), "application/octet-stream")
+        cache_hdr = "no-store" if rel == "reality_view.js" else "public, max-age=86400"
+        if target.is_file():
+          self._send_bytes(200, target.read_bytes(), ctype, cache=cache_hdr)
+          return
+        gz_target = target.with_name(target.name + ".gz")
+        if gz_target.is_file():
+          gz_bytes = gz_target.read_bytes()
+          accept = self.headers.get("Accept-Encoding", "")
+          if "gzip" in accept.lower():
+            self._send_bytes(200, gz_bytes, ctype, cache=cache_hdr, encoding="gzip")
+          else:
+            self._send_bytes(200, gzip.decompress(gz_bytes), ctype, cache=cache_hdr)
+          return
+        self._send_json({"error": "not found"}, 404)
       else:
         self._send_json({"error": "not found"}, 404)
 

@@ -1368,9 +1368,26 @@ def test_pacifica_companion_and_personal_signs():
       with urllib.request.urlopen(req_gz) as resp_gz:
         assert resp_gz.headers.get("Content-Encoding") == "gzip"
         assert len(resp_gz.read()) > 100_000
-      # Reality View JS
+      # Reality View v2 JS + Three.js addons + real GLB models + traversal guard
       js_rv = urllib.request.urlopen(base_rv + "/static/reality_view.js").read().decode("utf-8")
-      assert "WebGLRenderer" in js_rv and "ACESFilmicToneMapping" in js_rv
+      for token in ("GLTFLoader", "MeshoptDecoder", "RoomEnvironment", "PCFSoftShadowMap"):
+        assert token in js_rv, f"Missing {token} in reality_view.js"
+      for asset_path in (
+        "/static/addons/loaders/GLTFLoader.js",
+        "/static/addons/utils/BufferGeometryUtils.js",
+        "/static/addons/libs/meshopt_decoder.module.js",
+        "/static/addons/environments/RoomEnvironment.js",
+        "/static/models/ego_minivan.glb",
+        "/static/models/traffic_suv.glb",
+        "/static/models/traffic_sedan.glb",
+      ):
+        with urllib.request.urlopen(base_rv + asset_path) as resp_a:
+          assert resp_a.status == 200 and len(resp_a.read()) > 500, f"Bad asset {asset_path}"
+      try:
+        urllib.request.urlopen(base_rv + "/static/../pacifica_companion.py")
+        raise AssertionError("Path traversal must return 404")
+      except urllib.error.HTTPError as e:
+        assert e.code == 404
       # /api/scene JSON
       sc = json.loads(urllib.request.urlopen(base_rv + "/api/scene").read().decode("utf-8"))
       assert sc["gear"] == "D" and sc["hv_kw"] == 28.0 and len(sc["leads"]) == 1 and len(sc["tracks"]) == 1
