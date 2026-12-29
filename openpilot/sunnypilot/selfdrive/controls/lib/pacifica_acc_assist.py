@@ -59,12 +59,19 @@ def write_ev_ramp_mode(mode: str, path: Path = EV_RAMP_MODE_PATH) -> None:
   except Exception:
     pass
 
-# --- 1. EV-Only Smooth Acceleration Ramp (simple speed-following cap) ---
-EV_RAMP_LEAD_MPH = 6           # Keep cluster target <= vEgo + 6 mph so stock ACC stays in gentle EV power
-EV_RAMP_PULLDOWN_GAP_MPH = 10  # Pull cluster cap down only if > vEgo + 10 mph (4 mph hysteresis, zero chatter)
-EV_RAMP_STEP_HYST_MPH = 2      # Avoid 1 mph cluster chatter while climbing
-EV_RAMP_FLOOR_MPH = 25         # Never hold below the 25 mph local-road SET floor
-ENGAGE_SETTLE_S = 0.25         # Wait for plannerd vTarget to settle (avoids 90 mph boot-placeholder flash)
+# --- 1. Power-Aware EV Smooth Ramp (brisk low-speed pull, stays under ~70 kW V6 ceiling) ---
+EV_RAMP_LOW_SPEED_LEAD_MPH = 12    # Brisk electric pull below 30 mph (plenty of kW headroom!)
+EV_RAMP_HIGH_SPEED_LEAD_MPH = 6    # Tighter base lead at 45+ mph where P = F*v rises fast
+EV_RAMP_POWER_TIGHT_LEAD_MPH = 3   # Tight lead when live est_kW approaches the V6 kick-on line
+EV_RAMP_PULLDOWN_GAP_MPH = 10      # Hysteresis before pulling cluster cap down
+EV_RAMP_STEP_HYST_MPH = 2          # Avoid 1 mph cluster chatter while climbing
+EV_RAMP_FLOOR_MPH = 25             # Never hold below the 25 mph local-road SET floor
+EV_POWER_SOFT_KW = 52.0            # Begin easing lead above ~52 kW wheel (~75% of dash EV bar)
+EV_POWER_HARD_KW = 60.0            # Hold tight above ~60 kW wheel (Pacifica V6 kicks on ~70-74 kW)
+EV_LEAD_ATTACK_TAU_S = 0.25        # Fast lead tightening when kW climbs toward V6 line
+EV_LEAD_RELEASE_TAU_S = 2.0        # Smooth slow lead release when kW drops (prevents sawtooth chatter)
+PACIFICA_MASS_KG = 2350.0
+ENGAGE_SETTLE_S = 0.25             # Wait for plannerd vTarget to settle (avoids 90 mph boot-placeholder flash)
 PAC_MIN_ACC_MPH = 20
 
 # --- 2. Lead-Vanished Anti-Surge ---
@@ -101,6 +108,7 @@ BLINKER_COOLDOWN_S = 4.0
 class AccAssistOutput:
   cluster_speed_cap_mph: int | None = None
   popup_target_mph: int | None = None
+  ev_power_kw: float = 0.0
   cancel_acc: bool = False
   soft_chime: bool = False
   reason: str = ""
@@ -114,6 +122,8 @@ class PacificaAccAssist:
     self.ev_ramp_mode: str = read_ev_ramp_mode(self._mode_path)
     # Feature 1 state
     self._ev_ramp_cap_mph: int | None = None
+    self._ev_power_kw_filt: float = 0.0
+    self._ev_power_trim_mph: float = 0.0
     self._enabled_s: float = 0.0
     # Feature 2 state
     self._holding_lead_s: float = 0.0
@@ -131,6 +141,8 @@ class PacificaAccAssist:
 
   def reset(self) -> None:
     self._ev_ramp_cap_mph = None
+    self._ev_power_kw_filt = 0.0
+    self._ev_power_trim_mph = 0.0
     self._enabled_s = 0.0
     self._holding_lead_s = 0.0
     self._prev_lead_present = False
@@ -158,6 +170,13 @@ class PacificaAccAssist:
       float(model_x[32]),
     )
 
+  @staticmethod
+  def estimate_ev_power_kw(v_ego: float, a_ego: float) -> float:
+    """Estimate live wheel propulsion power (kW) for a 2023 Pacifica Hybrid (~2350 kg)."""
+    v = max(0.0, v_ego)
+    a = max(0.0, a_ego)
+    return (PACIFICA_MASS_KG * a * v + 220.0 * v + 0.42 * (v ** 3)) / 1000.0
+
   def update_step(
     self,
     *,
@@ -177,6 +196,7 @@ class PacificaAccAssist:
     model_v_x: list[float] | tuple[float, ...] | None,
     model_x: list[float] | tuple[float, ...] | None,
     user_speed_button: bool = False,
+    a_ego: float = 0.0,
   ) -> AccAssistOutput:
     self._mode_poll_frames += 1
     if self._mode_poll_frames >= int(1.0 / self.dt):
@@ -312,25 +332,53 @@ class PacificaAccAssist:
         self._anti_surge_cap_mph = None
 
     # ------------------------------------------------------------------
-    # Feature 1: Simple Always-On EV Smooth Ramp (tracks vEgo + 6 mph)
+    # Feature 1: Power-Aware EV Smooth Ramp (brisk low-speed, caps before V6 kW line)
     # ------------------------------------------------------------------
+    raw_kw = self.estimate_ev_power_kw(v_ego, a_ego)
+    alpha = min(1.0, self.dt / 0.25)  # ~0.25 s smooth low-pass filter
+    self._ev_power_kw_filt = (1.0 - alpha) * self._ev_power_kw_filt + alpha * raw_kw
+
     ev_cap: int | None = None
     if self.ev_ramp_mode == EV_RAMP_MODE_ON and self._enabled_s >= ENGAGE_SETTLE_S and v_target_mph > EV_RAMP_FLOOR_MPH:
-      desired_cap = max(EV_RAMP_FLOOR_MPH, int(math.ceil(v_ego_mph + EV_RAMP_LEAD_MPH)))
-      if desired_cap >= v_target_mph:
+      # Speed-aware base lead: +12 mph below 30 mph, linearly tapering to +6 mph by 45+ mph
+      t_spd = min(1.0, max(0.0, (v_ego_mph - 30.0) / 15.0))
+      base_lead = EV_RAMP_LOW_SPEED_LEAD_MPH - t_spd * (EV_RAMP_LOW_SPEED_LEAD_MPH - EV_RAMP_HIGH_SPEED_LEAD_MPH)
+      # Live EV power feedback: trim lead fast when est_kW nears ~70 kW V6 line, release slowly (zero sawtooth)
+      if self._ev_power_kw_filt > EV_POWER_SOFT_KW:
+        t_kw = min(1.0, (self._ev_power_kw_filt - EV_POWER_SOFT_KW) / (EV_POWER_HARD_KW - EV_POWER_SOFT_KW))
+        target_trim = t_kw * max(0.0, base_lead - EV_RAMP_POWER_TIGHT_LEAD_MPH)
+      else:
+        target_trim = 0.0
+
+      tau = EV_LEAD_ATTACK_TAU_S if target_trim > self._ev_power_trim_mph else EV_LEAD_RELEASE_TAU_S
+      beta = min(1.0, self.dt / tau)
+      self._ev_power_trim_mph = (1.0 - beta) * self._ev_power_trim_mph + beta * target_trim
+      eff_lead = max(float(EV_RAMP_POWER_TIGHT_LEAD_MPH), base_lead - self._ev_power_trim_mph)
+
+      desired_cap = max(EV_RAMP_FLOOR_MPH, int(math.ceil(v_ego_mph + eff_lead)))
+      if desired_cap >= v_target_mph and self._ev_power_kw_filt < EV_POWER_SOFT_KW:
         self._ev_ramp_cap_mph = None
       elif self._ev_ramp_cap_mph is None:
-        if (v_target_mph - v_ego_mph) > EV_RAMP_PULLDOWN_GAP_MPH or (v_cluster_mph - v_ego_mph) > EV_RAMP_PULLDOWN_GAP_MPH:
+        if (
+          self._ev_power_kw_filt >= EV_POWER_SOFT_KW
+          or (v_target_mph - v_ego_mph) > max(EV_RAMP_PULLDOWN_GAP_MPH, eff_lead + 2.0)
+          or (v_cluster_mph - v_ego_mph) > max(EV_RAMP_PULLDOWN_GAP_MPH, eff_lead + 2.0)
+        ):
           self._ev_ramp_cap_mph = min(v_target_mph, desired_cap)
       else:
-        if desired_cap >= self._ev_ramp_cap_mph + EV_RAMP_STEP_HYST_MPH:
+        if self._ev_power_kw_filt >= EV_POWER_HARD_KW:
+          # Near V6 threshold: pull cap down to tight lead (+3 mph) so ACC eases throttle (never below v_ego+2 so it won't brake)
+          hard_cap = max(int(math.ceil(v_ego_mph + 2.0)), min(self._ev_ramp_cap_mph, desired_cap))
+          self._ev_ramp_cap_mph = min(v_target_mph, hard_cap)
+        elif desired_cap >= self._ev_ramp_cap_mph + EV_RAMP_STEP_HYST_MPH and self._ev_power_kw_filt < EV_POWER_SOFT_KW:
           self._ev_ramp_cap_mph = min(v_target_mph, desired_cap)
-        elif self._ev_ramp_cap_mph > int(math.ceil(v_ego_mph + EV_RAMP_PULLDOWN_GAP_MPH)):
+        elif self._ev_ramp_cap_mph > int(math.ceil(v_ego_mph + max(EV_RAMP_PULLDOWN_GAP_MPH, eff_lead + 4.0))):
           self._ev_ramp_cap_mph = min(v_target_mph, desired_cap)
         self._ev_ramp_cap_mph = min(self._ev_ramp_cap_mph, v_target_mph)
       ev_cap = self._ev_ramp_cap_mph
     else:
       self._ev_ramp_cap_mph = None
+      self._ev_power_trim_mph = 0.0
 
     # Combine caps (Anti-Surge takes priority if stricter than EV Ramp)
     caps = [c for c in (ev_cap, self._anti_surge_cap_mph) if c is not None]
@@ -346,6 +394,7 @@ class PacificaAccAssist:
     return AccAssistOutput(
       cluster_speed_cap_mph=final_cap,
       popup_target_mph=popup_target,
+      ev_power_kw=round(self._ev_power_kw_filt, 1),
       cancel_acc=False,
       soft_chime=False,
       reason=reason,

@@ -934,18 +934,27 @@ def test_pacifica_acc_assist(env):
     assert r_25.cluster_speed_cap_mph is None and not r_25.cancel_acc
     r_45 = a.update_step(**base_kw(v_ego=41.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=41))
     assert r_45.cluster_speed_cap_mph is None
-    # Behind a 15 mph lead with target 55 mph -> ramps smoothly at 25 mph floor (prevents V6 kick-on when lead pulls away!)
+    # Behind a 15 mph lead with target 55 mph -> brisk low-speed lead (+12 mph -> 27 mph)
     r_lead = a.update_step(**base_kw(v_ego=15.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55, lead_present=True, lead_drel=18.0))
-    assert r_lead.cluster_speed_cap_mph == 25 and r_lead.popup_target_mph == 55 and r_lead.reason == "ev_ramp", f"Got {r_lead}"
-    # Manual + taps at 25 mph -> 55 mph ramp smoothly (+6 mph ahead: 31 -> 41 -> clears at 50+)
+    assert r_lead.cluster_speed_cap_mph == 27 and r_lead.popup_target_mph == 55 and r_lead.reason == "ev_ramp", f"Got {r_lead}"
+    # Manual + taps at 25 mph -> 55 mph: brisk low-speed pull (+12 mph -> 37 mph), tapering to +6 at 45+ mph
     a_tap = mod.PacificaAccAssist(dt=0.01, mode_path=mp)
     for _ in range(26):
       a_tap.update_step(**base_kw(v_ego=25.0 * MPH_TO_MS, v_target_mph=25, v_cluster_mph=25))
     r_tap = a_tap.update_step(**base_kw(v_ego=25.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=31, user_speed_button=True))
-    assert r_tap.cluster_speed_cap_mph == 31 and r_tap.popup_target_mph == 55 and r_tap.reason == "ev_ramp", f"Got {r_tap}"
-    r_mid = a_tap.update_step(**base_kw(v_ego=35.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=35))
-    assert r_mid.cluster_speed_cap_mph == 41 and r_mid.popup_target_mph == 55
-    r_top = a_tap.update_step(**base_kw(v_ego=50.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=50))
+    assert r_tap.cluster_speed_cap_mph == 37 and r_tap.popup_target_mph == 55 and r_tap.reason == "ev_ramp", f"Got {r_tap}"
+    # At 38 mph pulling hard (+1.55 m/s^2 -> ~68 kW, near V6 line!) -> power guard tightens lead fast down to ~+3 mph (41-42 mph)!
+    for _ in range(120):
+      r_kw = a_tap.update_step(**base_kw(v_ego=38.0 * MPH_TO_MS, a_ego=1.55, v_target_mph=55, v_cluster_mph=48))
+    assert r_kw.ev_power_kw >= 60.0 and r_kw.cluster_speed_cap_mph in (41, 42), f"Expected tight 41-42 mph cap at >=60 kW, got {r_kw}"
+    # Smooth release check (no sawtooth snap!): 0.3s after kW eases to ~40 kW, cap must NOT jump immediately to 47 mph
+    cap_before_ease = r_kw.cluster_speed_cap_mph
+    for _ in range(30):
+      r_ease = a_tap.update_step(**base_kw(v_ego=38.0 * MPH_TO_MS, a_ego=0.85, v_target_mph=55, v_cluster_mph=cap_before_ease))
+    assert r_ease.cluster_speed_cap_mph is not None and r_ease.cluster_speed_cap_mph <= cap_before_ease + 2, f"Cap jumped too fast on ease: {r_ease}"
+    # Once cruising gently at 50 mph -> clears cap cleanly
+    for _ in range(250):
+      r_top = a_tap.update_step(**base_kw(v_ego=50.0 * MPH_TO_MS, a_ego=0.2, v_target_mph=55, v_cluster_mph=50))
     assert r_top.cluster_speed_cap_mph is None and r_top.popup_target_mph is None
 
     # Toggle to "off" mode -> EV ramp disabled completely

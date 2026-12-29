@@ -37,7 +37,7 @@ class DrivingLayoutMici(NavScroller):
       "ev ramp mode",
       list(EV_RAMP_MODES),
       select_callback=write_ev_ramp_mode,
-      description="On: Always ramp ACC gently (+6 mph ahead of actual speed) to stay in electric mode, with a silent target popup.\n"
+      description="On: Power-aware EV ramp (+12 mph brisk below 30 mph, tightening down to +3 mph near 52-60 kW to stay below V6 kick-on) with live kW target popup.\n"
                   "Off: Disable EV ramp while keeping +5/-1, anti-surge, red-light, and blinker coast.",
     )
     self._ev_ramp_toggle.set_value(read_ev_ramp_mode())

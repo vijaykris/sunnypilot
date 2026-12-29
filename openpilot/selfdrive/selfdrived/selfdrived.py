@@ -190,6 +190,7 @@ class SelfdriveD:
     self.icbm = IntelligentCruiseButtonManagement(self.CP, self.CP_SP)
     self.pacifica_acc_assist = PacificaAccAssist()
     self._ev_ramp_popup_target_mph: int | None = None
+    self._ev_ramp_power_kw: float = 0.0
 
     self.car_events_sp = CarSpecificEventsSP(self.CP, self.CP_SP)
 
@@ -627,6 +628,7 @@ class SelfdriveD:
         model_v_x=model_v2.velocity.x if model_v2 is not None else None,
         model_x=model_v2.position.x if model_v2 is not None else None,
         user_speed_button=user_speed_btn,
+        a_ego=CS.aEgo,
       )
       if acc_assist.cancel_acc:
         self.events.add(EventName.buttonCancel)
@@ -634,6 +636,7 @@ class SelfdriveD:
           self.events_sp.add(EventNameSP.e2eChime)
       speed_cap_mph = acc_assist.cluster_speed_cap_mph
       self._ev_ramp_popup_target_mph = acc_assist.popup_target_mph
+      self._ev_ramp_power_kw = acc_assist.ev_power_kw
 
     self.icbm.run(CS, self.sm['carControl'], self.sm['longitudinalPlanSP'], self.is_metric, speed_cap_mph=speed_cap_mph)
 
@@ -700,7 +703,7 @@ class SelfdriveD:
     if self._ev_ramp_popup_target_mph is not None:
       ev_alert = Alert(
         f"Target: {self._ev_ramp_popup_target_mph} mph",
-        "EV Ramp",
+        f"EV Ramp · {int(round(self._ev_ramp_power_kw))} kW",
         AlertStatus.normal,
         AlertSize.small,
         AlertPriority.LOW,
