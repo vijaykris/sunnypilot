@@ -55,11 +55,27 @@ function samplePolylineYZ(pts, fwd) {
   return [Number(last[1] || 0), Number(last[2] || 0)];
 }
 
+function roundRectPath(ctx, x, y, w, h, r) {
+  if (typeof ctx.roundRect === 'function') {
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    return;
+  }
+  const rr = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
 function makeDemoArScene(tSec, demoBlinker) {
   const curve = Math.sin(tSec * 0.24) * 0.0022;
   const xs = [0, 4, 8, 12, 18, 25, 33, 42, 52, 64, 78, 95, 115];
   const path = xs.map(x => [x, +(curve * x * x).toFixed(2), 0.0]);
-  const mkLane = (off) => xs.map(x => [x, +(curve * x * x + off).toFixed(2), 0.0]);
+  const mkLane = (off) => xs.map(x => [x, +(curve * x * x + off).toFixed(2), 1.22]);
   const leadX = 28.0 + Math.sin(tSec * 0.65) * 3.0;
   return {
     v_ego_mph: 52.0,
@@ -279,8 +295,7 @@ export class ARView {
       const bh = bw * 0.62;
       // Soft dark car silhouette
       ctx.fillStyle = 'rgba(22, 28, 40, 0.92)';
-      ctx.beginPath();
-      ctx.roundRect(pBot[0] - bw / 2, pBot[1] - bh, bw, bh, Math.max(3, bw * 0.14));
+      roundRectPath(ctx, pBot[0] - bw / 2, pBot[1] - bh, bw, bh, Math.max(3, bw * 0.14));
       ctx.fill();
       // Twin glowing ruby taillights + asphalt reflection
       ctx.save();
@@ -311,6 +326,7 @@ export class ARView {
       const pL = proj(x, cy - halfW * wScale, cz + zGround);
       const pR = proj(x, cy + halfW * wScale, cz + zGround);
       if (pL && pR) {
+        if (left.length > 0 && pL[1] > left[left.length - 1][1] + 6) break;
         left.push(pL);
         right.push(pR);
       }
@@ -359,6 +375,25 @@ export class ARView {
     ctx.clearRect(0, 0, this.w, this.h);
     if (!hasLiveVideo && this.demoMode) {
       this._drawDemoBackdrop(ctx, proj, d, hM);
+    } else if (!hasLiveVideo && !this.demoMode) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.58)';
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+      ctx.lineWidth = 1;
+      const hint = 'Tap "Live Cam" for AR camera · or "Demo" to preview';
+      ctx.font = '600 13px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      const hw = Math.min(this.w - 32, ctx.measureText(hint).width + 28);
+      const hh = 34;
+      const hx = (this.w - hw) * 0.5;
+      const hy = this.h * 0.5 - hh * 0.5;
+      roundRectPath(ctx, hx, hy, hw, hh, 999);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.92)';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(hint, this.w * 0.5, this.h * 0.5 + 0.5);
+      ctx.restore();
     }
 
     const pathPts = (d.path && d.path.length >= 2) ? d.path : [[0, 0, 0], [30, 0, 0], [80, 0, 0]];
@@ -389,7 +424,7 @@ export class ARView {
       let started = false;
       for (let x = 4; x <= 95; x += 3) {
         const [ly, lz] = samplePolylineYZ(pts, x);
-        const p = proj(x, ly, lz + hM);
+        const p = proj(x, ly, lz);
         if (!p) continue;
         if (!started) { ctx.moveTo(p[0], p[1]); started = true; }
         else ctx.lineTo(p[0], p[1]);
@@ -509,8 +544,7 @@ export class ARView {
         ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
         ctx.strokeStyle = warn ? 'rgba(245, 158, 11, 0.92)' : 'rgba(96, 165, 250, 0.78)';
         ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.roundRect(px, py, pw, ph, 999);
+        roundRectPath(ctx, px, py, pw, ph, 999);
         ctx.fill();
         ctx.stroke();
         ctx.fillStyle = warn ? '#fef3c7' : '#f8fafc';

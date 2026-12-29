@@ -1461,10 +1461,77 @@ def test_pacifica_companion_and_personal_signs():
       _, v_g = _proj([20.0, 0.0, 1.22])
       assert v_g > 0.5, f"Ground point must project v > 0.5, got {v_g}"
 
-      js_ar = urllib.request.urlopen(base_rv + "/static/ar_view.js").read().decode("utf-8")
+      with urllib.request.urlopen(base_rv + "/static/ar_view.js") as resp_ar:
+        assert "no-store" in resp_ar.headers.get("Cache-Control", ""), "ar_view.js must be served no-store"
+        js_ar = resp_ar.read().decode("utf-8")
       assert "ARView" in js_ar
+      assert "proj(x, ly, lz)" in js_ar and "proj(x, ly, lz + hM)" not in js_ar, "AR lane lines must not add hM"
       assert "calib" in sc and len(sc["calib"]["road_uv"]) == 3 and len(sc["calib"]["wide_uv"]) == 3
       assert "setView('ar')" in comp.INDEX_HTML and "arCanvas" in comp.INDEX_HTML
+
+      # 7. Edge-case regression checks: tag sheet placement, rot_from_euler parity, lifecycle, pinch guard, SSE stop_event
+      assert comp.INDEX_HTML.index('id="rvTagSheet"') > comp.INDEX_HTML.index('id="arView"'), (
+        "rvTagSheet must live outside #realityView so Tag works in AR mode"
+      )
+      assert "pauseLiveUpdates" in comp.INDEX_HTML and "resumeLiveUpdates" in comp.INDEX_HTML
+      assert "_pinching" in js_rv, "reality_view.js must guard pointer drag with _pinching"
+
+      import math
+      test_rpy = [0.03, -0.05, 0.04]
+      r_comp = comp._rot_from_euler(*test_rpy)
+      try:
+        tx_mod = _load_module(
+          "pacifica_test_openpilot_transformations",
+          REPO_ROOT / "openpilot/common/transformations/transformations.py",
+        )
+        r_op = tx_mod.euler2rot_single(test_rpy)
+        for i in range(3):
+          for j in range(3):
+            assert abs(r_comp[i][j] - float(r_op[i, j])) < 1e-6, f"rot mismatch at ({i},{j})"
+      except ModuleNotFoundError:
+        phi, theta, psi = test_rpy
+        cx, sx = math.cos(phi), math.sin(phi)
+        cy, sy = math.cos(theta), math.sin(theta)
+        cz, sz = math.cos(psi), math.sin(psi)
+        rx = [[1, 0, 0], [0, cx, -sx], [0, sx, cx]]
+        ry = [[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]]
+        rz = [[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]
+        r_op = comp._mat3_mul(comp._mat3_mul(rz, ry), rx)
+        for i in range(3):
+          for j in range(3):
+            assert abs(r_comp[i][j] - r_op[i][j]) < 1e-6, f"rot mismatch at ({i},{j})"
+
+      import time
+      stop_sse = threading.Event()
+      st_sse = comp.CompanionState(
+        sign_map_path=smap_e,
+        ev_ramp_path=ev_e,
+        hybrid_hud_path=hud_e,
+        stop_event=stop_sse,
+      )
+      srv_sse = ThreadingHTTPServer(("127.0.0.1", 0), comp.make_handler(st_sse))
+      port_sse = srv_sse.server_address[1]
+      t_sse = threading.Thread(target=srv_sse.serve_forever, daemon=True)
+      t_sse.start()
+      try:
+        sse_connected = threading.Event()
+        sse_done = threading.Event()
+        def _consume_sse():
+          with urllib.request.urlopen(f"http://127.0.0.1:{port_sse}/api/stream?mode=scene", timeout=3.0) as resp:
+            resp.readline()
+            sse_connected.set()
+            resp.read()
+          sse_done.set()
+        ct = threading.Thread(target=_consume_sse, daemon=True)
+        ct.start()
+        assert sse_connected.wait(1.0), "SSE stream did not connect"
+        t0_stop = time.monotonic()
+        stop_sse.set()
+        assert sse_done.wait(1.0), "SSE stream did not exit promptly on stop_event.set()"
+        assert (time.monotonic() - t0_stop) < 1.0
+      finally:
+        srv_sse.shutdown()
+        srv_sse.server_close()
     finally:
       srv_rv.shutdown()
       srv_rv.server_close()

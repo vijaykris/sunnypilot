@@ -862,54 +862,69 @@ export class RealityView {
 
   _bindCameraControls() {
     let px = 0, py = 0, pinchDist = 0;
+    this._pinching = false;
     const setUserOrbited = (val) => {
       if (this.userOrbited !== val) {
         this.userOrbited = val;
         if (this.onCameraStateChange) this.onCameraStateChange(val);
       }
     };
-    const onDown = (e) => {
-      if (e.touches && e.touches.length === 2) {
-        pinchDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-        return;
-      }
-      const pt = e.touches ? e.touches[0] : e;
+    const onPointerDown = (e) => {
+      if (this._pinching) return;
       this.isDragging = true;
-      px = pt.clientX; py = pt.clientY;
+      px = e.clientX; py = e.clientY;
       this.lastInteractTs = performance.now();
     };
-    const onMove = (e) => {
-      if (e.touches && e.touches.length === 2) {
-        const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-        if (pinchDist > 10) {
-          this.orbitZoom = clamp(this.orbitZoom * (pinchDist / d), 0.58, 1.85);
-          this.lastInteractTs = performance.now();
-          setUserOrbited(true);
-        }
-        pinchDist = d;
-        return;
-      }
-      if (!this.isDragging) return;
-      const pt = e.touches ? e.touches[0] : e;
-      this.orbitYaw = clamp(this.orbitYaw - (pt.clientX - px) * 0.0065, -1.25, 1.25);
-      this.orbitPitch = clamp(this.orbitPitch + (pt.clientY - py) * 0.0045, -0.22, 0.72);
-      px = pt.clientX; py = pt.clientY;
+    const onPointerMove = (e) => {
+      if (this._pinching || !this.isDragging) return;
+      this.orbitYaw = clamp(this.orbitYaw - (e.clientX - px) * 0.0065, -1.25, 1.25);
+      this.orbitPitch = clamp(this.orbitPitch + (e.clientY - py) * 0.0045, -0.22, 0.72);
+      px = e.clientX; py = e.clientY;
       this.lastInteractTs = performance.now();
       setUserOrbited(true);
     };
-    const onUp = () => { this.isDragging = false; pinchDist = 0; };
+    const onPointerUp = () => {
+      this.isDragging = false;
+    };
+    const onTouchStart = (e) => {
+      if (e.touches && e.touches.length === 2) {
+        this._pinching = true;
+        this.isDragging = false;
+        pinchDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      }
+    };
+    const onTouchMove = (e) => {
+      if (!e.touches || e.touches.length !== 2) return;
+      this._pinching = true;
+      this.isDragging = false;
+      const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      if (pinchDist > 10) {
+        this.orbitZoom = clamp(this.orbitZoom * (pinchDist / d), 0.58, 1.85);
+        this.lastInteractTs = performance.now();
+        setUserOrbited(true);
+      }
+      pinchDist = d;
+    };
+    const onTouchEnd = (e) => {
+      if (!e.touches || e.touches.length < 2) {
+        this._pinching = false;
+        pinchDist = 0;
+      }
+    };
     const onWheel = (e) => {
       e.preventDefault();
       this.orbitZoom = clamp(this.orbitZoom + e.deltaY * 0.001, 0.58, 1.85);
       this.lastInteractTs = performance.now();
       setUserOrbited(true);
     };
-    this.canvas.addEventListener('pointerdown', onDown);
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    this.canvas.addEventListener('touchstart', onDown, { passive: true });
-    this.canvas.addEventListener('touchmove', onMove, { passive: true });
-    this.canvas.addEventListener('touchend', onUp, { passive: true });
+    this.canvas.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    this.canvas.addEventListener('touchstart', onTouchStart, { passive: true });
+    this.canvas.addEventListener('touchmove', onTouchMove, { passive: true });
+    this.canvas.addEventListener('touchend', onTouchEnd, { passive: true });
+    this.canvas.addEventListener('touchcancel', onTouchEnd, { passive: true });
     this.canvas.addEventListener('wheel', onWheel, { passive: false });
     this._setUserOrbited = setUserOrbited;
   }
@@ -986,6 +1001,7 @@ export class RealityView {
   stop() {
     this.running = false;
     if (this.rafId) { cancelAnimationFrame(this.rafId); this.rafId = 0; }
+    if (this.leadTagEl) this.leadTagEl.style.display = 'none';
   }
 
   _updateTrafficSlot(slot, targetX, targetZ, yawRad, dt, isPrimaryLead, braking, visible) {

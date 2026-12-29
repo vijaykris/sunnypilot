@@ -489,14 +489,6 @@ body.view-ar #arView { display:block; }
       <button onclick="togglePip(false)">&times;</button>
     </div>
   </div>
-
-  <div id="rvTagSheet" class="rv-tag-sheet">
-    <div class="row" style="margin-bottom:8px">
-      <span style="font-size:11px;font-weight:800;letter-spacing:.08em;color:#94a3b8;text-transform:uppercase">Tag Speed Limit</span>
-      <button class="rv-chip" style="padding:3px 9px" onclick="toggleTagSheet(false)">Close</button>
-    </div>
-    <div class="grid-speeds" id="rvSpdGrid"></div>
-  </div>
 </div>
 
 <!-- ==================== AR REALITY MODE (VIDEO + OVERLAY) ==================== -->
@@ -552,6 +544,14 @@ body.view-ar #arView { display:block; }
   </div>
 </div>
 
+<div id="rvTagSheet" class="rv-tag-sheet">
+  <div class="row" style="margin-bottom:8px">
+    <span style="font-size:11px;font-weight:800;letter-spacing:.08em;color:#94a3b8;text-transform:uppercase">Tag Speed Limit</span>
+    <button class="rv-chip" style="padding:3px 9px" onclick="toggleTagSheet(false)">Close</button>
+  </div>
+  <div class="grid-speeds" id="rvSpdGrid"></div>
+</div>
+
 <div id="toast" class="toast"></div>
 
 <script>
@@ -572,6 +572,7 @@ let arInstance = null;
 let arLoading = false;
 let pollTimer = null;
 let sseSource = null;
+let sseRetryTimer = null;
 
 function resolveTheme(pref) {
   if (pref === 'light' || pref === 'dark') return pref;
@@ -699,6 +700,9 @@ function setView(v) {
   applyThemeUI();
   if (isReal) {
     if (arInstance) arInstance.stop();
+    if (pc && !document.getElementById('rvPip').classList.contains('open')) {
+      stopStream();
+    }
     ensureRealityView().then(() => {
       if (rvInstance) { rvInstance.resize(); rvInstance.start(); }
     });
@@ -852,9 +856,29 @@ async function pollOnce() {
   }
 }
 
+function pauseLiveUpdates() {
+  if (sseSource) { sseSource.close(); sseSource = null; }
+  clearInterval(pollTimer); pollTimer = null;
+  clearTimeout(sseRetryTimer); sseRetryTimer = null;
+  if (rvInstance) rvInstance.stop();
+  if (arInstance) arInstance.stop();
+}
+
+function resumeLiveUpdates() {
+  restartPoller();
+  if (currentView === 'reality' && rvInstance) {
+    rvInstance.resize();
+    rvInstance.start();
+  } else if (currentView === 'ar' && arInstance) {
+    arInstance.resize();
+    arInstance.start();
+  }
+}
+
 function restartPoller() {
   if (sseSource) { sseSource.close(); sseSource = null; }
   clearInterval(pollTimer); pollTimer = null;
+  clearTimeout(sseRetryTimer); sseRetryTimer = null;
   const mode = (currentView === 'reality' || currentView === 'ar') ? 'scene' : 'live';
   pollOnce();
   if (typeof EventSource !== 'undefined' && qs.get('poll') !== '1') {
@@ -866,6 +890,12 @@ function restartPoller() {
       sseSource.onerror = () => {
         if (sseSource) { sseSource.close(); sseSource = null; }
         if (!pollTimer) pollTimer = setInterval(pollOnce, mode === 'scene' ? 140 : 500);
+        if (!document.hidden && !sseRetryTimer) {
+          sseRetryTimer = setTimeout(() => {
+            sseRetryTimer = null;
+            if (!document.hidden && !sseSource) restartPoller();
+          }, 10000);
+        }
       };
       return;
     } catch (e) {}
@@ -1040,15 +1070,27 @@ function stopStreamBeacon() {
   if (pipVid) pipVid.srcObject = null;
   const arVid = document.getElementById('arVideo');
   if (arVid) arVid.srcObject = null;
+  document.getElementById('arLiveBtn').classList.remove('on');
+  document.getElementById('arLiveBtn').textContent = 'Live Cam';
+  document.getElementById('rvPip').classList.remove('open');
+  document.getElementById('rvCamBtn').classList.remove('on');
   const btn = document.getElementById('camToggle');
   btn.textContent = 'Start';
   btn.className = 'btn';
   try { navigator.sendBeacon('/api/webrtc/stop', '{}'); } catch (e) {}
 }
 
-window.addEventListener('pagehide', stopStreamBeacon);
+window.addEventListener('pagehide', () => {
+  stopStreamBeacon();
+  pauseLiveUpdates();
+});
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') stopStreamBeacon();
+  if (document.visibilityState === 'hidden') {
+    stopStreamBeacon();
+    pauseLiveUpdates();
+  } else {
+    resumeLiveUpdates();
+  }
 });
 
 setView(currentView);
@@ -1072,12 +1114,14 @@ class CompanionState:
     webrtc_start_fn: Callable[[str, str], dict[str, Any]] | None = None,
     webrtc_stop_fn: Callable[[], None] | None = None,
     bookmark_fn: Callable[[dict[str, Any]], None] | None = None,
+    stop_event: threading.Event | None = None,
   ) -> None:
     self.sign_map_path = sign_map_path
     self.clips_path = clips_path
     self.ev_ramp_path = ev_ramp_path
     self.hybrid_hud_path = hybrid_hud_path
     self.hybrid_shm_path = hybrid_shm_path
+    self.stop_event = stop_event if stop_event is not None else threading.Event()
     self._telemetry_fn = telemetry_fn
     self._webrtc_start_fn = webrtc_start_fn
     self._webrtc_stop_fn = webrtc_stop_fn
@@ -1353,7 +1397,7 @@ def make_handler(state: CompanionState):
         self.end_headers()
         sent = 0
         try:
-          while True:
+          while not state.stop_event.is_set():
             payload = state.get_scene() if is_scene else state.get_live()
             chunk = f"data: {json.dumps(payload)}\n\n".encode("utf-8")
             self.wfile.write(chunk)
@@ -1361,7 +1405,8 @@ def make_handler(state: CompanionState):
             sent += 1
             if max_events > 0 and sent >= max_events:
               break
-            time.sleep(interval_s)
+            if state.stop_event.wait(interval_s):
+              break
         except (BrokenPipeError, ConnectionResetError, OSError):
           pass
       elif path == "/api/signs":
@@ -1387,7 +1432,7 @@ def make_handler(state: CompanionState):
           ".json": "application/json; charset=utf-8",
         }
         ctype = ext_types.get(target.suffix.lower(), "application/octet-stream")
-        cache_hdr = "no-store" if rel == "reality_view.js" else "public, max-age=86400"
+        cache_hdr = "no-store" if rel in ("reality_view.js", "ar_view.js") else "public, max-age=86400"
         if target.is_file():
           self._send_bytes(200, target.read_bytes(), ctype, cache=cache_hdr)
           return
@@ -1520,6 +1565,7 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
     "wide_f": DEFAULT_WIDE_FOCAL, "wide_w": DEFAULT_CAM_WIDTH, "wide_h": DEFAULT_CAM_HEIGHT,
     "resolved": False,
   }
+  calib_seen_once = False
   while not stop_event.is_set():
     mode, sleep_s = state.desired_poll_mode()
     if mode == "idle":
@@ -1647,6 +1693,7 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
       except Exception:
         pass
 
+      calib_dirty = False
       try:
         if not cam_specs["resolved"] and sm.recv_frame["deviceState"] > 0 and sm.recv_frame["narrowRoadCameraState"] > 0:
           from openpilot.common.transformations.camera import DEVICE_CAMERAS
@@ -1658,11 +1705,14 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
           cam_specs["wide_w"] = int(dc.wide_road.width)
           cam_specs["wide_h"] = int(dc.wide_road.height)
           cam_specs["resolved"] = True
+          calib_dirty = True
       except Exception:
         pass
 
       try:
-        if sm.recv_frame["extrinsicsCalibration"] > 0:
+        if sm.recv_frame["extrinsicsCalibration"] > 0 and (
+          calib_dirty or not calib_seen_once or sm.updated["extrinsicsCalibration"]
+        ):
           cal = sm["extrinsicsCalibration"]
           if len(cal.rpyCalib) == 3:
             rpy = [float(cal.rpyCalib[0]), float(cal.rpyCalib[1]), float(cal.rpyCalib[2])]
@@ -1673,6 +1723,7 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
               "road_uv": _compute_camera_uv_matrix(rpy, cam_specs["road_f"], cam_specs["road_w"], cam_specs["road_h"]),
               "wide_uv": _compute_camera_uv_matrix(rpy, cam_specs["wide_f"], cam_specs["wide_w"], cam_specs["wide_h"], extra_rpy=wide_e),
             }
+            calib_seen_once = True
       except Exception:
         pass
 
@@ -1710,8 +1761,8 @@ def _demo_poller(state: CompanionState, stop_event: threading.Event) -> None:
     curve = math.sin(t * 0.24) * 0.0032
     xs = [0, 3, 7, 12, 18, 25, 33, 42, 52, 64, 78, 92, 108, 125]
     path = [[x, round(curve * x * x, 2), 0.0] for x in xs]
-    lanes = [{"prob": 0.94, "pts": [[x, round(curve * x * x + off, 2), 0.0] for x in xs]} for off in (-5.45, -1.82, 1.82, 5.45)]
-    edges = [{"std": 0.2, "pts": [[x, round(curve * x * x + off, 2), 0.0] for x in xs]} for off in (-6.2, 6.2)]
+    lanes = [{"prob": 0.94, "pts": [[x, round(curve * x * x + off, 2), DEFAULT_CAM_HEIGHT_M] for x in xs]} for off in (-5.45, -1.82, 1.82, 5.45)]
+    edges = [{"std": 0.2, "pts": [[x, round(curve * x * x + off, 2), DEFAULT_CAM_HEIGHT_M] for x in xs]} for off in (-6.2, 6.2)]
     v_mph = round(52.0 + math.sin(t * 0.55) * 4.5, 1)
     hv_kw = round(26.0 + math.sin(t * 0.65) * 19.0, 1)
     lx = round(24.5 + math.sin(t * 0.7) * 3.0, 2)
@@ -1742,6 +1793,7 @@ def main() -> None:
   parser.add_argument("--demo", action="store_true", help="Serve demo telemetry without cereal/comma hardware")
   args = parser.parse_args()
 
+  stop_event = threading.Event()
   import tempfile
   if args.demo:
     td = tempfile.TemporaryDirectory()
@@ -1750,13 +1802,13 @@ def main() -> None:
       sign_map_path=td_p / "sign_map.json",
       ev_ramp_path=td_p / "ev_ramp",
       hybrid_hud_path=td_p / "hybrid_hud",
+      stop_event=stop_event,
     )
     poller = _demo_poller
   else:
-    state = CompanionState()
+    state = CompanionState(stop_event=stop_event)
     poller = _telemetry_poller
 
-  stop_event = threading.Event()
   t = threading.Thread(target=poller, args=(state, stop_event), name="pacifica-companion-sm", daemon=True)
   t.start()
   host = "127.0.0.1" if args.demo else "0.0.0.0"
