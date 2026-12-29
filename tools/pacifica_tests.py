@@ -1684,6 +1684,22 @@ def test_pacifica_companion_and_personal_signs():
       pkt = struct.pack("<BI", 0, 42) + _tlv(0, "com.apple.Maps") + _tlv(1, "Maps") + _tlv(3, "In 0.2 mi, turn right onto Shore Dr")
       dec = ancs.parse_ancs_data_source_packet(pkt)
       assert dec and dec["uid"] == 42 and dec["app_id"] == "com.apple.Maps" and "Shore Dr" in dec["message"]
+
+      # 12. Production hardening: SIGTERM, _FILE_IO_LOCK, socket timeout, lsGet/lsSet, 64KB POST cap, WebGL context recovery
+      for h_tok in ("signal.SIGTERM", "_FILE_IO_LOCK", "settimeout(15.0)", "lsGet", "lsSet", "MAX_JSON_BODY_BYTES"):
+        assert h_tok in comp_src, f"pacifica_companion.py missing hardening token {h_tok}"
+      assert "webglcontextlost" in js_rv and "webglcontextrestored" in js_rv
+      try:
+        req_big = urllib.request.Request(
+          base_rv + "/api/signs",
+          data=b'{"x":"' + (b"a" * 70000) + b'"}',
+          headers={"Content-Type": "application/json"},
+          method="POST",
+        )
+        urllib.request.urlopen(req_big)
+        raise AssertionError("Oversized POST (>64KB) must return HTTP 400")
+      except urllib.error.HTTPError as e:
+        assert e.code == 400, f"Expected 400 for oversized POST, got {e.code}"
     finally:
       srv_rv.shutdown()
       srv_rv.server_close()

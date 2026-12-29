@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import signal
 import threading
 import time
 import uuid
@@ -54,6 +55,8 @@ DEFAULT_CAM_HEIGHT = 1208
 DEFAULT_ROAD_FOCAL = 2648.0
 DEFAULT_WIDE_FOCAL = 567.0
 DEFAULT_CAM_HEIGHT_M = 1.22
+MAX_JSON_BODY_BYTES = 65536
+_FILE_IO_LOCK = threading.Lock()
 
 
 def _mat3_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
@@ -287,10 +290,11 @@ def load_sign_map(path: Path = DEFAULT_SIGN_MAP_PATH) -> list[dict[str, Any]]:
 
 
 def _save_sign_map(rows: list[dict[str, Any]], path: Path = DEFAULT_SIGN_MAP_PATH) -> None:
-  path.parent.mkdir(parents=True, exist_ok=True)
-  tmp = path.with_suffix(".tmp")
-  tmp.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
-  tmp.replace(path)
+  with _FILE_IO_LOCK:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
 
 
 def upsert_sign(
@@ -905,10 +909,17 @@ body.view-split #arEtaPill.open { display:inline-flex; }
 <div id="toast" class="toast"></div>
 
 <script>
+function lsGet(k, fb = '') {
+  try { const v = localStorage.getItem(k); return v == null ? fb : v; } catch (e) { return fb; }
+}
+function lsSet(k, v) {
+  try { localStorage.setItem(k, v); } catch (e) {}
+}
+
 const SPEEDS = [25,30,35,40,45,50,55,60,65,70];
 const qs = new URLSearchParams(location.search);
-let currentView = qs.get('view') || localStorage.getItem('pacifica_view') || 'dashboard';
-let rvThemePref = qs.get('theme') || localStorage.getItem('pacifica_rv_theme_pref') || 'auto';
+let currentView = qs.get('view') || lsGet('pacifica_view', 'dashboard');
+let rvThemePref = qs.get('theme') || lsGet('pacifica_rv_theme_pref', 'auto');
 let rvTheme = 'dark';
 let rvDemo = qs.get('demo') === '1';
 let rvDemoBlinker = qs.get('blinker') || '';
@@ -919,7 +930,7 @@ let rvDemoCurveMph = Number(qs.get('curve') || 0);
 let live = {};
 let arCal = { yaw: 0, pitch: 0 };
 try {
-  const savedCal = JSON.parse(localStorage.getItem('pacifica_ar_cal') || '{}');
+  const savedCal = JSON.parse(lsGet('pacifica_ar_cal', '{}'));
   if (Number.isFinite(Number(savedCal.yaw))) arCal.yaw = Number(savedCal.yaw);
   if (Number.isFinite(Number(savedCal.pitch))) arCal.pitch = Number(savedCal.pitch);
 } catch (e) {}
@@ -927,7 +938,7 @@ let navEngine = null;
 let lastNavDestKey = '';
 let navState = null;
 let cam = 'road';
-let arCamMode = localStorage.getItem('pacifica_ar_cam_mode') || 'auto';
+let arCamMode = lsGet('pacifica_ar_cam_mode', 'auto');
 let pc = null;
 let pingTimer = null;
 let rvInstance = null;
@@ -937,7 +948,7 @@ let arLoading = false;
 let pollTimer = null;
 let sseSource = null;
 let sseRetryTimer = null;
-let soundEnabled = localStorage.getItem('pacifica_sound') === '1';
+let soundEnabled = lsGet('pacifica_sound', '0') === '1';
 let audioChimes = null;
 let aiEnabled = qs.get('ai') === '1';
 let visionAI = null;
@@ -976,7 +987,7 @@ function syncCalUI() {
 function applyArCal(yaw, pitch) {
   arCal.yaw = Math.max(-0.12, Math.min(0.12, Number(yaw || 0)));
   arCal.pitch = Math.max(-0.12, Math.min(0.12, Number(pitch || 0)));
-  localStorage.setItem('pacifica_ar_cal', JSON.stringify(arCal));
+  lsSet('pacifica_ar_cal', JSON.stringify(arCal));
   syncCalUI();
   if (arInstance) arInstance.setCalOffset(arCal.yaw, arCal.pitch);
 }
@@ -1228,7 +1239,7 @@ async function ensureAudioChimes() {
 
 async function toggleSound() {
   soundEnabled = !soundEnabled;
-  localStorage.setItem('pacifica_sound', soundEnabled ? '1' : '0');
+  lsSet('pacifica_sound', soundEnabled ? '1' : '0');
   updateSoundButtons();
   const ac = await ensureAudioChimes();
   if (ac) {
@@ -1325,7 +1336,7 @@ function updateArCamButtonLabel() {
 function cycleArCam() {
   const order = ['auto', 'road', 'wideRoad'];
   arCamMode = order[(order.indexOf(arCamMode) + 1) % order.length];
-  localStorage.setItem('pacifica_ar_cam_mode', arCamMode);
+  lsSet('pacifica_ar_cam_mode', arCamMode);
   if (arCamMode === 'road') setCam('road');
   else if (arCamMode === 'wideRoad') setCam('wideRoad');
   updateArCamButtonLabel();
@@ -1410,7 +1421,7 @@ function cycleTheme() {
   const order = ['auto', 'dark', 'light'];
   const idx = order.indexOf(rvThemePref);
   rvThemePref = order[(idx + 1) % order.length];
-  localStorage.setItem('pacifica_rv_theme_pref', rvThemePref);
+  lsSet('pacifica_rv_theme_pref', rvThemePref);
   applyThemeUI();
   toast(`Theme: ${rvThemePref} (${rvTheme})`);
 }
@@ -1485,7 +1496,7 @@ async function ensureARView() {
 
 function setView(v) {
   currentView = (v === 'reality' || v === 'ar' || v === 'split') ? v : 'dashboard';
-  localStorage.setItem('pacifica_view', currentView);
+  lsSet('pacifica_view', currentView);
   const isReal = currentView === 'reality';
   const isAr = currentView === 'ar';
   const isSplit = currentView === 'split';
@@ -2230,17 +2241,18 @@ class CompanionState:
       "note": str(note or "manual")[:80],
     }
     try:
-      rows: list[dict[str, Any]] = []
-      if self.clips_path.is_file():
-        loaded = json.loads(self.clips_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, list):
-          rows = [r for r in loaded if isinstance(r, dict)]
-      rows.append(entry)
-      rows = rows[-100:]
-      self.clips_path.parent.mkdir(parents=True, exist_ok=True)
-      tmp = self.clips_path.with_suffix(".tmp")
-      tmp.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
-      tmp.replace(self.clips_path)
+      with _FILE_IO_LOCK:
+        rows: list[dict[str, Any]] = []
+        if self.clips_path.is_file():
+          loaded = json.loads(self.clips_path.read_text(encoding="utf-8"))
+          if isinstance(loaded, list):
+            rows = [r for r in loaded if isinstance(r, dict)]
+        rows.append(entry)
+        rows = rows[-100:]
+        self.clips_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.clips_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self.clips_path)
     except Exception:
       pass
     if self._bookmark_fn is not None:
@@ -2402,6 +2414,13 @@ def make_handler(state: CompanionState):
   class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self) -> None:
+      try:
+        self.request.settimeout(15.0)
+      except Exception:
+        pass
+      super().setup()
+
     def _send_bytes(self, code: int, body: bytes, content_type: str, *, cache: str = "no-store", encoding: str | None = None) -> None:
       self.send_response(code)
       self.send_header("Content-Type", content_type)
@@ -2420,6 +2439,8 @@ def make_handler(state: CompanionState):
       length = int(self.headers.get("Content-Length", 0))
       if length <= 0:
         return {}
+      if length > MAX_JSON_BODY_BYTES:
+        raise ValueError("payload too large")
       return json.loads(self.rfile.read(length).decode("utf-8"))
 
     def do_GET(self) -> None:
@@ -2980,6 +3001,11 @@ def main() -> None:
     )
     poller = _demo_poller
   else:
+    try:
+      from openpilot.common.params import Params
+      Params().put_bool("IsLiveStreaming", False, block=False)
+    except Exception:
+      pass
     state = CompanionState(stop_event=stop_event)
     poller = _telemetry_poller
 
@@ -2987,6 +3013,16 @@ def main() -> None:
   t.start()
   host = "127.0.0.1" if args.demo else "0.0.0.0"
   server = CompanionHTTPServer((host, args.port), make_handler(state))
+
+  def _handle_sigterm(_signum: int, _frame: object) -> None:
+    stop_event.set()
+    threading.Thread(target=server.shutdown, daemon=True).start()
+
+  try:
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+  except Exception:
+    pass
+
   try:
     server.serve_forever()
   except KeyboardInterrupt:

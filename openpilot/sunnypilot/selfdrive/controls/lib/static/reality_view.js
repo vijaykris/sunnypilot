@@ -1062,6 +1062,16 @@ export class RealityView {
     this.applyTheme(this.themeName);
     this.resize();
     window.addEventListener('resize', () => this.resize());
+    this._wasRunningBeforeLoss = false;
+    this.canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      this._wasRunningBeforeLoss = this.running;
+      this.stop();
+    }, false);
+    this.canvas.addEventListener('webglcontextrestored', () => {
+      this.resize();
+      if (this._wasRunningBeforeLoss && !document.hidden) this.start();
+    }, false);
   }
 
   _makeBlindspotArc(side) {
