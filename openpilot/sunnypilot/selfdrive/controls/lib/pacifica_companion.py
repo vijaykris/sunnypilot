@@ -265,10 +265,11 @@ html, body { margin:0; padding:0; background:var(--bg); color:var(--txt); font-f
 body.view-reality { overflow:hidden; height:100dvh; width:100vw; background:#101318; }
 body.view-reality.rv-light { background:#eef1f6; }
 body.view-ar { overflow:hidden; height:100dvh; width:100vw; background:#070b18; }
+body.view-split { overflow:hidden; height:100dvh; width:100vw; background:#070b18; }
 
 /* View switcher pill */
 .seg { display:inline-flex; background:rgba(24,24,27,0.82); border:1px solid rgba(255,255,255,0.14); border-radius:999px; padding:3px; backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
-.seg button { border:none; background:transparent; color:#a1a1aa; font-size:12px; font-weight:700; padding:5px 12px; border-radius:999px; cursor:pointer; letter-spacing:.01em; }
+.seg button { border:none; background:transparent; color:#a1a1aa; font-size:12px; font-weight:700; padding:5px 10px; border-radius:999px; cursor:pointer; letter-spacing:.01em; }
 .seg button.active { background:#fff; color:#09090b; }
 body.rv-light .rv-hud .seg { background:rgba(255,255,255,0.78); border-color:rgba(15,23,42,0.12); }
 body.rv-light .rv-hud .seg button { color:#64748b; }
@@ -276,7 +277,7 @@ body.rv-light .rv-hud .seg button.active { background:#0f172a; color:#fff; }
 
 /* Dashboard View */
 #dashView { padding:calc(env(safe-area-inset-top) + 12px) 12px calc(env(safe-area-inset-bottom) + 20px); }
-body.view-reality #dashView, body.view-ar #dashView { display:none; }
+body.view-reality #dashView, body.view-ar #dashView, body.view-split #dashView { display:none; }
 .row { display:flex; align-items:center; justify-content:space-between; gap:10px; }
 .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px; margin-bottom:12px; }
 .title { font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--mut); font-weight:700; margin-bottom:8px; }
@@ -298,9 +299,24 @@ video { width:100%; border-radius:12px; background:#09090b; margin-top:10px; dis
 .sign-item { display:flex; align-items:center; justify-content:space-between; padding:8px 0; border-top:1px solid var(--line); font-size:13px; }
 .sign-item:first-child { border-top:none; padding-top:2px; }
 
-/* Reality View (Tesla FSD full-viewport) */
+/* Reality View (Tesla FSD full-viewport) & Split Stage */
+#splitStage { display:none; position:fixed; inset:0; width:100vw; height:100dvh; overflow:hidden; }
+body.view-reality #splitStage, body.view-ar #splitStage { display:block; }
+body.view-split #splitStage { display:flex; flex-direction:column; }
+@media (min-aspect-ratio: 1/1) {
+  body.view-split #splitStage { flex-direction:row; }
+}
 #realityView { display:none; position:fixed; inset:0; width:100vw; height:100dvh; overflow:hidden; touch-action:none; }
 body.view-reality #realityView { display:block; }
+body.view-split #realityView { display:block; position:relative; inset:auto; width:100%; height:52%; border-bottom:1px solid rgba(148,163,184,0.28); }
+@media (min-aspect-ratio: 1/1) {
+  body.view-split #realityView { width:46%; height:100%; border-bottom:none; border-right:1px solid rgba(148,163,184,0.28); }
+}
+body.view-split #realityView .rv-hud, body.view-split #arView .rv-hud { position:absolute; }
+body.view-split #arView .rv-spd-block, body.view-split #arView .rv-right { visibility:hidden; pointer-events:none; }
+body.view-split #rvBanner { display:none !important; }
+body.view-split #arBanner { position:absolute; top:12px; left:50%; }
+body.view-split #realityView #rvTripBtn, body.view-split #realityView #rvSoundBtn, body.view-split #realityView #rvAiBtn, body.view-split #realityView #rvTagBtn, body.view-split #realityView #rvClipBtn, body.view-split #realityView #rvDemoBtn { display:none; }
 #rvCanvas { width:100%; height:100%; display:block; touch-action:none; }
 .rv-hud { position:fixed; inset:0; pointer-events:none; display:flex; flex-direction:column; justify-content:space-between; padding:calc(env(safe-area-inset-top) + 12px) calc(env(safe-area-inset-right) + 16px) calc(env(safe-area-inset-bottom) + 12px) calc(env(safe-area-inset-left) + 16px); }
 .rv-top { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
@@ -378,8 +394,29 @@ body.rv-light .rv-lead-tag.warn { border-color:rgba(217,119,6,0.9); color:#92400
 /* AR Reality Mode (live webrtcd video + exact openpilot projection overlay) */
 #arView { display:none; position:fixed; inset:0; width:100vw; height:100dvh; overflow:hidden; background:#070b18; }
 body.view-ar #arView { display:block; }
+body.view-split #arView { display:block; position:relative; inset:auto; width:100%; height:48%; }
+@media (min-aspect-ratio: 1/1) {
+  body.view-split #arView { width:54%; height:100%; }
+}
 #arVideo { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; margin:0; display:block; background:#070b18; }
 #arCanvas { position:absolute; inset:0; width:100%; height:100%; display:block; pointer-events:none; }
+
+/* Live PHEV Trip Coach Drawer */
+.trip-drawer { display:none; position:fixed; right:calc(env(safe-area-inset-right) + 14px); bottom:calc(env(safe-area-inset-bottom) + 56px); width:min(92vw, 310px); background:rgba(15,23,42,0.92); border:1px solid rgba(148,163,184,0.28); border-radius:16px; padding:12px 14px; backdrop-filter:blur(18px); -webkit-backdrop-filter:blur(18px); z-index:42; color:#f8fafc; box-shadow:0 12px 32px rgba(0,0,0,0.5); }
+.trip-drawer.open { display:block; }
+.trip-grid { display:grid; grid-template-columns:repeat(2, 1fr); gap:8px; margin:8px 0; }
+.trip-stat { background:rgba(30,41,59,0.72); border:1px solid rgba(148,163,184,0.16); border-radius:10px; padding:7px 9px; }
+.trip-stat small { display:block; font-size:9.5px; text-transform:uppercase; letter-spacing:.06em; color:#94a3b8; font-weight:700; }
+.trip-stat strong { font-size:17px; font-weight:800; font-variant-numeric:tabular-nums; }
+.trip-v6-list { max-height:105px; overflow-y:auto; border-top:1px solid rgba(148,163,184,0.18); padding-top:6px; font-size:11px; color:#cbd5e1; }
+.trip-v6-item { display:flex; justify-content:space-between; gap:8px; padding:3px 0; border-bottom:1px solid rgba(148,163,184,0.08); }
+
+/* 1-Tap Live Sign Confirm Prompt */
+.sign-prompt { display:none; position:fixed; left:50%; bottom:calc(env(safe-area-inset-bottom) + 96px); transform:translateX(-50%); background:rgba(15,23,42,0.92); border:1.5px solid #38bdf8; color:#fff; border-radius:999px; padding:6px 10px 6px 14px; font-size:12.5px; font-weight:700; z-index:50; align-items:center; gap:8px; backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); box-shadow:0 8px 24px rgba(0,0,0,0.45); white-space:nowrap; }
+.sign-prompt.open { display:flex; }
+.sign-prompt button { border:none; border-radius:999px; padding:4px 10px; font-size:11.5px; font-weight:800; cursor:pointer; }
+.sign-prompt .sp-ok { background:#0284c7; color:#fff; }
+.sign-prompt .sp-x { background:rgba(148,163,184,0.22); color:#e2e8f0; }
 
 .toast { position:fixed; left:50%; bottom:calc(env(safe-area-inset-bottom) + 22px); transform:translateX(-50%); background:#18181b; border:1px solid #38bdf8; color:#fff; padding:9px 16px; border-radius:999px; font-size:13px; font-weight:700; display:none; z-index:99; }
 </style>
@@ -395,9 +432,10 @@ body.view-ar #arView { display:block; }
     </div>
     <div class="row" style="gap:6px;flex-shrink:0">
       <div class="seg" role="tablist" aria-label="View mode">
-        <button id="segDash1" class="active" onclick="setView('dashboard')">Dashboard</button>
+        <button id="segDash1" class="active" onclick="setView('dashboard')">Dash</button>
         <button id="segReal1" onclick="setView('reality')">Reality</button>
         <button id="segAr1" onclick="setView('ar')">AR</button>
+        <button id="segSplit1" onclick="setView('split')">Split</button>
       </div>
       <div id="conn" class="pill">OFFLINE</div>
     </div>
@@ -458,6 +496,18 @@ body.view-ar #arView { display:block; }
 
   <div class="card">
     <div class="row" style="margin-bottom:6px">
+      <div class="title" style="margin:0">This Trip (PHEV Coach)</div>
+      <button class="btn" style="padding:4px 10px;font-size:12px" onclick="resetTrip()">Reset</button>
+    </div>
+    <div class="row" style="font-size:13px;color:var(--mut)">
+      <span>EV: <strong id="dTripEv" style="color:#4ade80">--%</strong> (<span id="dTripMi">0.0</span> mi)</span>
+      <span>Regen: <strong id="dTripRegen" style="color:#38bdf8">--%</strong></span>
+      <span>V6 starts: <strong id="dTripV6" style="color:var(--txt)">0</strong></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:6px">
       <div class="title" style="margin:0">Confirmed Signs (<span id="signCnt">0</span>)</div>
       <button class="btn" style="padding:4px 10px;font-size:12px" onclick="refreshSigns()">Refresh</button>
     </div>
@@ -465,7 +515,8 @@ body.view-ar #arView { display:block; }
   </div>
 </div>
 
-<!-- ==================== TESLA FSD 3D REALITY VIEW ==================== -->
+<!-- ==================== TESLA FSD 3D REALITY + AR SPLIT STAGE ==================== -->
+<div id="splitStage">
 <div id="realityView">
   <canvas id="rvCanvas"></canvas>
   <div id="rvLeadTag" class="rv-lead-tag" style="display:none"></div>
@@ -490,9 +541,10 @@ body.view-ar #arView { display:block; }
 
       <div class="rv-right">
         <div class="seg" role="tablist" aria-label="View mode">
-          <button id="segDash2" onclick="setView('dashboard')">Dashboard</button>
+          <button id="segDash2" onclick="setView('dashboard')">Dash</button>
           <button id="segReal2" class="active" onclick="setView('reality')">Reality</button>
           <button id="segAr2" onclick="setView('ar')">AR</button>
+          <button id="segSplit2" onclick="setView('split')">Split</button>
         </div>
         <div class="rv-ap-row">
           <span id="rvEvRamp" class="rv-evramp">EV RAMP</span>
@@ -511,6 +563,7 @@ body.view-ar #arView { display:block; }
       <div id="rvRoad" class="rv-road">Pacifica Hybrid</div>
       <div class="rv-actions">
         <button id="rvRecenter" class="rv-chip" style="display:none" onclick="recenterCam()">Recenter</button>
+        <button id="rvTripBtn" class="rv-chip" onclick="toggleTripDrawer()">Trip</button>
         <button id="rvSoundBtn" class="rv-chip" onclick="toggleSound()">Sound</button>
         <button id="rvAiBtn" class="rv-chip" onclick="toggleAI()">AI</button>
         <button id="rvTagBtn" class="rv-chip" onclick="toggleTagSheet()">Tag</button>
@@ -556,9 +609,10 @@ body.view-ar #arView { display:block; }
 
       <div class="rv-right">
         <div class="seg" role="tablist" aria-label="View mode">
-          <button id="segDash3" onclick="setView('dashboard')">Dashboard</button>
+          <button id="segDash3" onclick="setView('dashboard')">Dash</button>
           <button id="segReal3" onclick="setView('reality')">Reality</button>
           <button id="segAr3" class="active" onclick="setView('ar')">AR</button>
+          <button id="segSplit3" onclick="setView('split')">Split</button>
         </div>
         <div class="rv-ap-row">
           <span id="arEvRamp" class="rv-evramp">EV RAMP</span>
@@ -578,6 +632,7 @@ body.view-ar #arView { display:block; }
       <div class="rv-actions">
         <button id="arCamSwap" class="rv-chip" onclick="cycleArCam()">Auto (Road)</button>
         <button id="arLiveBtn" class="rv-chip" onclick="toggleStream()">Live Cam</button>
+        <button id="arTripBtn" class="rv-chip" onclick="toggleTripDrawer()">Trip</button>
         <button id="arSoundBtn" class="rv-chip" onclick="toggleSound()">Sound</button>
         <button id="arAiBtn" class="rv-chip" onclick="toggleAI()">AI</button>
         <button class="rv-chip" onclick="toggleTagSheet()">Tag</button>
@@ -586,6 +641,31 @@ body.view-ar #arView { display:block; }
       </div>
     </div>
   </div>
+</div>
+</div> <!-- /splitStage -->
+
+<div id="tripDrawer" class="trip-drawer">
+  <div class="row" style="margin-bottom:4px">
+    <span style="font-size:11px;font-weight:800;letter-spacing:.08em;color:#94a3b8;text-transform:uppercase">PHEV Trip Coach</span>
+    <div style="display:flex;gap:5px">
+      <button class="rv-chip" style="padding:3px 8px;font-size:10.5px" onclick="resetTrip()">Reset</button>
+      <button class="rv-chip" style="padding:3px 8px;font-size:10.5px" onclick="toggleTripDrawer(false)">&times;</button>
+    </div>
+  </div>
+  <div class="trip-grid">
+    <div class="trip-stat"><small>EV Share</small><strong id="tEvPct" style="color:#4ade80">--%</strong></div>
+    <div class="trip-stat"><small>Regen Brake</small><strong id="tRegenPct" style="color:#38bdf8">--%</strong></div>
+    <div class="trip-stat"><small>Distance</small><strong id="tMiles">0.0 mi</strong></div>
+    <div class="trip-stat"><small>Peak HV kW</small><strong id="tPeakKw" style="color:#fbbf24">-- kW</strong></div>
+  </div>
+  <div style="font-size:11px;color:#94a3b8;margin-bottom:5px">EV: <span id="tEvMi">0.0</span> mi &middot; V6: <span id="tV6Mi">0.0</span> mi &middot; Regen: <span id="tRegenWh">0</span> Wh</div>
+  <div id="tV6List" class="trip-v6-list">No V6 starts this trip.</div>
+</div>
+
+<div id="signPrompt" class="sign-prompt">
+  <span id="signPromptTxt">Saw -- mph</span>
+  <button class="sp-ok" onclick="confirmDetectedSign()">Confirm</button>
+  <button class="sp-x" onclick="dismissSignPrompt()">&times;</button>
 </div>
 
 <div id="rvTagSheet" class="rv-tag-sheet">
@@ -607,6 +687,7 @@ let rvTheme = 'dark';
 let rvDemo = qs.get('demo') === '1';
 let rvDemoBlinker = qs.get('blinker') || '';
 let rvDemoAlert = qs.get('alert') || '';
+let rvDemoSignMph = Number(qs.get('sign_prompt') || 0);
 let live = {};
 let cam = 'road';
 let arCamMode = localStorage.getItem('pacifica_ar_cam_mode') || 'auto';
@@ -626,6 +707,90 @@ let visionAI = null;
 let latestVisionDets = [];
 let wakeLock = null;
 let parkedSinceTs = 0;
+let pendingSignMph = 0;
+let dismissedSignTimes = {};
+
+function toggleTripDrawer(force) {
+  const el = document.getElementById('tripDrawer');
+  if (!el) return;
+  const open = typeof force === 'boolean' ? force : !el.classList.contains('open');
+  el.classList.toggle('open', open);
+  ['rvTripBtn', 'arTripBtn'].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.classList.toggle('on', open);
+  });
+}
+
+async function resetTrip() {
+  try {
+    const r = await fetch('/api/trip/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    if (r.ok) {
+      const tr = await r.json();
+      updateTripUI(tr);
+      toast('Trip counters reset');
+    }
+  } catch (e) {}
+}
+
+function updateTripUI(tr) {
+  if (!tr) return;
+  const evPct = tr.ev_pct != null ? `${tr.ev_pct}%` : '--%';
+  const regPct = tr.regen_brake_pct != null ? `${tr.regen_brake_pct}%` : '--%';
+  const miles = Number(tr.trip_miles || 0).toFixed(1);
+  const evMi = Number(tr.ev_miles || 0).toFixed(1);
+  const v6Mi = Number(tr.v6_miles || 0).toFixed(1);
+  const pKw = tr.peak_hv_kw != null ? `${Math.round(tr.peak_hv_kw)} kW` : '-- kW';
+  const rWh = Math.round(tr.regen_wh || 0);
+  document.getElementById('dTripEv').textContent = evPct;
+  document.getElementById('dTripMi').textContent = miles;
+  document.getElementById('dTripRegen').textContent = regPct;
+  document.getElementById('dTripV6').textContent = String(tr.v6_count || 0);
+  document.getElementById('tEvPct').textContent = evPct;
+  document.getElementById('tRegenPct').textContent = regPct;
+  document.getElementById('tMiles').textContent = `${miles} mi`;
+  document.getElementById('tPeakKw').textContent = pKw;
+  document.getElementById('tEvMi').textContent = evMi;
+  document.getElementById('tV6Mi').textContent = v6Mi;
+  document.getElementById('tRegenWh').textContent = String(rWh);
+  const box = document.getElementById('tV6List');
+  const events = Array.isArray(tr.v6_events) ? tr.v6_events : [];
+  if (!events.length) {
+    box.textContent = 'No V6 starts this trip.';
+  } else {
+    box.innerHTML = '';
+    events.slice(-5).reverse().forEach(ev => {
+      const row = document.createElement('div');
+      row.className = 'trip-v6-item';
+      row.innerHTML = `<span><strong>${ev.cause || 'V6 Start'}</strong></span><span>${ev.v_ego_mph != null ? Math.round(ev.v_ego_mph) : '--'} mph &middot; ${ev.hv_kw != null ? Math.round(ev.hv_kw) : '--'} kW</span>`;
+      box.appendChild(row);
+    });
+  }
+}
+
+function maybePromptDetectedSign(dets) {
+  const sDet = (dets || []).find(v => v.label === 'speed sign' && v.mph);
+  if (!sDet) return;
+  const mph = Number(sDet.mph);
+  const samePersonal = Number(live.speed_limit_mph || 0) === mph && live.speed_limit_source === 'personal';
+  if (samePersonal && !rvDemoSignMph) return;
+  const last = dismissedSignTimes[mph] || 0;
+  if (Date.now() - last < 30000) return;
+  pendingSignMph = mph;
+  document.getElementById('signPromptTxt').textContent = `Saw ${mph} mph`;
+  document.getElementById('signPrompt').classList.add('open');
+}
+
+function dismissSignPrompt() {
+  if (pendingSignMph) dismissedSignTimes[pendingSignMph] = Date.now();
+  pendingSignMph = 0;
+  document.getElementById('signPrompt').classList.remove('open');
+}
+
+async function confirmDetectedSign() {
+  const mph = pendingSignMph;
+  dismissSignPrompt();
+  if (mph > 0) await tagSpeed(mph);
+}
 
 function updateSoundButtons() {
   ['rvSoundBtn', 'arSoundBtn'].forEach(id => {
@@ -676,10 +841,12 @@ async function ensureVisionAI() {
     const mod = await import('/static/vision_ai.js');
     visionAI = new mod.VisionAI({
       videoEl: document.getElementById('arVideo'),
+      demoSignMph: rvDemoSignMph,
       onDetections: (dets) => {
         latestVisionDets = dets || [];
         if (rvInstance) rvInstance.setVisionDetections(latestVisionDets);
         if (arInstance) arInstance.setVisionDetections(latestVisionDets);
+        maybePromptDetectedSign(latestVisionDets);
       },
       onStatus: (s) => {
         updateAiButtons(s);
@@ -753,7 +920,7 @@ function cycleArCam() {
 }
 
 function maybeAutoSwitchArCam(d) {
-  if (currentView !== 'ar' || arCamMode !== 'auto' || !pc) return;
+  if ((currentView !== 'ar' && currentView !== 'split') || arCamMode !== 'auto' || !pc) return;
   const v = Number(d.v_ego_mph || 0);
   if (v < 11 && cam !== 'wideRoad') setCam('wideRoad');
   else if (v > 22 && cam !== 'road') setCam('road');
@@ -876,7 +1043,7 @@ async function ensureRealityView() {
       },
     });
     if (latestVisionDets.length) rvInstance.setVisionDetections(latestVisionDets);
-    if (currentView === 'reality') rvInstance.start();
+    if (currentView === 'reality' || currentView === 'split') rvInstance.start();
   } catch (e) {
     toast('3D load error: ' + e.message);
   } finally {
@@ -895,7 +1062,7 @@ async function ensureARView() {
       { camera: cam, demoMode: rvDemo, demoBlinker: rvDemoBlinker, demoAlert: rvDemoAlert }
     );
     if (latestVisionDets.length) arInstance.setVisionDetections(latestVisionDets);
-    if (currentView === 'ar') arInstance.start();
+    if (currentView === 'ar' || currentView === 'split') arInstance.start();
   } catch (e) {
     toast('AR load error: ' + e.message);
   } finally {
@@ -904,16 +1071,20 @@ async function ensureARView() {
 }
 
 function setView(v) {
-  currentView = (v === 'reality' || v === 'ar') ? v : 'dashboard';
+  currentView = (v === 'reality' || v === 'ar' || v === 'split') ? v : 'dashboard';
   localStorage.setItem('pacifica_view', currentView);
   const isReal = currentView === 'reality';
   const isAr = currentView === 'ar';
+  const isSplit = currentView === 'split';
   document.body.classList.toggle('view-reality', isReal);
   document.body.classList.toggle('view-ar', isAr);
+  document.body.classList.toggle('view-split', isSplit);
   ['1','2','3'].forEach(n => {
     document.getElementById('segDash' + n).classList.toggle('active', currentView === 'dashboard');
     document.getElementById('segReal' + n).classList.toggle('active', isReal);
     document.getElementById('segAr' + n).classList.toggle('active', isAr);
+    const sb = document.getElementById('segSplit' + n);
+    if (sb) sb.classList.toggle('active', isSplit);
   });
   document.getElementById('rvDemoBtn').classList.toggle('on', rvDemo);
   document.getElementById('arDemoBtn').classList.toggle('on', rvDemo);
@@ -931,10 +1102,18 @@ function setView(v) {
     ensureARView().then(() => {
       if (arInstance) { arInstance.setCamera(cam); arInstance.resize(); arInstance.start(); }
     });
+  } else if (isSplit) {
+    ensureRealityView().then(() => {
+      if (rvInstance) { rvInstance.resize(); rvInstance.start(); }
+    });
+    ensureARView().then(() => {
+      if (arInstance) { arInstance.setCamera(cam); arInstance.resize(); arInstance.start(); }
+    });
   } else {
     if (rvInstance) rvInstance.stop();
     if (arInstance) arInstance.stop();
     toggleTagSheet(false);
+    toggleTripDrawer(false);
   }
   restartPoller();
 }
@@ -1030,6 +1209,7 @@ function applyLiveData(d) {
   hudB.textContent = `Hybrid HUD: ${d.hybrid_hud_mode}`;
   hudB.className = 'btn ' + (d.hybrid_hud_mode === 'on' ? 'on' : '');
   document.getElementById('signCnt').textContent = d.signs_count;
+  if (d.trip) updateTripUI(d.trip);
 
   if (audioChimes) audioChimes.processTelemetry(d);
   syncWakeLock(d);
@@ -1044,6 +1224,16 @@ function applyLiveData(d) {
       updateRealityHUD(d);
     }
   } else if (currentView === 'ar') {
+    const ad = (rvDemo && arInstance) ? arInstance.sceneData : d;
+    if (arInstance) arInstance.updateScene(d);
+    updateArHUD(ad);
+  } else if (currentView === 'split') {
+    if (rvInstance) {
+      rvInstance.updateScene(d);
+      updateRealityHUD(rvDemo ? rvInstance.sceneData : d);
+    } else {
+      updateRealityHUD(d);
+    }
     const ad = (rvDemo && arInstance) ? arInstance.sceneData : d;
     if (arInstance) arInstance.updateScene(d);
     updateArHUD(ad);
@@ -1079,7 +1269,7 @@ function updateArHUD(d) {
 
 async function pollOnce() {
   try {
-    const url = (currentView === 'reality' || currentView === 'ar') ? '/api/scene' : '/api/live';
+    const url = (currentView === 'reality' || currentView === 'ar' || currentView === 'split') ? '/api/scene' : '/api/live';
     const r = await fetch(url, {cache:'no-store'});
     const d = await r.json();
     applyLiveData(d);
@@ -1101,10 +1291,11 @@ function pauseLiveUpdates() {
 
 function resumeLiveUpdates() {
   restartPoller();
-  if (currentView === 'reality' && rvInstance) {
+  if ((currentView === 'reality' || currentView === 'split') && rvInstance) {
     rvInstance.resize();
     rvInstance.start();
-  } else if (currentView === 'ar' && arInstance) {
+  }
+  if ((currentView === 'ar' || currentView === 'split') && arInstance) {
     arInstance.resize();
     arInstance.start();
   }
@@ -1115,7 +1306,7 @@ function restartPoller() {
   if (sseSource) { sseSource.close(); sseSource = null; }
   clearInterval(pollTimer); pollTimer = null;
   clearTimeout(sseRetryTimer); sseRetryTimer = null;
-  const mode = (currentView === 'reality' || currentView === 'ar') ? 'scene' : 'live';
+  const mode = (currentView === 'reality' || currentView === 'ar' || currentView === 'split') ? 'scene' : 'live';
   pollOnce();
   if (typeof EventSource !== 'undefined' && qs.get('poll') !== '1') {
     try {
@@ -1160,9 +1351,10 @@ async function togglePip(force) {
 
 // Keep Reality & AR HUD numbers synced even when Demo animation runs smoothly
 setInterval(() => {
-  if (currentView === 'reality' && rvDemo && rvInstance) {
+  if ((currentView === 'reality' || currentView === 'split') && rvDemo && rvInstance) {
     updateRealityHUD(rvInstance.sceneData);
-  } else if (currentView === 'ar' && rvDemo && arInstance) {
+  }
+  if ((currentView === 'ar' || currentView === 'split') && rvDemo && arInstance) {
     updateArHUD(arInstance.sceneData);
   }
 }, 200);
@@ -1334,13 +1526,129 @@ updateArCamButtonLabel();
 if (soundEnabled) ensureAudioChimes();
 setView(currentView);
 refreshSigns();
+if (qs.get('trip') === '1') toggleTripDrawer(true);
 if (aiEnabled) {
   setTimeout(() => toggleAI(true), 250);
+}
+if (rvDemoSignMph > 0) {
+  pendingSignMph = rvDemoSignMph;
+  document.getElementById('signPromptTxt').textContent = `Saw ${rvDemoSignMph} mph`;
+  document.getElementById('signPrompt').classList.add('open');
 }
 </script>
 </body>
 </html>
 """
+
+
+class TripTracker:
+  """Pure in-memory Pacifica PHEV trip coach & V6 start auto-logger (zero flash writes)."""
+
+  def __init__(self) -> None:
+    self._lock = threading.Lock()
+    self._reset_locked()
+
+  def _reset_locked(self) -> None:
+    self._last_t: float | None = None
+    self._parked_s: float = 0.0
+    self._prev_v6: bool = False
+    self._last_v6_event_t: float = -999.0
+    self.trip_miles: float = 0.0
+    self.ev_miles: float = 0.0
+    self.v6_miles: float = 0.0
+    self.regen_wh: float = 0.0
+    self.regen_s: float = 0.0
+    self.pad_s: float = 0.0
+    self.peak_hv_kw: float = 0.0
+    self.v6_events: list[dict[str, Any]] = []
+
+  def reset(self) -> dict[str, Any]:
+    with self._lock:
+      self._reset_locked()
+    return self.summary()
+
+  def update(self, snap: dict[str, Any], now_t: float | None = None) -> dict[str, Any] | None:
+    t = time.monotonic() if now_t is None else now_t
+    v6_event: dict[str, Any] | None = None
+    with self._lock:
+      if self._last_t is None:
+        self._last_t = t
+        return None
+      dt = min(1.5, max(0.0, t - self._last_t))
+      self._last_t = t
+      v_mph = float(snap.get("v_ego_mph") or 0.0)
+      gear = str(snap.get("gear") or "P").upper()
+      rpm = int(snap.get("engine_rpm") or 0)
+      kw_raw = snap.get("hv_kw")
+      kw = float(kw_raw) if kw_raw is not None else None
+      soc = snap.get("ev_soc_pct")
+      pad = bool(snap.get("brake_pad", False))
+
+      if gear == "P" and v_mph < 0.5:
+        self._parked_s += dt
+        if self._parked_s > 600.0 and self.trip_miles > 0.05:
+          self._reset_locked()
+          self._last_t = t
+      else:
+        self._parked_s = 0.0
+
+      if v_mph > 0.5:
+        dm = (v_mph * dt) / 3600.0
+        self.trip_miles += dm
+        if rpm >= 400:
+          self.v6_miles += dm
+        else:
+          self.ev_miles += dm
+
+      if kw is not None:
+        if kw > self.peak_hv_kw:
+          self.peak_hv_kw = kw
+        if kw < -0.5:
+          if pad:
+            self.pad_s += dt
+          else:
+            self.regen_s += dt
+            self.regen_wh += (abs(kw) * 1000.0 * dt) / 3600.0
+
+      v6_on = rpm >= 400
+      if v6_on and not self._prev_v6 and (t - self._last_v6_event_t) >= 20.0:
+        self._last_v6_event_t = t
+        if kw is not None and kw >= 65.0:
+          cause = "High Power (>=65 kW)"
+        elif soc is not None and int(soc) <= 4:
+          cause = "Low EV Battery"
+        elif v_mph < 10.0:
+          cause = "Cold/Cabin Heat"
+        else:
+          cause = "Hybrid Demand"
+        v6_event = {
+          "time": datetime.now(timezone.utc).astimezone().strftime("%H:%M:%S"),
+          "v_ego_mph": round(v_mph, 1),
+          "hv_kw": round(kw, 1) if kw is not None else None,
+          "ev_soc_pct": soc,
+          "cause": cause,
+        }
+        self.v6_events.append(v6_event)
+        self.v6_events = self.v6_events[-10:]
+      self._prev_v6 = v6_on
+    return v6_event
+
+  def summary(self) -> dict[str, Any]:
+    with self._lock:
+      ev_pct = round((self.ev_miles / self.trip_miles) * 100) if self.trip_miles > 0.05 else 100
+      tot_bk = self.regen_s + self.pad_s
+      regen_pct = round((self.regen_s / tot_bk) * 100) if tot_bk > 0.5 else 100
+      return {
+        "trip_miles": round(self.trip_miles, 2),
+        "ev_miles": round(self.ev_miles, 2),
+        "v6_miles": round(self.v6_miles, 2),
+        "ev_pct": ev_pct,
+        "regen_wh": round(self.regen_wh, 1),
+        "regen_brake_pct": regen_pct,
+        "peak_hv_kw": round(self.peak_hv_kw, 1),
+        "v6_count": len(self.v6_events),
+        "v6_events": list(self.v6_events),
+      }
 
 
 class CompanionState:
@@ -1374,6 +1682,7 @@ class CompanionState:
     self._last_scene_req_t: float = 0.0
     self._file_cache: dict[str, tuple[float | None, Any]] = {}
     self._bookmark_pm: Any = None
+    self.trip = TripTracker()
     self._snapshot: dict[str, Any] = {
       "v_ego_mph": None,
       "v_cruise_mph": 0,
@@ -1537,13 +1846,21 @@ class CompanionState:
     snap["ev_ramp_mode"] = self._read_cached("ev_ramp", self.ev_ramp_path, lambda: read_ev_ramp_mode(self.ev_ramp_path))
     snap["hybrid_hud_mode"] = self._read_cached("hybrid_hud", self.hybrid_hud_path, lambda: read_hybrid_hud_mode(self.hybrid_hud_path))
     snap["signs_count"] = self._read_cached("signs_count", self.sign_map_path, lambda: len(load_sign_map(self.sign_map_path)))
+    snap["trip"] = self.trip.summary()
     return snap
 
   def update_snapshot(self, patch: dict[str, Any], scene_patch: dict[str, Any] | None = None) -> None:
     with self._lock:
       self._snapshot.update(patch)
+      snap_copy = dict(self._snapshot)
       if scene_patch is not None:
         self._scene.update(scene_patch)
+    v6_ev = self.trip.update(snap_copy)
+    if v6_ev is not None:
+      try:
+        self.add_bookmark(note=f"v6_start:{v6_ev['cause']}")
+      except Exception:
+        pass
 
   def get_scene(self) -> dict[str, Any]:
     self.touch_client("scene")
@@ -1665,6 +1982,22 @@ def make_handler(state: CompanionState):
           pass
       elif path == "/api/signs":
         self._send_json(load_sign_map(state.sign_map_path))
+      elif path == "/api/trip":
+        self._send_json(state.trip.summary())
+      elif path == "/api/shortcut":
+        live_now = state.get_live(_touch=False)
+        tr = live_now.get("trip") or {}
+        soc = live_now.get("ev_soc_pct")
+        ev_pct = tr.get("ev_pct", 100)
+        v6_cnt = tr.get("v6_count", 0)
+        soc_txt = f"{soc} percent battery" if soc is not None else "battery reading pending"
+        spoken = f"Pacifica ready. {soc_txt}. Last trip {ev_pct} percent EV with {v6_cnt} V6 starts."
+        self._send_json({
+          "spoken": spoken,
+          "ev_soc_pct": soc,
+          "ev_pct": ev_pct,
+          "v6_count": v6_cnt,
+        })
       elif path.startswith("/static/"):
         rel = path.removeprefix("/static/")
         if not rel or ".." in rel.split("/") or rel.startswith("/"):
@@ -1731,6 +2064,8 @@ def make_handler(state: CompanionState):
           self._send_json(entry, 201)
         except Exception as e:
           self._send_json({"error": str(e)}, 500)
+      elif path == "/api/trip/reset":
+        self._send_json(state.trip.reset())
       elif path == "/api/toggles":
         if "ev_ramp" in body and body["ev_ramp"] in EV_RAMP_MODES:
           write_ev_ramp_mode(body["ev_ramp"], path=state.ev_ramp_path)
@@ -2043,6 +2378,14 @@ class CompanionHTTPServer(ThreadingHTTPServer):
 
 
 def _demo_poller(state: CompanionState, stop_event: threading.Event) -> None:
+  # Seed realistic trip numbers for demo preview
+  state.trip.trip_miles = 11.4
+  state.trip.ev_miles = 10.95
+  state.trip.v6_miles = 0.45
+  state.trip.regen_wh = 410.0
+  state.trip.regen_s = 47.0
+  state.trip.pad_s = 3.0
+  state.trip.peak_hv_kw = 58.2
   t0 = time.monotonic()
   while not stop_event.is_set():
     t = time.monotonic() - t0

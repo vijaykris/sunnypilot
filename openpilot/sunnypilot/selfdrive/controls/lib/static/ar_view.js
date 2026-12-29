@@ -421,6 +421,9 @@ export class ARView {
       } else if (label === 'truck' || label === 'bus') {
         color = '#38bdf8';
         tag = label.toUpperCase();
+      } else if (label === 'speed sign' && det.mph) {
+        color = '#f8fafc';
+        tag = `SIGN ${det.mph}`;
       }
 
       const arm = Math.max(5, Math.min(14, bw * 0.22));

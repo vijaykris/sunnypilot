@@ -14,6 +14,120 @@ const ROAD_CLASSES = new Set([
   'car', 'truck', 'bus', 'motorcycle', 'bicycle', 'person', 'traffic light', 'stop sign',
 ]);
 
+const VALID_SPEED_LIMITS = [25, 30, 35, 40, 45, 50, 55, 60, 65, 70];
+
+// Compact 5x7 normalized bitmap templates for US highway gothic digits 0-9
+const DIGIT_TPL_5X7 = {
+  0: ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
+  1: ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
+  2: ['01110', '10001', '00001', '00110', '01000', '10000', '11111'],
+  3: ['11110', '00001', '00001', '01110', '00001', '00001', '11110'],
+  4: ['00010', '00110', '01010', '10010', '11111', '00010', '00010'],
+  5: ['11111', '10000', '10000', '11110', '00001', '00001', '11110'],
+  6: ['01110', '10000', '10000', '11110', '10001', '10001', '01110'],
+  7: ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
+  8: ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
+  9: ['01110', '10001', '10001', '01111', '00001', '00001', '01110'],
+};
+
+function _sampleDigitGrid(gray, sw, sh, x0, y0, w, h) {
+  const out = new Uint8Array(35);
+  for (let gy = 0; gy < 7; gy++) {
+    const sy0 = y0 + Math.floor((gy * h) / 7);
+    const sy1 = Math.max(sy0 + 1, y0 + Math.floor(((gy + 1) * h) / 7));
+    for (let gx = 0; gx < 5; gx++) {
+      const sx0 = x0 + Math.floor((gx * w) / 5);
+      const sx1 = Math.max(sx0 + 1, x0 + Math.floor(((gx + 1) * w) / 5));
+      let dark = 0, tot = 0;
+      for (let y = sy0; y < sy1 && y < sh; y++) {
+        for (let x = sx0; x < sx1 && x < sw; x++) {
+          if (gray[y * sw + x] < 115) dark++;
+          tot++;
+        }
+      }
+      out[gy * 5 + gx] = dark * 2 >= tot ? 1 : 0;
+    }
+  }
+  return out;
+}
+
+function matchDigitTemplates(grid) {
+  let bestD = -1, bestScore = 0;
+  for (let d = 0; d <= 9; d++) {
+    const tpl = DIGIT_TPL_5X7[d];
+    let hit = 0;
+    for (let gy = 0; gy < 7; gy++) {
+      for (let gx = 0; gx < 5; gx++) {
+        const tv = tpl[gy][gx] === '1' ? 1 : 0;
+        if (grid[gy * 5 + gx] === tv) hit++;
+      }
+    }
+    const sc = hit / 35;
+    if (sc > bestScore) { bestScore = sc; bestD = d; }
+  }
+  return { digit: bestD, score: bestScore };
+}
+
+/**
+ * Pure-JS offscreen canvas scanner for US white/black rectangular speed-limit signs
+ * on the right shoulder (x: 55%..98%, y: 12%..68%). Zero model download, zero comma load.
+ */
+export function detectSpeedLimitSign(ctx, cw, ch) {
+  let data;
+  try {
+    data = ctx.getImageData(0, 0, cw, ch).data;
+  } catch (e) {
+    return null;
+  }
+  const gray = new Uint8Array(cw * ch);
+  for (let i = 0; i < cw * ch; i++) {
+    gray[i] = Math.round(data[i * 4] * 0.299 + data[i * 4 + 1] * 0.587 + data[i * 4 + 2] * 0.114);
+  }
+  const xMin = Math.floor(cw * 0.55), xMax = Math.floor(cw * 0.98);
+  const yMin = Math.floor(ch * 0.12), yMax = Math.floor(ch * 0.68);
+  const winW = 24, winH = 30;
+  let bestCand = null;
+
+  for (let y = yMin; y <= yMax - winH; y += 6) {
+    for (let x = xMin; x <= xMax - winW; x += 6) {
+      let bright = 0, dark = 0;
+      const tot = winW * winH;
+      for (let dy = 0; dy < winH; dy++) {
+        const row = (y + dy) * cw;
+        for (let dx = 0; dx < winW; dx++) {
+          const idx = row + x + dx;
+          const r = data[idx * 4], g = data[idx * 4 + 1], b = data[idx * 4 + 2];
+          const maxC = Math.max(r, g, b), minC = Math.min(r, g, b);
+          if (gray[idx] > 180 && (maxC - minC) < 42) bright++;
+          else if (gray[idx] < 95 && dy >= 12 && dy <= 26) dark++;
+        }
+      }
+      if (bright / tot < 0.42 || dark < 18) continue;
+
+      const d1 = matchDigitTemplates(_sampleDigitGrid(gray, cw, ch, x + 3, y + 13, 8, 13));
+      const d2 = matchDigitTemplates(_sampleDigitGrid(gray, cw, ch, x + 13, y + 13, 8, 13));
+      const mph = d1.digit * 10 + d2.digit;
+      const score = (d1.score + d2.score) * 0.5;
+      if (VALID_SPEED_LIMITS.includes(mph) && score >= 0.72) {
+        if (!bestCand || score > bestCand.score) {
+          bestCand = {
+            label: 'speed sign',
+            mph,
+            score: Math.round(score * 100) / 100,
+            box: {
+              xmin: x / cw,
+              ymin: y / ch,
+              xmax: (x + winW) / cw,
+              ymax: (y + winH) / ch,
+            },
+          };
+        }
+      }
+    }
+  }
+  return bestCand;
+}
+
 const CAP_W = 320;
 const CAP_H = 180;
 const MIN_SCORE = 0.42;
@@ -78,13 +192,13 @@ export function classifyTrafficLightColor(ctx, box, cw, ch) {
   return 'yellow';
 }
 
-function makeDemoDetections(sceneData) {
+function makeDemoDetections(sceneData, demoSignMph = 0) {
   const d = sceneData || {};
   const isStop = Boolean(
     d.should_stop || d.assist_reason === 'red_light_stop' || d.assist_reason === 'queue_slow'
   );
   const lightColor = isStop ? 'red' : 'green';
-  return [
+  const out = [
     {
       label: 'truck',
       score: 0.91,
@@ -102,6 +216,15 @@ function makeDemoDetections(sceneData) {
       box: { xmin: 0.48, ymin: 0.26, xmax: 0.515, ymax: 0.36 },
     },
   ];
+  if (demoSignMph > 0) {
+    out.push({
+      label: 'speed sign',
+      mph: demoSignMph,
+      score: 0.91,
+      box: { xmin: 0.74, ymin: 0.34, xmax: 0.81, ymax: 0.48 },
+    });
+  }
+  return out;
 }
 
 export class VisionAI {
@@ -109,6 +232,7 @@ export class VisionAI {
     this.videoEl = opts.videoEl || null;
     this.onDetections = opts.onDetections || (() => {});
     this.onStatus = opts.onStatus || (() => {});
+    this.demoSignMph = Number(opts.demoSignMph || 0);
     this.enabled = false;
     this.demoMode = false;
     this.sceneData = null;
@@ -117,6 +241,8 @@ export class VisionAI {
     this._loading = false;
     this._busy = false;
     this._timer = null;
+    this._lastSignMph = 0;
+    this._signStreak = 0;
     this._canvas = document.createElement('canvas');
     this._canvas.width = CAP_W;
     this._canvas.height = CAP_H;
@@ -214,7 +340,7 @@ export class VisionAI {
 
     if (!hasVideo && this.demoMode) {
       if (this.status !== 'demo') this._setStatus('demo');
-      this._latest = makeDemoDetections(this.sceneData);
+      this._latest = makeDemoDetections(this.sceneData, this.demoSignMph);
       this.onDetections(this._latest);
       return;
     }
@@ -257,6 +383,16 @@ export class VisionAI {
           out.color = classifyTrafficLightColor(this._ctx, box, CAP_W, CAP_H);
         }
         dets.push(out);
+      }
+      // Run pure-JS US speed-limit sign OCR on right shoulder (2-frame confirm)
+      const cand = detectSpeedLimitSign(this._ctx, CAP_W, CAP_H);
+      if (cand) {
+        if (cand.mph === this._lastSignMph) this._signStreak++;
+        else { this._lastSignMph = cand.mph; this._signStreak = 1; }
+        if (this._signStreak >= 2) dets.push(cand);
+      } else {
+        this._signStreak = 0;
+        this._lastSignMph = 0;
       }
       this._latest = dets;
       this.onDetections(dets);

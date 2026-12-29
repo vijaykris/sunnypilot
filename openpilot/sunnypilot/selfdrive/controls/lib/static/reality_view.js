@@ -39,6 +39,12 @@ const MODEL_SPECS = {
     yawOffset: Math.PI,
     paintMats: ['CAMRY'],
   },
+  truck: {
+    url: '/static/models/traffic_truck.glb',
+    targetLength: 6.2,
+    yawOffset: Math.PI,
+    paintMats: ['Color_A10'],
+  },
 };
 
 const THEMES = {
@@ -153,6 +159,64 @@ function makeUnderglowTexture() {
   const tex = new THREE.CanvasTexture(c);
   tex.needsUpdate = true;
   return tex;
+}
+
+function makeBrakeGlowTexture() {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(64, 34, 4, 64, 52, 60);
+  g.addColorStop(0.0, 'rgba(255, 42, 42, 0.72)');
+  g.addColorStop(0.45, 'rgba(239, 68, 68, 0.28)');
+  g.addColorStop(1.0, 'rgba(239, 68, 68, 0.0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+const BRAKE_GLOW_TEX = makeBrakeGlowTexture();
+
+function makePedestrianGroup() {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.55, metalness: 0.1 });
+  const accentMat = new THREE.MeshStandardMaterial({ color: 0xfb923c, roughness: 0.45, metalness: 0.1 });
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.16, 12, 12), mat);
+  head.position.y = 1.60;
+  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.18, 0.42, 6, 10), accentMat);
+  torso.position.y = 1.12;
+  torso.castShadow = true;
+  const legL = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.055, 0.72, 8), mat);
+  legL.position.set(-0.09, 0.36, 0);
+  const legR = legL.clone();
+  legR.position.x = 0.09;
+  g.add(head, torso, legL, legR);
+  g.visible = false;
+  return g;
+}
+
+function makeMotoGroup() {
+  const g = new THREE.Group();
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.35, metalness: 0.45 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x181b21, roughness: 0.85, metalness: 0.1 });
+  const riderMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.5 });
+  const wGeo = new THREE.CylinderGeometry(0.32, 0.32, 0.14, 14);
+  wGeo.rotateZ(Math.PI / 2);
+  const wf = new THREE.Mesh(wGeo, darkMat); wf.position.set(0, 0.32, -0.72);
+  const wr = new THREE.Mesh(wGeo, darkMat); wr.position.set(0, 0.32, 0.72);
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.46, 1.55), bodyMat);
+  frame.position.set(0, 0.62, 0);
+  frame.castShadow = true;
+  const rider = new THREE.Mesh(new THREE.CapsuleGeometry(0.19, 0.48, 6, 10), riderMat);
+  rider.position.set(0, 1.26, 0.08);
+  rider.rotation.x = 0.25;
+  const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.17, 12, 12), bodyMat);
+  helmet.position.set(0, 1.72, -0.05);
+  g.add(wf, wr, frame, rider, helmet);
+  g.visible = false;
+  return g;
 }
 
 /** Build a curved ribbon geometry with upward-facing (+Y) winding when advancing along -Z. */
@@ -496,7 +560,17 @@ function cloneAndStyleVehicle(template, isEgo, themeName) {
   halo.position.y = 0.032;
   root.add(halo);
 
-  return { group: root, paintMats, brakeMats, strip, stripMat, haloMat, size };
+  // Soft ruby taillight reflection on wet asphalt when braking
+  const brakeGlowMat = new THREE.MeshBasicMaterial({
+    map: BRAKE_GLOW_TEX, transparent: true, opacity: 0.0, depthWrite: false, blending: THREE.AdditiveBlending,
+  });
+  const brakeGlow = new THREE.Mesh(new THREE.PlaneGeometry(size.x * 1.45, 2.8), brakeGlowMat);
+  brakeGlow.rotation.x = -Math.PI / 2;
+  brakeGlow.position.set(0, 0.024, size.z / 2 + 1.05);
+  brakeGlow.renderOrder = 3;
+  root.add(brakeGlow);
+
+  return { group: root, paintMats, brakeMats, strip, stripMat, haloMat, brakeGlowMat, size };
 }
 
 function makeDemoScene(tSec, demoAlert = '') {
@@ -966,11 +1040,23 @@ export class RealityView {
     this.scene.add(this.tlBeaconGroup);
 
     // Traffic pools (populated cleanly once .glb models finish loading)
-    this.templates = { ego: null, suv: null, sedan: null };
+    this.templates = { ego: null, suv: null, sedan: null, truck: null };
     this.leadPool = [this._makeEmptySlot('suv'), this._makeEmptySlot('sedan')];
     this.trackPool = Array.from({ length: 8 }, (_, i) => this._makeEmptySlot(i % 2 === 0 ? 'sedan' : 'suv'));
     this.bsLeftCar = this._makeEmptySlot('sedan');
     this.bsRightCar = this._makeEmptySlot('sedan');
+
+    // AI Pedestrian (3) & Motorcycle/Cyclist (2) pools
+    this.pedPool = Array.from({ length: 3 }, () => {
+      const m = makePedestrianGroup();
+      this.scene.add(m);
+      return m;
+    });
+    this.motoPool = Array.from({ length: 2 }, () => {
+      const m = makeMotoGroup();
+      this.scene.add(m);
+      return m;
+    });
 
     this._loadAllModels();
     this.applyTheme(this.themeName);
@@ -1000,7 +1086,7 @@ export class RealityView {
     truckVehicle.group.visible = false;
     holder.add(truckVehicle.group);
     this.scene.add(holder);
-    return { kind, holder, vehicle: null, truckVehicle, curX: 0, curY: 0, curZ: -30, active: false };
+    return { kind, holder, vehicle: null, truckVehicle, truckGlb: null, curX: 0, curY: 0, curZ: -30, active: false };
   }
 
   _populateSlot(slot) {
@@ -1025,6 +1111,14 @@ export class RealityView {
           if (key === 'ego') {
             this.egoVehicle = cloneAndStyleVehicle(this.templates.ego, true, this.themeName);
             this.egoRoot.add(this.egoVehicle.group);
+          } else if (key === 'truck') {
+            for (const slot of [...this.leadPool, ...this.trackPool]) {
+              if (!slot.truckGlb) {
+                slot.truckGlb = cloneAndStyleVehicle(this.templates.truck, false, this.themeName);
+                slot.truckGlb.group.visible = false;
+                slot.holder.add(slot.truckGlb.group);
+              }
+            }
           } else {
             for (const slot of [...this.leadPool, ...this.trackPool, this.bsLeftCar, this.bsRightCar]) {
               if (slot.kind === key) this._populateSlot(slot);
@@ -1044,6 +1138,7 @@ export class RealityView {
       loadOne('ego', MODEL_SPECS.ego),
       loadOne('suv', MODEL_SPECS.suv),
       loadOne('sedan', MODEL_SPECS.sedan),
+      loadOne('truck', MODEL_SPECS.truck),
     ]);
   }
 
@@ -1168,6 +1263,9 @@ export class RealityView {
       if (slot.truckVehicle) {
         for (const pm of slot.truckVehicle.paintMats) pm.color.setHex(th.trafficPaint);
       }
+      if (slot.truckGlb) {
+        for (const pm of slot.truckGlb.paintMats) pm.color.setHex(th.trafficPaint);
+      }
     }
   }
 
@@ -1204,15 +1302,17 @@ export class RealityView {
   }
 
   _updateTrafficSlot(slot, targetX, targetZ, yawRad, dt, isPrimaryLead, braking, visible, elevY = 0, asTruck = false) {
-    const showTruck = !!(asTruck && slot.truckVehicle);
-    const activeVeh = showTruck ? slot.truckVehicle : slot.vehicle;
+    const truckModel = slot.truckGlb || slot.truckVehicle;
+    const showTruck = !!(asTruck && truckModel);
+    const activeVeh = showTruck ? truckModel : slot.vehicle;
     if (!visible || !activeVeh) {
       slot.holder.visible = false;
       slot.active = false;
       return;
     }
     if (slot.vehicle) slot.vehicle.group.visible = !showTruck;
-    if (slot.truckVehicle) slot.truckVehicle.group.visible = showTruck;
+    if (slot.truckVehicle) slot.truckVehicle.group.visible = showTruck && !slot.truckGlb;
+    if (slot.truckGlb) slot.truckGlb.group.visible = showTruck;
     const alpha = clamp(dt * 9.0, 0.08, 1.0);
     if (!slot.active) {
       slot.curX = targetX; slot.curY = elevY; slot.curZ = targetZ; slot.active = true;
@@ -1231,6 +1331,7 @@ export class RealityView {
     activeVeh.haloMat.opacity = isPrimaryLead ? (this.themeName === 'light' ? 0.45 : 0.65) : 0.0;
     activeVeh.haloMat.color.setHex(braking ? 0xef4444 : 0x3b82f6);
     if (activeVeh.strip) activeVeh.strip.visible = braking;
+    if (activeVeh.brakeGlowMat) activeVeh.brakeGlowMat.opacity = braking ? (this.themeName === 'light' ? 0.16 : 0.65) : 0.0;
     for (const bm of activeVeh.brakeMats) bm.emissiveIntensity = braking ? 2.6 : 0.32;
   }
 
@@ -1324,8 +1425,17 @@ export class RealityView {
     const rpm = Number(d.engine_rpm || 0);
     const pad = !!d.brake_pad;
     const braking = !!d.brake_pressed || (kw != null && kw <= -6) || pad;
+
+    // Subtle ego suspension physics: nose-dip on braking/decel, squat on accel, gentle body roll in curves
+    const aLong = d.a_target != null ? Number(d.a_target) : (braking ? -1.4 : 0.0);
+    const tgtPitch = clamp(-aLong * 0.016, -0.045, 0.035);
+    const tgtRoll = clamp((steerDeg * vMs) * 0.000045, -0.032, 0.032);
+    this.egoRoot.rotation.x = lerp(this.egoRoot.rotation.x, tgtPitch, clamp(dt * 6.5, 0, 1));
+    this.egoRoot.rotation.z = lerp(this.egoRoot.rotation.z, tgtRoll, clamp(dt * 6.0, 0, 1));
+
     if (this.egoVehicle) {
       this.egoVehicle.strip.visible = braking;
+      if (this.egoVehicle.brakeGlowMat) this.egoVehicle.brakeGlowMat.opacity = braking ? (this.themeName === 'light' ? 0.16 : 0.72) : 0.0;
       for (const bm of this.egoVehicle.brakeMats) bm.emissiveIntensity = braking ? 2.6 : 0.72;
     }
 
@@ -1437,6 +1547,36 @@ export class RealityView {
       this._tlOrbs.green.material.color.setHex(tlDet.color === 'green' ? 0x22c55e : 0x0b2916);
     } else {
       this.tlBeaconGroup.visible = false;
+    }
+
+    // AI Pedestrian & Motorcycle/Cyclist pools positioned along road shoulders
+    const pedDets = this.visionDets.filter(v => v.label === 'person');
+    for (let i = 0; i < this.pedPool.length; i++) {
+      const det = pedDets[i];
+      const mesh = this.pedPool[i];
+      if (det && det.box) {
+        const u = (Number(det.box.xmin || 0) + Number(det.box.xmax || 0)) * 0.5;
+        const sideY = (u < 0.5 ? -1 : 1) * (4.8 + Math.abs(u - 0.5) * 6.0);
+        const fwdP = clamp(18.0 + (1.0 - Number(det.box.ymax || 0.7)) * 34.0, 10.0, 50.0);
+        mesh.visible = true;
+        mesh.position.set(pathCenter(fwdP) + sideY, elevFn(fwdP), -fwdP);
+      } else {
+        mesh.visible = false;
+      }
+    }
+    const motoDets = this.visionDets.filter(v => v.label === 'motorcycle' || v.label === 'bicycle');
+    for (let i = 0; i < this.motoPool.length; i++) {
+      const det = motoDets[i];
+      const mesh = this.motoPool[i];
+      if (det && det.box) {
+        const u = (Number(det.box.xmin || 0) + Number(det.box.xmax || 0)) * 0.5;
+        const sideY = (u - 0.5) * 14.0;
+        const fwdM = clamp(14.0 + (1.0 - Number(det.box.ymax || 0.7)) * 40.0, 10.0, 52.0);
+        mesh.visible = true;
+        mesh.position.set(pathCenter(fwdM) + sideY, elevFn(fwdM), -fwdM);
+      } else {
+        mesh.visible = false;
+      }
     }
 
     for (let i = 0; i < 2; i++) {

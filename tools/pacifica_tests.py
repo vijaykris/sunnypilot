@@ -1562,6 +1562,40 @@ def test_pacifica_companion_and_personal_signs():
         assert rv_tok in js_rv, f"reality_view.js missing {rv_tok}"
       for ar_tok in ("setVisionDetections", "isStopping", "evAccel"):
         assert ar_tok in js_ar, f"ar_view.js missing {ar_tok}"
+
+      # 9. v5 upgrades: sculpted Sprinter truck GLB, TripTracker math + V6 auto-log, /api/trip, /api/shortcut, Split view, Sign OCR
+      with urllib.request.urlopen(base_rv + "/static/models/traffic_truck.glb") as resp_trk:
+        trk_bytes = resp_trk.read()
+        assert resp_trk.status == 200 and len(trk_bytes) > 50_000, f"Bad traffic_truck.glb: {len(trk_bytes)}"
+      credits_txt = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/static/models/CREDITS.md").read_text(encoding="utf-8")
+      assert "Mercedes-Benz Sprinter" in credits_txt and "Savelliy 07" in credits_txt
+
+      tr_t = comp.TripTracker()
+      assert tr_t.update({"v_ego_mph": 36.0, "gear": "D", "engine_rpm": 0, "hv_kw": 20.0, "ev_soc_pct": 80, "brake_pad": False}, now_t=0.0) is None
+      assert tr_t.update({"v_ego_mph": 36.0, "gear": "D", "engine_rpm": 0, "hv_kw": 20.0, "ev_soc_pct": 80, "brake_pad": False}, now_t=1.0) is None
+      # 1 s of regen braking at -18 kW -> 5.0 Wh
+      assert tr_t.update({"v_ego_mph": 36.0, "gear": "D", "engine_rpm": 0, "hv_kw": -18.0, "ev_soc_pct": 80, "brake_pad": False}, now_t=2.0) is None
+      # Rising edge V6 start at high power (71 kW)
+      v6_ev = tr_t.update({"v_ego_mph": 36.0, "gear": "D", "engine_rpm": 1400, "hv_kw": 71.0, "ev_soc_pct": 78, "brake_pad": False}, now_t=3.0)
+      assert v6_ev is not None and "High Power" in v6_ev["cause"]
+      tsum = tr_t.summary()
+      assert abs(tsum["trip_miles"] - 0.03) < 0.005
+      assert abs(tsum["regen_wh"] - 5.0) < 0.2 and tsum["regen_brake_pct"] == 100
+      assert tsum["v6_count"] == 1 and tsum["peak_hv_kw"] == 71.0
+
+      trip_api = json.loads(urllib.request.urlopen(base_rv + "/api/trip").read().decode("utf-8"))
+      assert "ev_pct" in trip_api and "regen_brake_pct" in trip_api
+      sc_api = json.loads(urllib.request.urlopen(base_rv + "/api/shortcut").read().decode("utf-8"))
+      assert "spoken" in sc_api and "Pacifica ready" in sc_api["spoken"]
+      req_tr_reset = urllib.request.Request(base_rv + "/api/trip/reset", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+      assert json.loads(urllib.request.urlopen(req_tr_reset).read().decode("utf-8"))["trip_miles"] == 0.0
+
+      for tok in ("setView('split')", "view-split", "tripDrawer", "signPrompt"):
+        assert tok in comp.INDEX_HTML, f"INDEX_HTML missing {tok}"
+      vis_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/static/vision_ai.js").read_text(encoding="utf-8")
+      assert "detectSpeedLimitSign" in vis_src
+      for rv_tok in ("traffic_truck.glb", "makePedestrianGroup", "makeBrakeGlowTexture"):
+        assert rv_tok in js_rv, f"reality_view.js missing {rv_tok}"
     finally:
       srv_rv.shutdown()
       srv_rv.server_close()
