@@ -1058,6 +1058,7 @@ def test_pacifica_acc_assist(env):
   assert "speed_cap_mph=speed_cap_mph" in sd_src
   assert "pacificaEvRamp/permanent" in sd_src
   assert "Priority as AlertPriority" in sd_src and "AlertPriority.LOW" in sd_src
+  assert "0 < CS.vCruise < 250" in sd_src
   assert "speed_cap_mph: int | None = None" in icbm_src
   assert 'BigMultiToggle' in drv_src and '"ev ramp mode"' in drv_src
 

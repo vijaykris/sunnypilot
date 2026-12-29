@@ -607,11 +607,14 @@ class SelfdriveD:
         be.pressed and be.type in (ButtonType.accelCruise, ButtonType.decelCruise, ButtonType.setCruise)
         for be in CS.buttonEvents
       )
+      v_cruise_mph = round(CS.vCruise * CV.KPH_TO_MS * CV.MS_TO_MPH) if 0 < CS.vCruise < 250 else 0
+      lp_target_mph = round(self.sm['longitudinalPlanSP'].vTarget * CV.MS_TO_MPH)
+      eff_target_mph = min(lp_target_mph, v_cruise_mph) if (v_cruise_mph > 0 and lp_target_mph > 0) else v_cruise_mph
       acc_assist = self.pacifica_acc_assist.update_step(
-        enabled=self.enabled,
+        enabled=self.enabled and v_cruise_mph >= 20,
         is_metric=self.is_metric,
         v_ego=CS.vEgo,
-        v_target_mph=round(self.sm['longitudinalPlanSP'].vTarget * CV.MS_TO_MPH),
+        v_target_mph=eff_target_mph,
         v_cluster_mph=round(CS.cruiseState.speedCluster * CV.MS_TO_MPH),
         gas_pressed=CS.gasPressed,
         brake_pressed=CS.brakePressed,
