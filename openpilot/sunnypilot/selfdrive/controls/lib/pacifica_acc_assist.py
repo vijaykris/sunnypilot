@@ -28,12 +28,10 @@ from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_CTRL
 
 EV_RAMP_MODE_PATH = Path("/data/pacifica_ev_ramp_mode")
-EV_RAMP_MODE_ALWAYS_POPUP = "always + popup"
-EV_RAMP_MODE_RES_TRAFFIC = "res + traffic"
+EV_RAMP_MODE_ON = "on"
 EV_RAMP_MODE_OFF = "off"
 EV_RAMP_MODES = (
-  EV_RAMP_MODE_ALWAYS_POPUP,
-  EV_RAMP_MODE_RES_TRAFFIC,
+  EV_RAMP_MODE_ON,
   EV_RAMP_MODE_OFF,
 )
 
@@ -43,9 +41,12 @@ def read_ev_ramp_mode(path: Path = EV_RAMP_MODE_PATH) -> str:
     val = path.read_text(encoding="utf-8").strip()
     if val in EV_RAMP_MODES:
       return val
+    # Migrate any earlier mode value cleanly
+    if val in ("always + popup", "res + traffic"):
+      return EV_RAMP_MODE_ON
   except Exception:
     pass
-  return EV_RAMP_MODE_ALWAYS_POPUP
+  return EV_RAMP_MODE_ON
 
 
 def write_ev_ramp_mode(mode: str, path: Path = EV_RAMP_MODE_PATH) -> None:
@@ -58,12 +59,11 @@ def write_ev_ramp_mode(mode: str, path: Path = EV_RAMP_MODE_PATH) -> None:
   except Exception:
     pass
 
-# --- 1. EV-Only Smooth Acceleration Ramp ---
-EV_RAMP_LEAD_MPH = 8         # Keep cluster target <= vEgo + 8 mph while ramping up
-EV_RAMP_PULLDOWN_GAP_MPH = 12  # Only pull cluster down if cluster > vEgo + 12 mph (4 mph hysteresis)
-EV_RAMP_STEP_HYST_MPH = 2    # Avoid 1 mph cluster chatter while climbing
-EV_RAMP_FLOOR_MPH = 25       # Never hold below the 25 mph local-road SET floor
-EV_RAMP_LEAD_BLOCK_M = 60.0  # Do not pull dash down while pacing a close lead (keeps dash honest)
+# --- 1. EV-Only Smooth Acceleration Ramp (simple speed-following cap) ---
+EV_RAMP_LEAD_MPH = 6           # Keep cluster target <= vEgo + 6 mph so stock ACC stays in gentle EV power
+EV_RAMP_PULLDOWN_GAP_MPH = 10  # Pull cluster cap down only if > vEgo + 10 mph (4 mph hysteresis, zero chatter)
+EV_RAMP_STEP_HYST_MPH = 2      # Avoid 1 mph cluster chatter while climbing
+EV_RAMP_FLOOR_MPH = 25         # Never hold below the 25 mph local-road SET floor
 PAC_MIN_ACC_MPH = 20
 
 # --- 2. Lead-Vanished Anti-Surge ---
@@ -113,7 +113,6 @@ class PacificaAccAssist:
     self.ev_ramp_mode: str = read_ev_ramp_mode(self._mode_path)
     # Feature 1 state
     self._ev_ramp_cap_mph: int | None = None
-    self._user_ramp_bypass: bool = False
     # Feature 2 state
     self._holding_lead_s: float = 0.0
     self._prev_lead_present: bool = False
@@ -130,7 +129,6 @@ class PacificaAccAssist:
 
   def reset(self) -> None:
     self._ev_ramp_cap_mph = None
-    self._user_ramp_bypass = False
     self._holding_lead_s = 0.0
     self._prev_lead_present = False
     self._prev_lead_drel = 999.0
@@ -185,18 +183,14 @@ class PacificaAccAssist:
     self._red_light_cooldown_s = max(0.0, self._red_light_cooldown_s - self.dt)
     self._blinker_cooldown_s = max(0.0, self._blinker_cooldown_s - self.dt)
 
-    if not enabled or is_metric or brake_pressed or gas_pressed:
+    if not enabled or is_metric or brake_pressed or gas_pressed or v_cluster_mph < PAC_MIN_ACC_MPH:
       self.reset()
       return AccAssistOutput()
 
     if user_speed_button:
-      # Driver tapped +/- directly -> release anti-surge hold immediately;
-      # in "res + traffic" mode also bypass EV ramp until caught up so dash shows target directly.
+      # Driver tapped +/- directly -> release anti-surge hold immediately (EV ramp stays active)
       self._anti_surge_timer_s = 0.0
       self._anti_surge_cap_mph = None
-      if self.ev_ramp_mode == EV_RAMP_MODE_RES_TRAFFIC:
-        self._user_ramp_bypass = True
-        self._ev_ramp_cap_mph = None
 
     v_ego_mph = v_ego * CV.MS_TO_MPH
     profile = self._extract_model_profile(model_v_x, model_x)
@@ -313,29 +307,17 @@ class PacificaAccAssist:
         self._anti_surge_cap_mph = None
 
     # ------------------------------------------------------------------
-    # Feature 1: EV-Only Smooth Acceleration Ramp (open-road only, dash-honest)
+    # Feature 1: Simple Always-On EV Smooth Ramp (tracks vEgo + 6 mph)
     # ------------------------------------------------------------------
     ev_cap: int | None = None
-    pacing_close_lead = lead_present and lead_drel < EV_RAMP_LEAD_BLOCK_M
-    if self._user_ramp_bypass and (v_target_mph - v_ego_mph) <= EV_RAMP_LEAD_MPH:
-      self._user_ramp_bypass = False
-
-    ev_ramp_allowed = (
-      self.ev_ramp_mode != EV_RAMP_MODE_OFF
-      and not (self.ev_ramp_mode == EV_RAMP_MODE_RES_TRAFFIC and self._user_ramp_bypass)
-      and not pacing_close_lead
-      and v_target_mph > EV_RAMP_FLOOR_MPH
-    )
-    if ev_ramp_allowed:
+    if self.ev_ramp_mode == EV_RAMP_MODE_ON and v_target_mph > EV_RAMP_FLOOR_MPH:
       desired_cap = max(EV_RAMP_FLOOR_MPH, int(math.ceil(v_ego_mph + EV_RAMP_LEAD_MPH)))
       if desired_cap >= v_target_mph:
         self._ev_ramp_cap_mph = None
       elif self._ev_ramp_cap_mph is None:
-        # Engage EV ramp when accelerating in open air with a large speed gap
         if (v_target_mph - v_ego_mph) > EV_RAMP_PULLDOWN_GAP_MPH or (v_cluster_mph - v_ego_mph) > EV_RAMP_PULLDOWN_GAP_MPH:
           self._ev_ramp_cap_mph = min(v_target_mph, desired_cap)
       else:
-        # Climb smoothly as vEgo rises; pull down only if cluster/cap gets > 12 mph ahead
         if desired_cap >= self._ev_ramp_cap_mph + EV_RAMP_STEP_HYST_MPH:
           self._ev_ramp_cap_mph = min(v_target_mph, desired_cap)
         elif self._ev_ramp_cap_mph > int(math.ceil(v_ego_mph + EV_RAMP_PULLDOWN_GAP_MPH)):
@@ -353,7 +335,7 @@ class PacificaAccAssist:
     )
     popup_target = (
       v_target_mph
-      if (self.ev_ramp_mode == EV_RAMP_MODE_ALWAYS_POPUP and reason == "ev_ramp" and final_cap is not None and final_cap < v_target_mph)
+      if (self.ev_ramp_mode == EV_RAMP_MODE_ON and reason == "ev_ramp" and final_cap is not None and final_cap < v_target_mph)
       else None
     )
     return AccAssistOutput(

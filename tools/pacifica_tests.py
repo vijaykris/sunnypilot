@@ -916,43 +916,35 @@ def test_pacifica_acc_assist(env):
     kw.update(over)
     return kw
 
-  # 1. EV-Only Smooth Ramp: SET 2->25 and 41->45 are NOT held back; RES 20->55 ramps cleanly
-  a = mod.PacificaAccAssist(dt=0.01)
-  r_25 = a.update_step(**base_kw(v_ego=2.0 * MPH_TO_MS, v_target_mph=25, v_cluster_mph=20))
-  assert r_25.cluster_speed_cap_mph is None and not r_25.cancel_acc
-  r_45 = a.update_step(**base_kw(v_ego=41.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=41))
-  assert r_45.cluster_speed_cap_mph is None
-  # While pacing a close lead (25 m), EV ramp must NOT pull the dash down (keeps dash honest at 55!)
-  r_pace = a.update_step(**base_kw(v_ego=25.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55, lead_present=True, lead_drel=25.0))
-  assert r_pace.cluster_speed_cap_mph is None, f"Should keep dash honest behind close lead, got {r_pace}"
-  r_res = a.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55))
-  assert r_res.cluster_speed_cap_mph == 28 and r_res.reason == "ev_ramp", f"Got {r_res}"
-  # Manual + taps at 25 mph -> 55 mph in default "always + popup" mode keep EV ramp active + emit silent popup target
+  # 1. Simple Always-On EV Ramp (+6 mph ahead of vEgo, even behind traffic so lead pull-away stays EV)
   import tempfile
   with tempfile.TemporaryDirectory() as td:
     mp = Path(td) / "ev_ramp_mode"
+    a = mod.PacificaAccAssist(dt=0.01, mode_path=mp)
+    assert a.ev_ramp_mode == mod.EV_RAMP_MODE_ON
+    # Unset PCM frame (dash=0, vTarget=90) must NEVER flash Target: 90 mph!
+    r_unset = a.update_step(**base_kw(v_ego=18.0 * MPH_TO_MS, v_target_mph=90, v_cluster_mph=0))
+    assert r_unset.cluster_speed_cap_mph is None and r_unset.popup_target_mph is None
+    # SET 2->25 and 41->45 are NOT held back
+    r_25 = a.update_step(**base_kw(v_ego=2.0 * MPH_TO_MS, v_target_mph=25, v_cluster_mph=20))
+    assert r_25.cluster_speed_cap_mph is None and not r_25.cancel_acc
+    r_45 = a.update_step(**base_kw(v_ego=41.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=41))
+    assert r_45.cluster_speed_cap_mph is None
+    # Behind a 15 mph lead with target 55 mph -> ramps smoothly at 25 mph floor (prevents V6 kick-on when lead pulls away!)
+    r_lead = a.update_step(**base_kw(v_ego=15.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55, lead_present=True, lead_drel=18.0))
+    assert r_lead.cluster_speed_cap_mph == 25 and r_lead.popup_target_mph == 55 and r_lead.reason == "ev_ramp", f"Got {r_lead}"
+    # Manual + taps at 25 mph -> 55 mph ramp smoothly (+6 mph ahead: 31 -> 41 -> clears at 50+)
     a_tap = mod.PacificaAccAssist(dt=0.01, mode_path=mp)
-    assert a_tap.ev_ramp_mode == mod.EV_RAMP_MODE_ALWAYS_POPUP
     r_tap = a_tap.update_step(**base_kw(v_ego=25.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=31, user_speed_button=True))
-    assert r_tap.cluster_speed_cap_mph == 33 and r_tap.popup_target_mph == 55 and r_tap.reason == "ev_ramp", f"Got {r_tap}"
+    assert r_tap.cluster_speed_cap_mph == 31 and r_tap.popup_target_mph == 55 and r_tap.reason == "ev_ramp", f"Got {r_tap}"
     r_mid = a_tap.update_step(**base_kw(v_ego=35.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=35))
-    assert r_mid.cluster_speed_cap_mph == 43 and r_mid.popup_target_mph == 55
-    r_top = a_tap.update_step(**base_kw(v_ego=48.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=48))
+    assert r_mid.cluster_speed_cap_mph == 41 and r_mid.popup_target_mph == 55
+    r_top = a_tap.update_step(**base_kw(v_ego=50.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=50))
     assert r_top.cluster_speed_cap_mph is None and r_top.popup_target_mph is None
 
-    # Switch to "res + traffic" mode on disk -> hot-reloads within 1 s, runs on RES (no popup), bypasses on manual + tap
-    mod.write_ev_ramp_mode(mod.EV_RAMP_MODE_RES_TRAFFIC, path=mp)
-    assert mod.read_ev_ramp_mode(mp) == mod.EV_RAMP_MODE_RES_TRAFFIC
-    a_rt = mod.PacificaAccAssist(dt=0.01, mode_path=mp)
-    r_rt_res = a_rt.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55))
-    assert r_rt_res.cluster_speed_cap_mph == 28 and r_rt_res.popup_target_mph is None
-    r_rt_btn = a_rt.update_step(**base_kw(v_ego=25.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=31, user_speed_button=True))
-    assert r_rt_btn.cluster_speed_cap_mph is None and r_rt_btn.popup_target_mph is None
-    # Still bypassed at 38 mph until caught up within 8 mph
-    assert a_rt.update_step(**base_kw(v_ego=38.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55)).cluster_speed_cap_mph is None
-
-    # Switch to "off" mode -> EV ramp disabled completely
+    # Toggle to "off" mode -> EV ramp disabled completely
     mod.write_ev_ramp_mode(mod.EV_RAMP_MODE_OFF, path=mp)
+    assert mod.read_ev_ramp_mode(mp) == mod.EV_RAMP_MODE_OFF
     a_off = mod.PacificaAccAssist(dt=0.01, mode_path=mp)
     assert a_off.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55)).cluster_speed_cap_mph is None
 

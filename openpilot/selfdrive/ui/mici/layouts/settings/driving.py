@@ -37,8 +37,7 @@ class DrivingLayoutMici(NavScroller):
       "ev ramp mode",
       list(EV_RAMP_MODES),
       select_callback=write_ev_ramp_mode,
-      description="Always + Popup: EV ramp on RES, traffic clear, and manual + taps with silent target popup.\n"
-                  "RES + Traffic: EV ramp on RES and traffic clear only; manual + goes straight to dash.\n"
+      description="On: Always ramp ACC gently (+6 mph ahead of actual speed) to stay in electric mode, with a silent target popup.\n"
                   "Off: Disable EV ramp while keeping +5/-1, anti-surge, red-light, and blinker coast.",
     )
     self._ev_ramp_toggle.set_value(read_ev_ramp_mode())
