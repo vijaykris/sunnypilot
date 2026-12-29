@@ -102,10 +102,15 @@ class SelfdriveD:
 
     # TODO: de-couple selfdrived with card/conflate on carState without introducing controls mismatches
     self.car_state_sock = messaging.sub_sock('carState', timeout=20)
-    self.can_sock = messaging.sub_sock('can', conflate=False) if self.CP.brand == 'chrysler' else None
+    self.can_sock = (
+      messaging.sub_sock('can', conflate=False)
+      if (self.CP.brand == 'chrysler' and not self.CP.openpilotLongitudinalControl and not self.CP_SP.pcmCruiseSpeed)
+      else None
+    )
     self._can_hv_kw: float | None = None
     self._can_hv_kw_ts: float = 0.0
     self._can_engine_rpm: int = 0
+    self._can_rpm_ts: float = 0.0
 
     ignore = self.sensor_packets + self.gps_packets + ['alertDebug', 'lateralManeuverPlan'] + ['modelDataV2SP', 'longitudinalPlanSP']
     if SIMULATION:
@@ -628,15 +633,18 @@ class SelfdriveD:
             for m in can_msg.can:
               if m.src != 0:
                 continue
-              if m.address == 0x2BD and len(m.dat) >= 5 and m.dat[4] > 0:
+              if m.address == 0x2BD and len(m.dat) >= 5 and 0 < m.dat[4] < 255:
                 self._can_hv_kw = float(m.dat[4] - 128)
                 self._can_hv_kw_ts = now_t
               elif m.address == 0x108 and len(m.dat) >= 2:
                 self._can_engine_rpm = int.from_bytes(m.dat[0:2], "big")
+                self._can_rpm_ts = now_t
         except Exception:
           pass
         if self._can_hv_kw is not None and (now_t - self._can_hv_kw_ts) <= 0.6:
           hv_kw = self._can_hv_kw
+        if (now_t - self._can_rpm_ts) > 0.6:
+          self._can_engine_rpm = 0
       acc_assist = self.pacifica_acc_assist.update_step(
         enabled=self.enabled and v_cruise_mph >= 20,
         is_metric=self.is_metric,

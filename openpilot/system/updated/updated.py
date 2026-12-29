@@ -100,8 +100,9 @@ def run_with_progress(cmd: list[str], cwd: str | None, params: Params, prefix: s
       except Exception:
         pass
 
+  fd = proc.stdout.fileno()
   while True:
-    raw = proc.stdout.read(256)
+    raw = os.read(fd, 256)
     if not raw:
       break
     text = raw.decode("utf-8", errors="replace")

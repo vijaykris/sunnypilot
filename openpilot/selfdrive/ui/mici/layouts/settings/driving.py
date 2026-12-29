@@ -37,7 +37,7 @@ class DrivingLayoutMici(NavScroller):
       "ev ramp mode",
       list(EV_RAMP_MODES),
       select_callback=write_ev_ramp_mode,
-      description="On: Live CAN HV-power EV ramp (+12 mph brisk below 30 mph, tightening down to +3 mph near 56-64 kW HV to stay below V6 kick-on) with live kW popup.\n"
+      description="On: Live CAN HV-power EV ramp (+12 mph brisk below 30 mph, easing smoothly above 50-60 kW HV to stay below V6 kick-on) with live kW popup.\n"
                   "Off: Disable EV ramp while keeping +5/-1, anti-surge, red-light, and blinker coast.",
     )
     self._ev_ramp_toggle.set_value(read_ev_ramp_mode())
