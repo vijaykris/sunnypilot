@@ -1708,6 +1708,78 @@ def test_pacifica_companion_and_personal_signs():
         raise AssertionError("Oversized POST (>64KB) must return HTTP 400")
       except urllib.error.HTTPError as e:
         assert e.code == 400, f"Expected 400 for oversized POST, got {e.code}"
+
+      # 13. Security & SSE cap: CSRF Origin/Sec-Fetch-Site block, JSON Content-Type guard, SSE eviction, light split manifest
+      man = json.loads(urllib.request.urlopen(base_rv + "/manifest.json").read().decode("utf-8"))
+      assert man["start_url"] == "/?view=split" and man["background_color"] == "#f2f2f7", f"Unexpected manifest: {man}"
+
+      try:
+        req_csrf = urllib.request.Request(
+          base_rv + "/api/toggles",
+          data=b'{"ev_ramp":"off"}',
+          headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+          method="POST",
+        )
+        urllib.request.urlopen(req_csrf)
+        raise AssertionError("Cross-site POST with foreign Origin must return 403")
+      except urllib.error.HTTPError as e:
+        assert e.code == 403, f"Expected 403 for foreign Origin POST, got {e.code}"
+
+      try:
+        req_sfs = urllib.request.Request(
+          base_rv + "/api/toggles",
+          data=b'{"ev_ramp":"off"}',
+          headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+          method="POST",
+        )
+        urllib.request.urlopen(req_sfs)
+        raise AssertionError("Cross-site POST with Sec-Fetch-Site: cross-site must return 403")
+      except urllib.error.HTTPError as e:
+        assert e.code == 403, f"Expected 403 for Sec-Fetch-Site cross-site POST, got {e.code}"
+
+      try:
+        req_ct = urllib.request.Request(
+          base_rv + "/api/toggles",
+          data=b'ev_ramp=off',
+          headers={"Content-Type": "text/plain"},
+          method="POST",
+        )
+        urllib.request.urlopen(req_ct)
+        raise AssertionError("Non-JSON POST must return 415")
+      except urllib.error.HTTPError as e:
+        assert e.code == 415, f"Expected 415 for text/plain POST, got {e.code}"
+
+      req_ok_origin = urllib.request.Request(
+        base_rv + "/api/toggles",
+        data=b'{"ev_ramp":"on"}',
+        headers={"Content-Type": "application/json", "Origin": base_rv},
+        method="POST",
+      )
+      assert urllib.request.urlopen(req_ok_origin).status == 200
+
+      try:
+        req_del_csrf = urllib.request.Request(
+          base_rv + "/api/nav",
+          headers={"Origin": "https://evil.example"},
+          method="DELETE",
+        )
+        urllib.request.urlopen(req_del_csrf)
+        raise AssertionError("Cross-site DELETE must return 403")
+      except urllib.error.HTTPError as e:
+        assert e.code == 403, f"Expected 403 for cross-site DELETE, got {e.code}"
+
+      req_stop_beacon = urllib.request.Request(
+        base_rv + "/api/webrtc/stop",
+        data=b"{}",
+        method="POST",
+      )
+      assert urllib.request.urlopen(req_stop_beacon).status == 200
+
+      evs = [st_rv.register_sse_client() for _ in range(comp.MAX_SSE_CLIENTS + 2)]
+      assert evs[0].is_set() and evs[1].is_set(), "Oldest SSE clients must be evicted past MAX_SSE_CLIENTS"
+      assert not evs[-1].is_set(), "Newest SSE client must remain active"
+      for ev in evs:
+        st_rv.unregister_sse_client(ev)
     finally:
       srv_rv.shutdown()
       srv_rv.server_close()

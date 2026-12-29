@@ -56,6 +56,7 @@ DEFAULT_ROAD_FOCAL = 2648.0
 DEFAULT_WIDE_FOCAL = 567.0
 DEFAULT_CAM_HEIGHT_M = 1.22
 MAX_JSON_BODY_BYTES = 65536
+MAX_SSE_CLIENTS = 4
 _FILE_IO_LOCK = threading.Lock()
 
 
@@ -366,10 +367,10 @@ def delete_sign(sign_id: str, path: Path = DEFAULT_SIGN_MAP_PATH) -> bool:
 MANIFEST_JSON = json.dumps({
   "name": "Pacifica Companion",
   "short_name": "Pacifica",
-  "start_url": "/?view=reality",
+  "start_url": "/?view=split",
   "display": "fullscreen",
-  "background_color": "#0c0f15",
-  "theme_color": "#0c0f15",
+  "background_color": "#f2f2f7",
+  "theme_color": "#f2f2f7",
   "icons": [
     {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"},
   ],
@@ -2536,6 +2537,29 @@ class CompanionState:
     }
     self._webrtc_active = False
     self._webrtc_last_ping = 0.0
+    self._sse_clients: list[threading.Event] = []
+
+  def register_sse_client(self) -> threading.Event:
+    ev = threading.Event()
+    with self._lock:
+      self._sse_clients.append(ev)
+      while len(self._sse_clients) > MAX_SSE_CLIENTS:
+        old = self._sse_clients.pop(0)
+        old.set()
+    return ev
+
+  def unregister_sse_client(self, ev: threading.Event) -> None:
+    with self._lock:
+      try:
+        self._sse_clients.remove(ev)
+      except ValueError:
+        pass
+
+  def stop_all_sse_clients(self) -> None:
+    with self._lock:
+      for ev in self._sse_clients:
+        ev.set()
+      self._sse_clients.clear()
 
   def _read_cached(self, key: str, path: Path, loader: Callable[[], Any]) -> Any:
     try:
@@ -2821,9 +2845,10 @@ def make_handler(state: CompanionState):
         self.send_header("Connection", "close")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
+        client_stop = state.register_sse_client()
         sent = 0
         try:
-          while not state.stop_event.is_set():
+          while not state.stop_event.is_set() and not client_stop.is_set():
             payload = state.get_scene() if is_scene else state.get_live()
             chunk = f"data: {json.dumps(payload)}\n\n".encode("utf-8")
             self.wfile.write(chunk)
@@ -2831,10 +2856,12 @@ def make_handler(state: CompanionState):
             sent += 1
             if max_events > 0 and sent >= max_events:
               break
-            if state.stop_event.wait(interval_s):
+            if client_stop.wait(interval_s) or state.stop_event.is_set():
               break
         except (BrokenPipeError, ConnectionResetError, OSError):
           pass
+        finally:
+          state.unregister_sse_client(client_stop)
       elif path == "/api/signs":
         self._send_json(load_sign_map(state.sign_map_path))
       elif path == "/api/trip":
@@ -2893,8 +2920,30 @@ def make_handler(state: CompanionState):
       else:
         self._send_json({"error": "not found"}, 404)
 
+    def _is_cross_site_request(self) -> bool:
+      sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+      if sec_fetch == "cross-site":
+        return True
+      origin = (self.headers.get("Origin") or "").strip()
+      if origin:
+        if origin.lower() == "null":
+          return True
+        origin_netloc = urlparse(origin).netloc.lower()
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host and origin_netloc != host:
+          return True
+      return False
+
     def do_POST(self) -> None:
       path = urlparse(self.path).path
+      if path != "/api/webrtc/stop" and self._is_cross_site_request():
+        self._send_json({"error": "cross-site request blocked"}, 403)
+        return
+      if path in ("/api/signs", "/api/toggles", "/api/nav/destination", "/api/nav/maneuver", "/api/webrtc/start"):
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if not ctype.startswith("application/json"):
+          self._send_json({"error": "application/json required"}, 415)
+          return
       try:
         body = self._read_json()
       except Exception:
@@ -2984,6 +3033,9 @@ def make_handler(state: CompanionState):
         self._send_json({"error": "not found"}, 404)
 
     def do_DELETE(self) -> None:
+      if self._is_cross_site_request():
+        self._send_json({"error": "cross-site request blocked"}, 403)
+        return
       path = urlparse(self.path).path
       if path == "/api/nav":
         state.clear_nav_dest()
@@ -3368,6 +3420,7 @@ def main() -> None:
 
   def _handle_sigterm(_signum: int, _frame: object) -> None:
     stop_event.set()
+    state.stop_all_sse_clients()
     threading.Thread(target=server.shutdown, daemon=True).start()
 
   try:
