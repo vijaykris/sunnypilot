@@ -71,17 +71,22 @@ function roundRectPath(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function makeDemoArScene(tSec, demoBlinker) {
+function makeDemoArScene(tSec, demoBlinker, demoAlert = '') {
   const curve = Math.sin(tSec * 0.24) * 0.0022;
   const xs = [0, 4, 8, 12, 18, 25, 33, 42, 52, 64, 78, 95, 115];
   const path = xs.map(x => [x, +(curve * x * x).toFixed(2), 0.0]);
   const mkLane = (off) => xs.map(x => [x, +(curve * x * x + off).toFixed(2), 1.22]);
   const leadX = 28.0 + Math.sin(tSec * 0.65) * 3.0;
+  const isStop = demoAlert === 'stop';
+  const isGreen = demoAlert === 'green';
   return {
     v_ego_mph: 52.0,
     v_cruise_mph: 55,
     engaged: true,
+    mads_enabled: true,
+    mads_active: true,
     gear: 'D',
+    steer_deg: Math.round(curve * 3800 * 10) / 10,
     road_name: 'I-264 W (Demo)',
     speed_limit_mph: 55,
     speed_limit_source: 'personal',
@@ -89,6 +94,12 @@ function makeDemoArScene(tSec, demoBlinker) {
     ev_soc_pct: 74,
     engine_rpm: 0,
     brake_pad: false,
+    a_target: isStop ? -1.4 : (isGreen ? 0.85 : 0.1),
+    should_stop: isStop,
+    green_light_alert: isGreen,
+    lead_depart_alert: false,
+    ev_ramp_active: !isStop,
+    assist_reason: isStop ? 'red_light_stop' : '',
     left_blinker: demoBlinker === 'left',
     right_blinker: demoBlinker === 'right',
     left_blindspot: false,
@@ -110,7 +121,12 @@ function makeDemoArScene(tSec, demoBlinker) {
       { std: 0.2, pts: mkLane(6.35) },
     ],
     leads: [
-      { id: 'lead1', x: leadX, y: +(curve * leadX * leadX).toFixed(2), v_mph: 50, a: 0.0, primary: true },
+      {
+        id: 'lead1', x: leadX, y: +(curve * leadX * leadX).toFixed(2),
+        v_mph: 50, v_rel: -0.9,
+        t_gap: Math.round((leadX / (52.0 * 0.44704)) * 10) / 10,
+        a: isStop ? -2.2 : 0.0, primary: true,
+      },
     ],
     tracks: [
       { id: 101, x: 20.0, y: +(curve * 400 - 3.7).toFixed(2), v_rel: 2.0 },
@@ -128,12 +144,14 @@ export class ARView {
     this.cam = opts.camera || 'road';
     this.demoMode = !!opts.demoMode;
     this.demoBlinker = opts.demoBlinker || '';
+    this.demoAlert = opts.demoAlert || '';
     this.demoClock = 2.8;
+    this.visionDets = [];
     this.running = false;
     this.rafId = 0;
     this.lastTs = 0;
     this.scrollDist = 0;
-    this.sceneData = makeDemoArScene(this.demoClock, this.demoBlinker);
+    this.sceneData = makeDemoArScene(this.demoClock, this.demoBlinker, this.demoAlert);
 
     this.resize();
     window.addEventListener('resize', () => this.resize());
@@ -145,6 +163,14 @@ export class ARView {
 
   setDemoMode(enabled) {
     this.demoMode = !!enabled;
+  }
+
+  setDemoAlert(alert) {
+    this.demoAlert = alert || '';
+  }
+
+  setVisionDetections(dets) {
+    this.visionDets = Array.isArray(dets) ? dets : [];
   }
 
   updateScene(data) {
@@ -210,14 +236,20 @@ export class ARView {
       offY = 0;
     }
 
-    return (x, y, z) => {
-      const px = mat[0][0] * x + mat[0][1] * y + mat[0][2] * z;
-      const py = mat[1][0] * x + mat[1][1] * y + mat[1][2] * z;
-      const pz = mat[2][0] * x + mat[2][1] * y + mat[2][2] * z;
-      if (pz < 0.8) return null;
-      const u = px / pz;
-      const v = py / pz;
-      return [offX + u * drawW, offY + v * drawH];
+    return {
+      project: (x, y, z) => {
+        const px = mat[0][0] * x + mat[0][1] * y + mat[0][2] * z;
+        const py = mat[1][0] * x + mat[1][1] * y + mat[1][2] * z;
+        const pz = mat[2][0] * x + mat[2][1] * y + mat[2][2] * z;
+        if (pz < 0.8) return null;
+        const u = px / pz;
+        const v = py / pz;
+        return [offX + u * drawW, offY + v * drawH];
+      },
+      offX,
+      offY,
+      drawW,
+      drawH,
     };
   }
 
@@ -358,15 +390,88 @@ export class ARView {
     ctx.restore();
   }
 
+  _drawVisionOverlays(ctx, cover) {
+    if (!this.visionDets || !this.visionDets.length) return;
+    for (const det of this.visionDets) {
+      const label = String(det.label || '');
+      if (label === 'car') continue; // Radar already locks the primary car cleanly
+      const b = det.box;
+      if (!b) continue;
+      const x0 = cover.offX + Number(b.xmin || 0) * cover.drawW;
+      const y0 = cover.offY + Number(b.ymin || 0) * cover.drawH;
+      const x1 = cover.offX + Number(b.xmax || 0) * cover.drawW;
+      const y1 = cover.offY + Number(b.ymax || 0) * cover.drawH;
+      const bw = Math.max(12, x1 - x0);
+      const bh = Math.max(12, y1 - y0);
+
+      let color = '#60a5fa';
+      let tag = label.toUpperCase();
+      if (label === 'traffic light') {
+        const lc = det.color || 'unknown';
+        if (lc === 'red') { color = '#ef4444'; tag = 'RED LIGHT'; }
+        else if (lc === 'yellow') { color = '#fbbf24'; tag = 'YELLOW LIGHT'; }
+        else if (lc === 'green') { color = '#22c55e'; tag = 'GREEN LIGHT'; }
+        else { color = '#94a3b8'; tag = 'SIGNAL'; }
+      } else if (label === 'person' || label === 'bicycle' || label === 'motorcycle') {
+        color = '#fb923c';
+        tag = label === 'person' ? 'PEDESTRIAN' : (label === 'bicycle' ? 'CYCLIST' : 'MOTORCYCLE');
+      } else if (label === 'stop sign') {
+        color = '#ef4444';
+        tag = 'STOP SIGN';
+      } else if (label === 'truck' || label === 'bus') {
+        color = '#38bdf8';
+        tag = label.toUpperCase();
+      }
+
+      const arm = Math.max(5, Math.min(14, bw * 0.22));
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 8;
+      ctx.lineWidth = 2.0;
+      const corners = [
+        [[x0, y0 + arm], [x0, y0], [x0 + arm, y0]],
+        [[x0 + bw - arm, y0], [x0 + bw, y0], [x0 + bw, y0 + arm]],
+        [[x0, y0 + bh - arm], [x0, y0 + bh], [x0 + arm, y0 + bh]],
+        [[x0 + bw - arm, y0 + bh], [x0 + bw, y0 + bh], [x0 + bw, y0 + bh - arm]],
+      ];
+      for (const c of corners) {
+        ctx.beginPath();
+        ctx.moveTo(c[0][0], c[0][1]);
+        ctx.lineTo(c[1][0], c[1][1]);
+        ctx.lineTo(c[2][0], c[2][1]);
+        ctx.stroke();
+      }
+      ctx.shadowBlur = 0;
+      ctx.font = '800 10px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      const tw = ctx.measureText(tag).width + 12;
+      const th = 18;
+      const px = x0 + (bw - tw) * 0.5;
+      const py = Math.max(56, y0 - th - 4);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.1;
+      roundRectPath(ctx, px, py, tw, th, 999);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#f8fafc';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(tag, px + tw * 0.5, py + th * 0.5 + 0.5);
+      ctx.restore();
+    }
+  }
+
   _render(dt, nowMs) {
     if (this.demoMode) {
       this.demoClock += dt;
-      this.sceneData = makeDemoArScene(this.demoClock, this.demoBlinker);
+      this.sceneData = makeDemoArScene(this.demoClock, this.demoBlinker, this.demoAlert);
     }
     const d = this.sceneData || {};
     const ctx = this.ctx;
     const hM = Number((d.calib && d.calib.height_m) || 1.22);
-    const proj = this._makeProjector(d.calib);
+    const cover = this._makeProjector(d.calib);
+    const proj = cover.project;
 
     const vMs = Number(d.v_ego_mph || 0) * 0.44704;
     this.scrollDist += vMs * dt;
@@ -398,11 +503,12 @@ export class ARView {
 
     const pathPts = (d.path && d.path.length >= 2) ? d.path : [[0, 0, 0], [30, 0, 0], [80, 0, 0]];
     const engaged = !!d.engaged;
+    const goPulse = Boolean(d.green_light_alert || d.lead_depart_alert);
     const leads = Array.isArray(d.leads) ? d.leads : [];
     const primaryLead = leads.find(l => l.primary) || leads[0] || null;
     const maxPathX = primaryLead ? clamp(Number(primaryLead.x) - 2.6, 8.0, 92.0) : 78.0;
 
-    // 1. Live lane lines (ego lanes glow electric cyan-blue when engaged!)
+    // 1. Live lane lines (ego lanes glow electric cyan-blue when engaged, emerald pulse on go alert!)
     const lanes = Array.isArray(d.lane_lines) ? d.lane_lines : [];
     for (let i = 0; i < lanes.length; i++) {
       const ln = lanes[i];
@@ -411,7 +517,13 @@ export class ARView {
       const prob = Number(ln.prob ?? 0.5);
       const isEgo = (i === 1 || i === 2);
       ctx.save();
-      if (isEgo && engaged) {
+      if (isEgo && goPulse) {
+        const gp = 0.72 + Math.sin(nowMs * 0.012) * 0.25;
+        ctx.strokeStyle = `rgba(34, 197, 94, ${gp})`;
+        ctx.shadowColor = '#22c55e';
+        ctx.shadowBlur = 14;
+        ctx.lineWidth = 3.6;
+      } else if (isEgo && engaged) {
         ctx.strokeStyle = `rgba(56, 189, 248, ${clamp(prob, 0.25, 1.0) * 0.92})`;
         ctx.shadowColor = '#38bdf8';
         ctx.shadowBlur = 10;
@@ -445,15 +557,28 @@ export class ARView {
       this._drawRibbon(ctx, proj, lcPts, 1.45, hM, 56, col, edge, edge);
     }
 
-    // 3. Tesla FSD luminous electric-blue driving path ribbon
-    const warn = primaryLead && Number(primaryLead.a || 0) < -1.8;
+    // 3. Dynamic acceleration-colored FSD path ribbon (emerald EV accel, red/amber stop/brake, blue cruising)
+    const aTarget = d.a_target != null ? Number(d.a_target) : 0;
+    const rpm = Number(d.engine_rpm || 0);
+    const assistReason = String(d.assist_reason || '');
+    const isStopping = Boolean(d.should_stop || assistReason === 'red_light_stop' || assistReason === 'queue_slow');
+    const warn = isStopping || aTarget < -0.6 || (primaryLead && Number(primaryLead.a || 0) < -1.8);
+    const evAccel = !warn && aTarget > 0.35 && rpm < 400;
     const pBot = proj(4, 0, hM);
     const pTop = proj(maxPathX, samplePolylineYZ(pathPts, maxPathX)[0], hM);
     const grad = ctx.createLinearGradient(0, pBot ? pBot[1] : this.h, 0, pTop ? pTop[1] : this.h * 0.45);
-    if (warn) {
+    if (isStopping) {
+      grad.addColorStop(0.0, 'rgba(239, 68, 68, 0.78)');
+      grad.addColorStop(0.6, 'rgba(248, 113, 113, 0.48)');
+      grad.addColorStop(1.0, 'rgba(239, 68, 68, 0.10)');
+    } else if (warn) {
       grad.addColorStop(0.0, 'rgba(245, 158, 11, 0.72)');
       grad.addColorStop(0.6, 'rgba(251, 191, 36, 0.46)');
       grad.addColorStop(1.0, 'rgba(245, 158, 11, 0.08)');
+    } else if (evAccel) {
+      grad.addColorStop(0.0, 'rgba(16, 185, 129, 0.76)');
+      grad.addColorStop(0.55, 'rgba(52, 211, 153, 0.52)');
+      grad.addColorStop(1.0, 'rgba(16, 185, 129, 0.10)');
     } else if (engaged) {
       grad.addColorStop(0.0, 'rgba(37, 99, 235, 0.78)');
       grad.addColorStop(0.55, 'rgba(56, 189, 248, 0.56)');
@@ -462,11 +587,31 @@ export class ARView {
       grad.addColorStop(0.0, 'rgba(148, 163, 184, 0.42)');
       grad.addColorStop(1.0, 'rgba(148, 163, 184, 0.05)');
     }
-    this._drawRibbon(
-      ctx, proj, pathPts, 0.96, hM, maxPathX, grad,
-      warn ? 'rgba(251, 191, 36, 0.95)' : (engaged ? 'rgba(125, 211, 252, 0.95)' : 'rgba(203, 213, 225, 0.55)'),
-      warn ? '#f59e0b' : '#38bdf8'
-    );
+    const edgeCol = isStopping ? 'rgba(252, 165, 165, 0.95)' : (warn ? 'rgba(251, 191, 36, 0.95)' : (evAccel ? 'rgba(110, 231, 183, 0.95)' : (engaged ? 'rgba(125, 211, 252, 0.95)' : 'rgba(203, 213, 225, 0.55)')));
+    const glowCol = isStopping ? '#ef4444' : (warn ? '#f59e0b' : (evAccel ? '#10b981' : '#38bdf8'));
+    this._drawRibbon(ctx, proj, pathPts, 0.96, hM, maxPathX, grad, edgeCol, glowCol);
+
+    // 3b. Perspective glowing red stop bar across ego lane
+    if (isStopping) {
+      const stopX = clamp(primaryLead ? Number(primaryLead.x) - 3.6 : 22.0, 10.0, 38.0);
+      const [sy, sz] = samplePolylineYZ(pathPts, stopX);
+      const sL = proj(stopX, sy - 1.75, sz + hM);
+      const sR = proj(stopX, sy + 1.75, sz + hM);
+      if (sL && sR) {
+        const pulse = 0.65 + Math.sin(nowMs * 0.009) * 0.25;
+        ctx.save();
+        ctx.strokeStyle = `rgba(248, 113, 113, ${pulse})`;
+        ctx.shadowColor = '#ef4444';
+        ctx.shadowBlur = 16;
+        ctx.lineWidth = 6.0;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(sL[0], sL[1]);
+        ctx.lineTo(sR[0], sR[1]);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
 
     // 4. Crisp luminous perspective chevrons scrolling along the blue path ribbon (never collide with lead bracket!)
     const numChev = 5;
@@ -483,8 +628,8 @@ export class ARView {
       if (!pTip || !pWingL || !pWingR) continue;
       const alpha = (1.0 - clamp((fx - 5.5) / Math.max(10, maxPathX - 4), 0, 0.72)) * (engaged ? 0.92 : 0.42);
       ctx.save();
-      ctx.strokeStyle = warn ? `rgba(253, 224, 71, ${alpha})` : `rgba(186, 230, 253, ${alpha})`;
-      ctx.shadowColor = warn ? '#f59e0b' : '#38bdf8';
+      ctx.strokeStyle = isStopping ? `rgba(254, 202, 202, ${alpha})` : (warn ? `rgba(253, 224, 71, ${alpha})` : (evAccel ? `rgba(167, 243, 208, ${alpha})` : `rgba(186, 230, 253, ${alpha})`));
+      ctx.shadowColor = glowCol;
       ctx.shadowBlur = 12;
       ctx.lineWidth = Math.max(1.8, 3.6 - i * 0.35);
       ctx.lineJoin = 'round';
@@ -497,7 +642,7 @@ export class ARView {
       ctx.restore();
     }
 
-    // 5. Primary radar lead lock bracket + floating distance/speed pill
+    // 5. Primary radar lead lock bracket + floating distance / time-gap / speed pill
     if (primaryLead) {
       const lx = Number(primaryLead.x || 0);
       const ly = Number(primaryLead.y || 0);
@@ -516,7 +661,6 @@ export class ARView {
         ctx.shadowColor = warn ? '#f59e0b' : '#3b82f6';
         ctx.shadowBlur = 10;
         ctx.lineWidth = 2.2;
-        // 4 clean corner brackets
         const corners = [
           [[x0, y0 + arm], [x0, y0], [x0 + arm, y0]],
           [[x0 + bw - arm, y0], [x0 + bw, y0], [x0 + bw, y0 + arm]],
@@ -532,8 +676,13 @@ export class ARView {
         }
         ctx.restore();
 
-        // Crisp pill above lead car
-        const label = `${Math.round(lx)} m · ${Math.round(Number(primaryLead.v_mph || 0))} mph`;
+        // Crisp pill above lead car with time gap
+        const vEgoMph = Number(d.v_ego_mph || 0);
+        let tGap = primaryLead.t_gap != null ? Number(primaryLead.t_gap) : null;
+        if (tGap == null && vEgoMph > 4.0) tGap = lx / (vEgoMph * 0.44704);
+        const label = (tGap != null && tGap > 0 && tGap < 15)
+          ? `${Math.round(lx)} m · ${tGap.toFixed(1)} s · ${Math.round(Number(primaryLead.v_mph || 0))} mph`
+          : `${Math.round(lx)} m · ${Math.round(Number(primaryLead.v_mph || 0))} mph`;
         ctx.save();
         ctx.font = '700 11.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
         const tw = ctx.measureText(label).width;
@@ -555,7 +704,10 @@ export class ARView {
       }
     }
 
-    // 6. Subtle bottom-corner blind-spot radar sweep glow (like FSD v15 screenshot!)
+    // 5b. On-phone VisionAI object overlays (trucks, buses, pedestrians, signals, stop signs)
+    this._drawVisionOverlays(ctx, cover);
+
+    // 6. Subtle bottom-corner blind-spot radar sweep glow
     if (d.left_blindspot) {
       const g = ctx.createRadialGradient(this.w * 0.02, this.h * 0.96, 12, this.w * 0.02, this.h * 0.96, this.w * 0.34);
       g.addColorStop(0, 'rgba(239, 68, 68, 0.42)');

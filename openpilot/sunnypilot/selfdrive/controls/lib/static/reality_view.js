@@ -53,6 +53,10 @@ const THEMES = {
     edgeColor: new THREE.Color('#64748b'),
     pathCore: new THREE.Color('#60a5fa'),
     pathGlow: new THREE.Color('#2563eb'),
+    pathAccel: new THREE.Color('#10b981'),
+    pathAccelGlow: new THREE.Color('#059669'),
+    pathStop: new THREE.Color('#ef4444'),
+    pathStopGlow: new THREE.Color('#b91c1c'),
     pathWarn: new THREE.Color('#f59e0b'),
     egoPaint: 0x363c48,      // True Granite Crystal Metallic charcoal
     trafficPaint: 0xaab3c2,  // Tesla ghost-silver
@@ -78,6 +82,10 @@ const THEMES = {
     edgeColor: new THREE.Color('#94a3b8'),
     pathCore: new THREE.Color('#60a5fa'),
     pathGlow: new THREE.Color('#2563eb'),
+    pathAccel: new THREE.Color('#059669'),
+    pathAccelGlow: new THREE.Color('#047857'),
+    pathStop: new THREE.Color('#dc2626'),
+    pathStopGlow: new THREE.Color('#991b1b'),
     pathWarn: new THREE.Color('#d97706'),
     egoPaint: 0x3d4452,      // True Granite Crystal Metallic charcoal
     trafficPaint: 0xf4f6f9,  // Tesla crisp alabaster-silver
@@ -178,26 +186,38 @@ function buildRibbonGeo(numLen, numLat) {
   return geo;
 }
 
-function samplePolylineY(pts, fwd) {
-  if (!pts || pts.length === 0) return 0;
-  if (pts.length === 1) return pts[0][1];
-  if (fwd <= pts[0][0]) return pts[0][1];
+function samplePolylineYZ(pts, fwd) {
+  if (!pts || pts.length === 0) return [0, 0];
+  if (pts.length === 1) return [Number(pts[0][1] || 0), Number(pts[0][2] || 0)];
+  if (fwd <= pts[0][0]) return [Number(pts[0][1] || 0), Number(pts[0][2] || 0)];
   for (let i = 0; i < pts.length - 1; i++) {
     const a = pts[i];
     const b = pts[i + 1];
     if (fwd <= b[0]) {
       const span = Math.max(0.001, b[0] - a[0]);
       const t = (fwd - a[0]) / span;
-      return a[1] + (b[1] - a[1]) * t;
+      return [
+        Number(a[1] || 0) + (Number(b[1] || 0) - Number(a[1] || 0)) * t,
+        Number(a[2] || 0) + (Number(b[2] || 0) - Number(a[2] || 0)) * t,
+      ];
     }
   }
   const last = pts[pts.length - 1];
   const prev = pts[pts.length - 2];
-  const slope = (last[1] - prev[1]) / Math.max(0.001, last[0] - prev[0]);
-  return last[1] + clamp(slope, -0.35, 0.35) * (fwd - last[0]);
+  const span = Math.max(0.001, last[0] - prev[0]);
+  const slopeY = (Number(last[1] || 0) - Number(prev[1] || 0)) / span;
+  const slopeZ = (Number(last[2] || 0) - Number(prev[2] || 0)) / span;
+  return [
+    Number(last[1] || 0) + clamp(slopeY, -0.35, 0.35) * (fwd - last[0]),
+    Number(last[2] || 0) + clamp(slopeZ, -0.15, 0.15) * (fwd - last[0]),
+  ];
 }
 
-function updateRibbonVertices(geo, numLen, numLat, centerFn, halfWidthFn, yOffset, minFwd, maxFwd) {
+function samplePolylineY(pts, fwd) {
+  return samplePolylineYZ(pts, fwd)[0];
+}
+
+function updateRibbonVertices(geo, numLen, numLat, centerFn, halfWidthFn, yOffset, minFwd, maxFwd, elevFn) {
   const attr = geo.attributes.position;
   const arr = attr.array;
   for (let i = 0; i <= numLen; i++) {
@@ -205,15 +225,112 @@ function updateRibbonVertices(geo, numLen, numLat, centerFn, halfWidthFn, yOffse
     const fwd = minFwd + (maxFwd - minFwd) * (t * 0.55 + t * t * 0.45);
     const cx = centerFn(fwd);
     const hw = halfWidthFn(fwd, t);
+    const ey = yOffset + (elevFn ? elevFn(fwd) : 0);
     for (let j = 0; j <= numLat; j++) {
       const u = (j / numLat) * 2.0 - 1.0;
       const idx = (i * (numLat + 1) + j) * 3;
       arr[idx] = cx + u * hw;
-      arr[idx + 1] = yOffset;
+      arr[idx + 1] = ey;
       arr[idx + 2] = -fwd;
     }
   }
   attr.needsUpdate = true;
+}
+
+function makeTruckSlot(themeName) {
+  const th = THEMES[themeName];
+  const group = new THREE.Group();
+  const bodyMat = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(th.trafficPaint),
+    metalness: 0.22,
+    roughness: 0.38,
+    clearcoat: 0.4,
+    clearcoatRoughness: 0.25,
+  });
+  const cabMat = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(th.trafficPaint).multiplyScalar(0.92),
+    metalness: 0.28,
+    roughness: 0.34,
+    clearcoat: 0.5,
+  });
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0x0f172a),
+    metalness: 0.35,
+    roughness: 0.08,
+    transparent: true,
+    opacity: 0.9,
+  });
+  const tireMat = new THREE.MeshStandardMaterial({ color: 0x181b21, roughness: 0.85, metalness: 0.08 });
+  const tailMat = new THREE.MeshStandardMaterial({
+    color: 0x88131a, emissive: 0xff2a2a, emissiveIntensity: 0.55, roughness: 0.3,
+  });
+
+  // Cargo box trailer (Tesla ghost-silver semi look)
+  const box = new THREE.Mesh(new THREE.BoxGeometry(2.45, 2.75, 8.2), bodyMat);
+  box.position.set(0, 1.98, 1.25);
+  box.castShadow = true;
+  box.receiveShadow = true;
+  group.add(box);
+
+  // Tractor cab in front (-Z)
+  const cab = new THREE.Mesh(new THREE.BoxGeometry(2.35, 2.05, 2.75), cabMat);
+  cab.position.set(0, 1.55, -4.35);
+  cab.castShadow = true;
+  group.add(cab);
+
+  const wind = new THREE.Mesh(new THREE.BoxGeometry(2.05, 0.72, 0.12), glassMat);
+  wind.position.set(0, 1.95, -5.72);
+  group.add(wind);
+
+  const wheelGeo = new THREE.CylinderGeometry(0.48, 0.48, 0.34, 16);
+  wheelGeo.rotateZ(Math.PI / 2);
+  for (const [wx, wz] of [[-1.18, 4.3], [1.18, 4.3], [-1.18, 2.9], [1.18, 2.9], [-1.15, -3.5], [1.15, -3.5], [-1.15, -5.0], [1.15, -5.0]]) {
+    const w = new THREE.Mesh(wheelGeo, tireMat);
+    w.position.set(wx, 0.48, wz);
+    w.castShadow = true;
+    group.add(w);
+  }
+
+  for (const tx of [-0.95, 0.95]) {
+    const tl = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.14, 0.08), tailMat);
+    tl.position.set(tx, 0.92, 5.36);
+    group.add(tl);
+  }
+
+  const haloMat = new THREE.MeshBasicMaterial({
+    color: 0x3b82f6, transparent: true, opacity: 0.0, depthWrite: false, side: THREE.DoubleSide,
+  });
+  const halo = new THREE.Mesh(new THREE.RingGeometry(1.5, 1.64, 48), haloMat);
+  halo.rotation.x = -Math.PI / 2;
+  halo.scale.set(1.08, 3.85, 1.0);
+  halo.position.y = 0.032;
+  group.add(halo);
+
+  return { group, paintMats: [bodyMat, cabMat], brakeMats: [tailMat], haloMat };
+}
+
+function makeSpeedSignTexture(mph) {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 320;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, 256, 320);
+  ctx.strokeStyle = '#111827';
+  ctx.lineWidth = 14;
+  ctx.strokeRect(12, 12, 232, 296);
+  ctx.fillStyle = '#111827';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '800 36px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+  ctx.fillText('SPEED', 128, 66);
+  ctx.fillText('LIMIT', 128, 108);
+  ctx.font = '900 128px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+  ctx.fillText(String(mph), 128, 224);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 /**
@@ -382,21 +499,27 @@ function cloneAndStyleVehicle(template, isEgo, themeName) {
   return { group: root, paintMats, brakeMats, strip, stripMat, haloMat, size };
 }
 
-function makeDemoScene(tSec) {
+function makeDemoScene(tSec, demoAlert = '') {
   const curve = Math.sin(tSec * 0.24) * 0.0030;
   const vMph = 52.0 + Math.sin(tSec * 0.55) * 4.2;
   const hvKw = 26.0 + Math.sin(tSec * 0.65) * 18.0;
   const xs = [0, 3, 7, 12, 18, 25, 33, 42, 52, 64, 78, 92, 108, 125];
-  const path = xs.map(x => [x, curve * x * x]);
-  const mkLane = (off) => xs.map(x => [x, curve * x * x + off]);
+  const mkElevZ = (x) => -Math.sin(Math.min(Math.PI, (x / 120) * Math.PI)) * 1.45;
+  const path = xs.map(x => [x, curve * x * x, +(mkElevZ(x)).toFixed(2)]);
+  const mkLane = (off) => xs.map(x => [x, curve * x * x + off, +(1.22 + mkElevZ(x)).toFixed(2)]);
   const leadX = 24.5 + Math.sin(tSec * 0.7) * 3.0;
   const passX = ((tSec * 5.8) % 88) - 6;
   const bsRightActive = Math.sin(tSec * 0.42) > 0.15;
+  const isStop = demoAlert === 'stop';
+  const isGreen = demoAlert === 'green';
+  const vMs = Math.max(1.0, vMph * 0.44704);
 
   return {
     v_ego_mph: Math.round(vMph * 10) / 10,
     v_cruise_mph: 55,
     engaged: true,
+    mads_enabled: true,
+    mads_active: true,
     gear: 'D',
     steer_deg: Math.round(curve * 3800 * 10) / 10,
     road_name: 'Shore Dr (Demo)',
@@ -406,7 +529,13 @@ function makeDemoScene(tSec) {
     ev_soc_pct: 74,
     engine_rpm: 0,
     brake_pad: false,
-    brake_pressed: false,
+    brake_pressed: isStop,
+    a_target: isStop ? -1.4 : (isGreen ? 0.85 : Math.round(Math.sin(tSec * 0.5) * 0.65 * 100) / 100),
+    should_stop: isStop,
+    green_light_alert: isGreen,
+    lead_depart_alert: false,
+    ev_ramp_active: hvKw > 32 && !isStop,
+    assist_reason: isStop ? 'red_light_stop' : '',
     left_blinker: false,
     right_blinker: false,
     left_blindspot: false,
@@ -427,7 +556,12 @@ function makeDemoScene(tSec) {
       { std: 0.2, pts: mkLane(6.3) },
     ],
     leads: [
-      { id: 'lead1', x: leadX, y: curve * leadX * leadX, v_mph: Math.round(vMph - 2), a: 0.0, primary: true },
+      {
+        id: 'lead1', x: leadX, y: curve * leadX * leadX,
+        v_mph: Math.round(vMph - 2), v_rel: -0.9,
+        t_gap: Math.round((leadX / vMs) * 10) / 10,
+        a: isStop ? -2.2 : 0.0, primary: true,
+      },
     ],
     tracks: [
       { id: 101, x: passX, y: curve * Math.max(0, passX) ** 2 - 3.7, v_rel: 3.5 },
@@ -443,14 +577,19 @@ export class RealityView {
     this.themeName = opts.theme === 'light' ? 'light' : 'dark';
     this.demoMode = !!opts.demoMode;
     this.demoBlinker = opts.demoBlinker || '';
+    this.demoAlert = opts.demoAlert || '';
     this.leadTagEl = opts.leadTagEl || null;
     this.onCameraStateChange = opts.onCameraStateChange || null;
     this.running = false;
     this.rafId = 0;
     this.lastFrameTs = 0;
+    this.lastSceneTs = 0;
     this.scrollDist = 0;
     this.demoClock = 3.2;
-    this.sceneData = makeDemoScene(this.demoClock);
+    this.visionDets = [];
+    this._signFwd = 58.0;
+    this._signMph = 0;
+    this.sceneData = makeDemoScene(this.demoClock, this.demoAlert);
     this.smoothVEgo = 0;
 
     // WebGL2 PBR Renderer with soft real-time shadows
@@ -781,6 +920,51 @@ export class RealityView {
     this._lcSide = -1;
     this._lcOpacity = 0.0;
 
+    // 3D glowing red stop-line bar across ego lane (should_stop / red_light_stop / queue_slow)
+    this.stopBarMat = new THREE.MeshBasicMaterial({
+      color: 0xef4444, transparent: true, opacity: 0.0, depthWrite: false, side: THREE.DoubleSide,
+    });
+    this.stopBarMesh = new THREE.Mesh(new THREE.PlaneGeometry(3.8, 0.34), this.stopBarMat);
+    this.stopBarMesh.rotation.x = -Math.PI / 2;
+    this.stopBarMesh.renderOrder = 4;
+    this.stopBarMesh.visible = false;
+    this.scene.add(this.stopBarMesh);
+
+    // 3D roadside US Speed Limit sign scrolling past on right shoulder
+    this.speedSignGroup = new THREE.Group();
+    const signPole = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.055, 0.065, 3.0, 10),
+      new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.65, roughness: 0.4 })
+    );
+    signPole.position.y = 1.5;
+    signPole.castShadow = true;
+    this.speedSignGroup.add(signPole);
+    this._speedSignFaceMat = new THREE.MeshBasicMaterial({ map: makeSpeedSignTexture(55), side: THREE.DoubleSide });
+    const signBoard = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 1.44), this._speedSignFaceMat);
+    signBoard.position.set(0, 2.75, 0.06);
+    this.speedSignGroup.add(signBoard);
+    this.speedSignGroup.visible = false;
+    this.scene.add(this.speedSignGroup);
+
+    // Floating 3D traffic-light indicator beacon (driven by optional on-phone VisionAI)
+    this.tlBeaconGroup = new THREE.Group();
+    const tlHousing = new THREE.Mesh(
+      new THREE.BoxGeometry(0.56, 1.38, 0.34),
+      new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.5, metalness: 0.4 })
+    );
+    this.tlBeaconGroup.add(tlHousing);
+    this._tlOrbs = {
+      red: new THREE.Mesh(new THREE.SphereGeometry(0.16, 16, 16), new THREE.MeshBasicMaterial({ color: 0xef4444 })),
+      yellow: new THREE.Mesh(new THREE.SphereGeometry(0.16, 16, 16), new THREE.MeshBasicMaterial({ color: 0xfbbf24 })),
+      green: new THREE.Mesh(new THREE.SphereGeometry(0.16, 16, 16), new THREE.MeshBasicMaterial({ color: 0x22c55e })),
+    };
+    this._tlOrbs.red.position.set(0, 0.40, 0.14);
+    this._tlOrbs.yellow.position.set(0, 0.0, 0.14);
+    this._tlOrbs.green.position.set(0, -0.40, 0.14);
+    this.tlBeaconGroup.add(this._tlOrbs.red, this._tlOrbs.yellow, this._tlOrbs.green);
+    this.tlBeaconGroup.visible = false;
+    this.scene.add(this.tlBeaconGroup);
+
     // Traffic pools (populated cleanly once .glb models finish loading)
     this.templates = { ego: null, suv: null, sedan: null };
     this.leadPool = [this._makeEmptySlot('suv'), this._makeEmptySlot('sedan')];
@@ -812,8 +996,11 @@ export class RealityView {
   _makeEmptySlot(kind) {
     const holder = new THREE.Group();
     holder.visible = false;
+    const truckVehicle = makeTruckSlot(this.themeName);
+    truckVehicle.group.visible = false;
+    holder.add(truckVehicle.group);
     this.scene.add(holder);
-    return { kind, holder, vehicle: null, curX: 0, curZ: -30, active: false };
+    return { kind, holder, vehicle: null, truckVehicle, curX: 0, curY: 0, curZ: -30, active: false };
   }
 
   _populateSlot(slot) {
@@ -936,8 +1123,17 @@ export class RealityView {
 
   setDemoMode(enabled) { this.demoMode = !!enabled; }
 
+  setDemoAlert(alert) { this.demoAlert = alert || ''; }
+
+  setVisionDetections(dets) {
+    this.visionDets = Array.isArray(dets) ? dets : [];
+  }
+
   updateScene(data) {
-    if (!this.demoMode && data) this.sceneData = data;
+    if (!this.demoMode && data) {
+      this.sceneData = data;
+      this.lastSceneTs = performance.now();
+    }
   }
 
   applyTheme(name) {
@@ -968,6 +1164,9 @@ export class RealityView {
     for (const slot of [...this.leadPool, ...this.trackPool, this.bsLeftCar, this.bsRightCar]) {
       if (slot.vehicle) {
         for (const pm of slot.vehicle.paintMats) pm.color.setHex(th.trafficPaint);
+      }
+      if (slot.truckVehicle) {
+        for (const pm of slot.truckVehicle.paintMats) pm.color.setHex(th.trafficPaint);
       }
     }
   }
@@ -1004,39 +1203,44 @@ export class RealityView {
     if (this.leadTagEl) this.leadTagEl.style.display = 'none';
   }
 
-  _updateTrafficSlot(slot, targetX, targetZ, yawRad, dt, isPrimaryLead, braking, visible) {
-    if (!visible || !slot.vehicle) {
+  _updateTrafficSlot(slot, targetX, targetZ, yawRad, dt, isPrimaryLead, braking, visible, elevY = 0, asTruck = false) {
+    const showTruck = !!(asTruck && slot.truckVehicle);
+    const activeVeh = showTruck ? slot.truckVehicle : slot.vehicle;
+    if (!visible || !activeVeh) {
       slot.holder.visible = false;
       slot.active = false;
       return;
     }
+    if (slot.vehicle) slot.vehicle.group.visible = !showTruck;
+    if (slot.truckVehicle) slot.truckVehicle.group.visible = showTruck;
     const alpha = clamp(dt * 9.0, 0.08, 1.0);
     if (!slot.active) {
-      slot.curX = targetX; slot.curZ = targetZ; slot.active = true;
+      slot.curX = targetX; slot.curY = elevY; slot.curZ = targetZ; slot.active = true;
     } else {
       slot.curX = lerp(slot.curX, targetX, alpha);
+      slot.curY = lerp(slot.curY, elevY, alpha);
       slot.curZ = lerp(slot.curZ, targetZ, alpha);
     }
     slot.holder.visible = true;
-    slot.holder.position.set(slot.curX, 0, slot.curZ);
+    slot.holder.position.set(slot.curX, slot.curY, slot.curZ);
     slot.holder.rotation.y = yawRad;
 
     const th = THEMES[this.themeName];
     const tint = isPrimaryLead ? th.leadPaint : th.trafficPaint;
-    for (const pm of slot.vehicle.paintMats) pm.color.setHex(tint);
-    slot.vehicle.haloMat.opacity = isPrimaryLead ? (this.themeName === 'light' ? 0.45 : 0.65) : 0.0;
-    slot.vehicle.haloMat.color.setHex(braking ? 0xef4444 : 0x3b82f6);
-    slot.vehicle.strip.visible = braking;
-    for (const bm of slot.vehicle.brakeMats) bm.emissiveIntensity = braking ? 2.6 : 0.32;
+    for (const pm of activeVeh.paintMats) pm.color.setHex(tint);
+    activeVeh.haloMat.opacity = isPrimaryLead ? (this.themeName === 'light' ? 0.45 : 0.65) : 0.0;
+    activeVeh.haloMat.color.setHex(braking ? 0xef4444 : 0x3b82f6);
+    if (activeVeh.strip) activeVeh.strip.visible = braking;
+    for (const bm of activeVeh.brakeMats) bm.emissiveIntensity = braking ? 2.6 : 0.32;
   }
 
-  _updateLeadTag(primaryLead, slot) {
+  _updateLeadTag(primaryLead, slot, vEgoMph = 0) {
     if (!this.leadTagEl) return;
     if (!primaryLead || !slot || !slot.holder.visible) {
       this.leadTagEl.style.display = 'none';
       return;
     }
-    const pos = new THREE.Vector3(slot.curX, 2.15, slot.curZ);
+    const pos = new THREE.Vector3(slot.curX, slot.curY + 2.15, slot.curZ);
     pos.project(this.camera);
     if (pos.z < -1 || pos.z > 1) {
       this.leadTagEl.style.display = 'none';
@@ -1047,17 +1251,57 @@ export class RealityView {
     const sy = rect.top + (-pos.y * 0.5 + 0.5) * rect.height;
     const distM = Math.round(Number(primaryLead.x || 0));
     const vMph = Math.round(Number(primaryLead.v_mph || 0));
-    this.leadTagEl.textContent = `${distM} m · ${vMph} mph`;
+    let tGap = primaryLead.t_gap != null ? Number(primaryLead.t_gap) : null;
+    if (tGap == null && vEgoMph > 4.0) {
+      tGap = distM / (vEgoMph * 0.44704);
+    }
+    this.leadTagEl.textContent = (tGap != null && tGap > 0 && tGap < 15)
+      ? `${distM} m · ${tGap.toFixed(1)} s · ${vMph} mph`
+      : `${distM} m · ${vMph} mph`;
     this.leadTagEl.classList.toggle('warn', Number(primaryLead.a || 0) < -1.2);
     this.leadTagEl.style.left = `${sx.toFixed(1)}px`;
     this.leadTagEl.style.top = `${sy.toFixed(1)}px`;
     this.leadTagEl.style.display = 'block';
   }
 
+  _matchTruckIndices(d, leads, tracks) {
+    const truckLeadIdxs = new Set();
+    const truckTrackIdxs = new Set();
+    if (!this.visionDets.length) return { truckLeadIdxs, truckTrackIdxs };
+    const heavyDets = this.visionDets.filter(v => v.label === 'truck' || v.label === 'bus');
+    if (!heavyDets.length) return { truckLeadIdxs, truckTrackIdxs };
+
+    const uvMat = d.calib && d.calib.road_uv;
+    const projU = (x, y) => {
+      if (uvMat) {
+        const px = uvMat[0][0] * x + uvMat[0][1] * y;
+        const pz = uvMat[2][0] * x + uvMat[2][1] * y;
+        if (pz > 1.0) return px / pz;
+      }
+      return 0.5 + (y / Math.max(4.0, x)) * 1.35;
+    };
+
+    for (const det of heavyDets) {
+      const du = (Number(det.box.xmin || 0) + Number(det.box.xmax || 0)) * 0.5;
+      let bestKind = null, bestIdx = -1, bestDist = 0.14;
+      leads.forEach((ld, i) => {
+        const dist = Math.abs(projU(Number(ld.x || 0), Number(ld.y || 0)) - du);
+        if (dist < bestDist) { bestDist = dist; bestKind = 'lead'; bestIdx = i; }
+      });
+      tracks.forEach((tr, i) => {
+        const dist = Math.abs(projU(Number(tr.x || 0), Number(tr.y || 0)) - du);
+        if (dist < bestDist) { bestDist = dist; bestKind = 'track'; bestIdx = i; }
+      });
+      if (bestKind === 'lead') truckLeadIdxs.add(bestIdx);
+      else if (bestKind === 'track') truckTrackIdxs.add(bestIdx);
+    }
+    return { truckLeadIdxs, truckTrackIdxs };
+  }
+
   _renderFrame(dt, nowMs) {
     if (this.demoMode) {
       this.demoClock += dt;
-      this.sceneData = makeDemoScene(this.demoClock);
+      this.sceneData = makeDemoScene(this.demoClock, this.demoAlert);
       if (this.demoBlinker === 'left') this.sceneData.left_blinker = true;
       else if (this.demoBlinker === 'right') this.sceneData.right_blinker = true;
     }
@@ -1068,6 +1312,7 @@ export class RealityView {
     this.smoothVEgo = lerp(this.smoothVEgo, vMph, clamp(dt * 6.0, 0, 1));
     const vMs = this.smoothVEgo * 0.44704;
     this.scrollDist += vMs * dt;
+    const ageS = this.demoMode ? 0 : (this.lastSceneTs > 0 ? clamp((nowMs - this.lastSceneTs) / 1000.0, 0, 0.25) : 0);
 
     this.groundMat.uniforms.uScroll.value = -this.scrollDist;
     this.pathMat.uniforms.uScroll.value = this.scrollDist;
@@ -1096,10 +1341,12 @@ export class RealityView {
       this.evGlowMat.color.setHex(0x38bdf8); this.evGlowMat.opacity = this.themeName === 'light' ? 0.0 : 0.20;
     }
 
-    const pathPts = (d.path && d.path.length >= 2) ? d.path : [[0, 0], [30, 0], [70, 0], [120, 0]];
-    const pathCenter = (fwd) => samplePolylineY(pathPts, fwd);
+    const pathPts = (d.path && d.path.length >= 2) ? d.path : [[0, 0, 0], [30, 0, 0], [70, 0, 0], [120, 0, 0]];
+    const pathCenter = (fwd) => samplePolylineYZ(pathPts, fwd)[0];
+    const z0 = samplePolylineYZ(pathPts, 0)[1];
+    const elevFn = (fwd) => clamp(-(samplePolylineYZ(pathPts, fwd)[1] - z0) * 0.55, -3.0, 4.0);
 
-    updateRibbonVertices(this.roadGeo, 48, 2, pathCenter, () => 8.6, 0.0, -10, 130);
+    updateRibbonVertices(this.roadGeo, 48, 2, pathCenter, () => 8.6, 0.0, -10, 130, elevFn);
 
     // Active ego lane lines glow electric blue when engaged (CarrotHUD 3D touch!)
     const engaged = !!d.engaged;
@@ -1108,11 +1355,11 @@ export class RealityView {
       const ld = (d.lane_lines && d.lane_lines[i]) ? d.lane_lines[i] : null;
       const prob = ld ? Number(ld.prob ?? 0.5) : 0.65;
       const fn = (ld && ld.pts && ld.pts.length >= 2)
-        ? (fwd) => samplePolylineY(ld.pts, fwd)
+        ? (fwd) => samplePolylineYZ(ld.pts, fwd)[0]
         : (fwd) => pathCenter(fwd) + defaultOffsets[i];
       const isEgoLane = (i === 1 || i === 2);
       const hw = isEgoLane && engaged ? 0.095 : ((i === 0 || i === 3) ? 0.085 : 0.072);
-      updateRibbonVertices(this.laneMeshes[i].geo, 48, 1, fn, () => hw, 0.014, -8, 125);
+      updateRibbonVertices(this.laneMeshes[i].geo, 48, 1, fn, () => hw, 0.014, -8, 125, elevFn);
       this.laneMeshes[i].mat.uniforms.uScroll.value = this.scrollDist;
       const targetCol = (isEgoLane && engaged) ? th.laneActiveColor : th.laneColor;
       this.laneMeshes[i].mat.uniforms.uColor.value.lerp(targetCol, clamp(dt * 6, 0, 1));
@@ -1124,41 +1371,99 @@ export class RealityView {
     for (let i = 0; i < 2; i++) {
       const ed = (d.road_edges && d.road_edges[i]) ? d.road_edges[i] : null;
       const fn = (ed && ed.pts && ed.pts.length >= 2)
-        ? (fwd) => samplePolylineY(ed.pts, fwd)
+        ? (fwd) => samplePolylineYZ(ed.pts, fwd)[0]
         : (fwd) => pathCenter(fwd) + edgeOffsets[i];
-      updateRibbonVertices(this.edgeMeshes[i].geo, 40, 1, fn, () => 0.11, 0.02, -6, 115);
+      updateRibbonVertices(this.edgeMeshes[i].geo, 40, 1, fn, () => 0.11, 0.02, -6, 115, elevFn);
     }
 
     const leads = Array.isArray(d.leads) ? d.leads : [];
+    const tracks = Array.isArray(d.tracks) ? d.tracks : [];
     const primaryLead = leads.find(l => l.primary) || leads[0] || null;
     const maxPathFwd = primaryLead ? clamp(Number(primaryLead.x) - 3.6, 8.0, 96.0) : 78.0;
     updateRibbonVertices(
       this.pathGeo, 56, 1, pathCenter,
       (_fwd, t) => lerp(1.06, 0.68, t),
-      0.032, 0.0, maxPathFwd
+      0.032, 0.0, maxPathFwd, elevFn
     );
-    const pathWarn = primaryLead && Number(primaryLead.a || 0) < -2.0;
-    this.pathMat.uniforms.uCore.value.lerp(pathWarn ? th.pathWarn : th.pathCore, clamp(dt * 5, 0, 1));
-    this.pathMat.uniforms.uAlpha.value = engaged ? 0.94 : 0.42;
+
+    // Dynamic acceleration-colored path ribbon (emerald EV accel, red/amber stop/brake, blue cruising)
+    const aTarget = d.a_target != null ? Number(d.a_target) : 0;
+    const assistReason = String(d.assist_reason || '');
+    const isStopping = Boolean(d.should_stop || assistReason === 'red_light_stop' || assistReason === 'queue_slow');
+    const isBraking = isStopping || aTarget < -0.6 || (primaryLead && Number(primaryLead.a || 0) < -1.8);
+    const isEvAccel = !isBraking && aTarget > 0.35 && rpm < 400;
+    const tgtCore = isBraking ? (isStopping ? th.pathStop : th.pathWarn) : (isEvAccel ? th.pathAccel : th.pathCore);
+    const tgtGlow = isBraking ? (isStopping ? th.pathStopGlow : th.pathWarn) : (isEvAccel ? th.pathAccelGlow : th.pathGlow);
+    this.pathMat.uniforms.uCore.value.lerp(tgtCore, clamp(dt * 5, 0, 1));
+    this.pathMat.uniforms.uGlow.value.lerp(tgtGlow, clamp(dt * 5, 0, 1));
+    this.pathMat.uniforms.uAlpha.value = engaged ? 0.94 : (d.mads_active ? 0.68 : 0.42);
+
+    // Glowing red 3D stop-line bar
+    if (isStopping) {
+      const stopFwd = clamp(primaryLead ? Number(primaryLead.x) - 4.0 : 22.0, 10.0, 38.0);
+      this.stopBarMesh.visible = true;
+      this.stopBarMesh.position.set(pathCenter(stopFwd), elevFn(stopFwd) + 0.045, -stopFwd);
+      this.stopBarMat.opacity = 0.62 + Math.sin(nowMs * 0.008) * 0.24;
+    } else {
+      this.stopBarMesh.visible = false;
+    }
+
+    // 3D roadside US Speed-Limit sign scrolling smoothly past on right shoulder
+    const slimMph = Number(d.speed_limit_mph || 0);
+    if (slimMph > 0) {
+      if (slimMph !== this._signMph) {
+        this._signMph = slimMph;
+        if (this._speedSignFaceMat.map) this._speedSignFaceMat.map.dispose();
+        this._speedSignFaceMat.map = makeSpeedSignTexture(slimMph);
+        this._speedSignFaceMat.needsUpdate = true;
+      }
+      this._signFwd -= Math.max(vMs, this.demoMode ? 12 : 0) * dt;
+      if (this._signFwd < -4.0) this._signFwd = 92.0;
+      const sx = pathCenter(clamp(this._signFwd, 0, 115)) + 6.4;
+      this.speedSignGroup.visible = true;
+      this.speedSignGroup.position.set(sx, elevFn(clamp(this._signFwd, 0, 115)), -this._signFwd);
+    } else {
+      this.speedSignGroup.visible = false;
+    }
+
+    // AI fusion: match truck/bus detections + traffic light orb
+    const { truckLeadIdxs, truckTrackIdxs } = this._matchTruckIndices(d, leads, tracks);
+    const tlDet = this.visionDets.find(v => v.label === 'traffic light' && v.color && v.color !== 'unknown');
+    if (tlDet) {
+      this.tlBeaconGroup.visible = true;
+      this.tlBeaconGroup.position.set(pathCenter(42), elevFn(42) + 7.2, -42);
+      this._tlOrbs.red.material.color.setHex(tlDet.color === 'red' ? 0xff2222 : 0x2f1111);
+      this._tlOrbs.yellow.material.color.setHex(tlDet.color === 'yellow' ? 0xfacc15 : 0x2e2609);
+      this._tlOrbs.green.material.color.setHex(tlDet.color === 'green' ? 0x22c55e : 0x0b2916);
+    } else {
+      this.tlBeaconGroup.visible = false;
+    }
 
     for (let i = 0; i < 2; i++) {
       const ld = leads[i];
       if (ld) {
-        const lx = Number(ld.x), ly = Number(ld.y);
+        const lx = Math.max(2.5, Number(ld.x) + Number(ld.v_rel || 0) * ageS);
+        const ly = Number(ld.y);
         const yaw = -Math.atan2(pathCenter(lx + 4) - pathCenter(Math.max(0, lx - 4)), 8.0);
-        this._updateTrafficSlot(this.leadPool[i], ly, -lx, yaw, dt, i === 0, Number(ld.a || 0) < -0.5, true);
+        this._updateTrafficSlot(
+          this.leadPool[i], ly, -lx, yaw, dt, i === 0, Number(ld.a || 0) < -0.5, true,
+          elevFn(lx), truckLeadIdxs.has(i)
+        );
       } else {
         this._updateTrafficSlot(this.leadPool[i], 0, -40, 0, dt, false, false, false);
       }
     }
 
-    const tracks = Array.isArray(d.tracks) ? d.tracks : [];
     for (let i = 0; i < this.trackPool.length; i++) {
       const tr = tracks[i];
       if (tr) {
-        const tx = Number(tr.x), ty = Number(tr.y);
+        const tx = Math.max(-4.0, Number(tr.x) + Number(tr.v_rel || 0) * ageS);
+        const ty = Number(tr.y);
         const yaw = -Math.atan2(pathCenter(Math.max(0, tx) + 4) - pathCenter(Math.max(0, tx - 4)), 8.0);
-        this._updateTrafficSlot(this.trackPool[i], ty, -tx, yaw, dt, false, false, true);
+        this._updateTrafficSlot(
+          this.trackPool[i], ty, -tx, yaw, dt, false, false, true,
+          elevFn(Math.max(0, tx)), truckTrackIdxs.has(i)
+        );
       } else {
         this._updateTrafficSlot(this.trackPool[i], 0, -40, 0, dt, false, false, false);
       }
@@ -1186,7 +1491,7 @@ export class RealityView {
       const side = this._lcSide;
       const blocked = (side < 0 && bsL) || (side > 0 && bsR);
       this.lcMat.uniforms.uColor.value.lerp(new THREE.Color(blocked ? '#ef4444' : '#38bdf8'), clamp(dt * 8, 0, 1));
-      updateRibbonVertices(this.lcGeo, 36, 1, (fwd) => pathCenter(fwd) + side * 3.65, () => 1.52, 0.026, 2.0, 48.0);
+      updateRibbonVertices(this.lcGeo, 36, 1, (fwd) => pathCenter(fwd) + side * 3.65, () => 1.52, 0.026, 2.0, 48.0, elevFn);
     }
 
     if (!this.isDragging && this.userOrbited && (nowMs - this.lastInteractTs) > 3500) {
@@ -1213,6 +1518,6 @@ export class RealityView {
     this.camera.lookAt(this.cameraTarget);
 
     this.renderer.render(this.scene, this.camera);
-    this._updateLeadTag(primaryLead, this.leadPool[0]);
+    this._updateLeadTag(primaryLead, this.leadPool[0], this.smoothVEgo);
   }
 }

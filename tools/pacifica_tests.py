@@ -1532,6 +1532,36 @@ def test_pacifica_companion_and_personal_signs():
       finally:
         srv_sse.shutdown()
         srv_sse.server_close()
+
+      # 8. Tier 1/2/3 upgrades: manifest, icon, chimes, vision AI, selfdrived SHM fields, Reality & AR enhancements
+      with urllib.request.urlopen(base_rv + "/manifest.json") as resp_mf:
+        assert "manifest+json" in resp_mf.headers.get("Content-Type", "")
+        mf = json.loads(resp_mf.read().decode("utf-8"))
+        assert mf.get("display") == "fullscreen" and mf.get("name") == "Pacifica Companion"
+      with urllib.request.urlopen(base_rv + "/icon.svg") as resp_ic:
+        assert "image/svg+xml" in resp_ic.headers.get("Content-Type", "")
+        assert "<svg" in resp_ic.read().decode("utf-8")
+
+      for asset_name, token in (("audio_chimes.js", "AudioChimes"), ("vision_ai.js", "VisionAI")):
+        with urllib.request.urlopen(base_rv + f"/static/{asset_name}") as resp_js:
+          assert "no-store" in resp_js.headers.get("Cache-Control", ""), f"{asset_name} must be no-store"
+          txt_js = resp_js.read().decode("utf-8")
+          assert token in txt_js, f"Missing {token} in {asset_name}"
+
+      sd_src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text(encoding="utf-8")
+      assert '"ev_ramp": bool(acc_assist.popup_target_mph is not None)' in sd_src
+      assert '"assist_reason": str(acc_assist.reason or "")' in sd_src
+
+      for tok in ("longitudinalPlan", "selfdriveStateSP"):
+        assert f'"{tok}"' in comp_src, f"pacifica_companion.py missing {tok}"
+      for key in ("mads_active", "a_target", "should_stop", "green_light_alert", "lead_depart_alert", "ev_ramp_active"):
+        assert key in sc, f"/api/scene missing {key}"
+      for ui_tok in ("navigator.wakeLock", "maybeAutoSwitchArCam", "applyWheelState", "rv-wheel.mads"):
+        assert ui_tok in comp.INDEX_HTML, f"INDEX_HTML missing {ui_tok}"
+      for rv_tok in ("samplePolylineYZ", "stopBarMesh", "speedSignGroup", "setVisionDetections"):
+        assert rv_tok in js_rv, f"reality_view.js missing {rv_tok}"
+      for ar_tok in ("setVisionDetections", "isStopping", "evAccel"):
+        assert ar_tok in js_ar, f"ar_view.js missing {ar_tok}"
     finally:
       srv_rv.shutdown()
       srv_rv.server_close()

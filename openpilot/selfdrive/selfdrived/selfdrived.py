@@ -658,21 +658,6 @@ class SelfdriveD:
           hv_kw = self._can_hv_kw
         if (now_t - self._can_rpm_ts) > 0.6:
           self._can_engine_rpm = 0
-        if hv_kw is not None and (now_t - self._hybrid_hud_write_t) >= 0.2:
-          self._hybrid_hud_write_t = now_t
-          try:
-            payload = {
-              "t": round(now_t, 2),
-              "kw": round(self._can_hv_kw, 1),
-              "soc": self._can_ev_soc_pct,
-              "rpm": self._can_engine_rpm,
-              "pad": bool(self._can_hyd_brake > 0 and (now_t - self._can_hyd_ts) <= 0.6),
-            }
-            tmp_path = HYBRID_HUD_SHM_PATH.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
-            tmp_path.replace(HYBRID_HUD_SHM_PATH)
-          except Exception:
-            pass
       acc_assist = self.pacifica_acc_assist.update_step(
         enabled=self.enabled and v_cruise_mph >= 20,
         is_metric=self.is_metric,
@@ -699,6 +684,23 @@ class SelfdriveD:
         lead_yrel=float(lead.yRel) if lead is not None else 0.0,
         lead_prob=float(lead.modelProb) if lead is not None else 0.0,
       )
+      if hv_kw is not None and (now_t - self._hybrid_hud_write_t) >= 0.2:
+        self._hybrid_hud_write_t = now_t
+        try:
+          payload = {
+            "t": round(now_t, 2),
+            "kw": round(self._can_hv_kw, 1),
+            "soc": self._can_ev_soc_pct,
+            "rpm": self._can_engine_rpm,
+            "pad": bool(self._can_hyd_brake > 0 and (now_t - self._can_hyd_ts) <= 0.6),
+            "ev_ramp": bool(acc_assist.popup_target_mph is not None),
+            "assist_reason": str(acc_assist.reason or ""),
+          }
+          tmp_path = HYBRID_HUD_SHM_PATH.with_suffix(".tmp")
+          tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+          tmp_path.replace(HYBRID_HUD_SHM_PATH)
+        except Exception:
+          pass
       if acc_assist.cancel_acc:
         self.events.add(EventName.buttonCancel)
         if acc_assist.soft_chime:
