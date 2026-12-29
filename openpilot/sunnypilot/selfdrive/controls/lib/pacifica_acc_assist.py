@@ -458,16 +458,17 @@ class PacificaAccAssist:
       and a_ego > QUEUE_SLOW_MAX_AEGO
     )
     if self._queue_slow_cap_mph is not None:
-      if not surface_straight or not lead_present or lead_vlead >= 13.0 or lead_vrel > -2.0:
+      if not surface_straight or not lead_present or lead_vlead >= 13.0 or lead_drel > 120.0:
         self._queue_slow_cap_mph = None
         self._queue_slow_s = 0.0
       else:
-        lead_cap = max(PAC_MIN_ACC_MPH, min(v_target_mph, int(round(lead_vlead * CV.MS_TO_MPH)) + 5))
-        self._queue_slow_cap_mph = min(self._queue_slow_cap_mph, lead_cap)
+        gentle_cap = max(PAC_MIN_ACC_MPH, int(round(v_ego_mph)) - 10, int(round(lead_vlead * CV.MS_TO_MPH)) + 5)
+        self._queue_slow_cap_mph = min(self._queue_slow_cap_mph, min(v_target_mph, gentle_cap))
     elif queue_trigger:
       self._queue_slow_s += self.dt
       if self._queue_slow_s >= QUEUE_SLOW_CONFIRM_S:
-        self._queue_slow_cap_mph = max(PAC_MIN_ACC_MPH, min(v_target_mph, int(round(lead_vlead * CV.MS_TO_MPH)) + 5))
+        gentle_cap = max(PAC_MIN_ACC_MPH, int(round(v_ego_mph)) - 10, int(round(lead_vlead * CV.MS_TO_MPH)) + 5)
+        self._queue_slow_cap_mph = min(v_target_mph, gentle_cap)
     else:
       self._queue_slow_s = 0.0
 

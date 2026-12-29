@@ -1043,7 +1043,7 @@ def test_pacifica_acc_assist(env):
       lead_vrel=-41.0 * MPH_TO_MS, lead_yrel=0.1, lead_prob=0.85, a_ego=-0.03,
     ))
     assert r_hw_q.reason != "queue_slow", f"Queue pre-slow must never fire on highway: {r_hw_q}"
-  # Surface 45 mph closing rapidly on 21 mph queue at 97 m -> triggers cap=26 mph after 0.35s
+  # Surface 45 mph closing rapidly on 21 mph queue at 97 m -> steps down gently to 35 mph (v_ego - 10)
   q_fired = False
   for _ in range(40):
     r_q = a5.update_step(**base_kw(
@@ -1052,10 +1052,24 @@ def test_pacifica_acc_assist(env):
       lead_vrel=-24.0 * MPH_TO_MS, lead_yrel=0.1, lead_prob=0.78, a_ego=-0.03,
     ))
     if r_q.reason == "queue_slow":
-      assert r_q.cluster_speed_cap_mph == 26 and r_q.popup_target_mph is None, f"Got {r_q}"
+      assert r_q.cluster_speed_cap_mph == 35 and r_q.popup_target_mph is None, f"Got {r_q}"
       q_fired = True
       break
   assert q_fired, "Expected queue_slow to trigger on a3/seg_04 scenario"
+  # As ego slows to 32 mph, tracks down gently to 26 mph (lead_speed + 5)
+  r_qmid = a5.update_step(**base_kw(
+    v_ego=32.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=35,
+    lead_present=True, lead_drel=65.0, lead_vlead=21.0 * MPH_TO_MS,
+    lead_vrel=-11.0 * MPH_TO_MS, lead_yrel=0.1, lead_prob=0.85, a_ego=-0.6,
+  ))
+  assert r_qmid.reason == "queue_slow" and r_qmid.cluster_speed_cap_mph == 26, f"Got {r_qmid}"
+  # Stays held (no premature release) when closing speed drops while still behind 21 mph lead at 40 m
+  r_qhold = a5.update_step(**base_kw(
+    v_ego=22.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=26,
+    lead_present=True, lead_drel=40.0, lead_vlead=21.0 * MPH_TO_MS,
+    lead_vrel=-1.0 * MPH_TO_MS, lead_yrel=0.1, lead_prob=0.85, a_ego=0.0,
+  ))
+  assert r_qhold.reason == "queue_slow" and r_qhold.cluster_speed_cap_mph == 26, f"Expected hold, got {r_qhold}"
   # Queue speeds back up to 30 mph -> releases cleanly
   r_qrel = a5.update_step(**base_kw(
     v_ego=35.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=26,
@@ -1066,7 +1080,10 @@ def test_pacifica_acc_assist(env):
 
   # Verify controlsd.py standstill auto-resume guard for departed lead
   ctrl_src = Path("openpilot/selfdrive/controls/controlsd.py").read_text(encoding="utf-8")
-  assert "lead_departed" in ctrl_src and "not self.sm['longitudinalPlan'].shouldStop or lead_departed" in ctrl_src
+  assert "_standstill_had_stopped_lead" in ctrl_src
+  assert "5.5 <= lead_one.dRel <= 20.0" in ctrl_src
+  assert "abs(lead_one.yRel) < 1.3" in ctrl_src
+  assert "not self.sm['longitudinalPlan'].shouldStop or lead_departed" in ctrl_src
 
   # 4. Turn-Lane / Off-Ramp Blinker Auto-Coast (never fires on straight highway lane change or curved highway ramp)
   a4 = mod.PacificaAccAssist(dt=0.01)
