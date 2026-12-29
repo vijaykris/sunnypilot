@@ -1466,7 +1466,7 @@ export class RealityView {
     const z0 = samplePolylineYZ(pathPts, 0)[1];
     const elevFn = (fwd) => clamp(-(samplePolylineYZ(pathPts, fwd)[1] - z0) * 0.55, -3.0, 4.0);
 
-    updateRibbonVertices(this.roadGeo, 48, 2, pathCenter, () => 8.6, 0.0, -10, 130, elevFn);
+    updateRibbonVertices(this.roadGeo, 48, 2, pathCenter, () => 8.6, 0.0, -24, 130, elevFn);
 
     // Active ego lane lines glow electric blue when engaged (CarrotHUD 3D touch!)
     const engaged = !!d.engaged;
@@ -1479,7 +1479,7 @@ export class RealityView {
         : (fwd) => pathCenter(fwd) + defaultOffsets[i];
       const isEgoLane = (i === 1 || i === 2);
       const hw = isEgoLane && engaged ? 0.095 : ((i === 0 || i === 3) ? 0.085 : 0.072);
-      updateRibbonVertices(this.laneMeshes[i].geo, 48, 1, fn, () => hw, 0.014, -8, 125, elevFn);
+      updateRibbonVertices(this.laneMeshes[i].geo, 48, 1, fn, () => hw, 0.014, -24, 125, elevFn);
       this.laneMeshes[i].mat.uniforms.uScroll.value = this.scrollDist;
       const targetCol = (isEgoLane && engaged) ? th.laneActiveColor : th.laneColor;
       this.laneMeshes[i].mat.uniforms.uColor.value.lerp(targetCol, clamp(dt * 6, 0, 1));
@@ -1493,7 +1493,7 @@ export class RealityView {
       const fn = (ed && ed.pts && ed.pts.length >= 2)
         ? (fwd) => samplePolylineYZ(ed.pts, fwd)[0]
         : (fwd) => pathCenter(fwd) + edgeOffsets[i];
-      updateRibbonVertices(this.edgeMeshes[i].geo, 40, 1, fn, () => 0.11, 0.02, -6, 115, elevFn);
+      updateRibbonVertices(this.edgeMeshes[i].geo, 40, 1, fn, () => 0.11, 0.02, -24, 115, elevFn);
     }
 
     const leads = Array.isArray(d.leads) ? d.leads : [];
@@ -1509,14 +1509,15 @@ export class RealityView {
     // Dynamic acceleration-colored path ribbon (emerald EV accel, red/amber stop/brake, blue cruising)
     const aTarget = d.a_target != null ? Number(d.a_target) : 0;
     const assistReason = String(d.assist_reason || '');
-    const isStopping = Boolean(d.should_stop || assistReason === 'red_light_stop' || assistReason === 'queue_slow');
+    const isParked = String(d.gear || 'P').toUpperCase() === 'P';
+    const isStopping = !isParked && Boolean(d.should_stop || assistReason === 'red_light_stop' || assistReason === 'queue_slow');
     const isBraking = isStopping || aTarget < -0.6 || (primaryLead && Number(primaryLead.a || 0) < -1.8);
     const isEvAccel = !isBraking && aTarget > 0.35 && rpm < 400;
     const tgtCore = isBraking ? (isStopping ? th.pathStop : th.pathWarn) : (isEvAccel ? th.pathAccel : th.pathCore);
     const tgtGlow = isBraking ? (isStopping ? th.pathStopGlow : th.pathWarn) : (isEvAccel ? th.pathAccelGlow : th.pathGlow);
     this.pathMat.uniforms.uCore.value.lerp(tgtCore, clamp(dt * 5, 0, 1));
     this.pathMat.uniforms.uGlow.value.lerp(tgtGlow, clamp(dt * 5, 0, 1));
-    this.pathMat.uniforms.uAlpha.value = engaged ? 0.94 : (d.mads_active ? 0.68 : 0.42);
+    this.pathMat.uniforms.uAlpha.value = isParked ? 0.0 : (engaged ? 0.94 : (d.mads_active ? 0.68 : 0.42));
 
     // Glowing red 3D stop-line bar
     if (isStopping) {

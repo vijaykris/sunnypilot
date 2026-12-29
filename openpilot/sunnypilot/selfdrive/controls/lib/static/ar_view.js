@@ -500,17 +500,18 @@ export class ARView {
       const hw = Math.min(this.w - 32, ctx.measureText(hint).width + 28);
       const hh = 34;
       const hx = (this.w - hw) * 0.5;
-      const hy = this.h * 0.5 - hh * 0.5;
+      const hy = this.h * 0.34 - hh * 0.5;
       roundRectPath(ctx, hx, hy, hw, hh, 999);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = 'rgba(226, 232, 240, 0.92)';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(hint, this.w * 0.5, this.h * 0.5 + 0.5);
+      ctx.fillText(hint, this.w * 0.5, this.h * 0.34 + 0.5);
       ctx.restore();
     }
 
+    const isParked = String(d.gear || 'P').toUpperCase() === 'P';
     const pathPts = (d.path && d.path.length >= 2) ? d.path : [[0, 0, 0], [30, 0, 0], [80, 0, 0]];
     const engaged = !!d.engaged;
     const goPulse = Boolean(d.green_light_alert || d.lead_depart_alert);
@@ -567,13 +568,13 @@ export class ARView {
       this._drawRibbon(ctx, proj, lcPts, 1.45, hM, 56, col, edge, edge);
     }
 
-    // 3. Dynamic acceleration-colored FSD path ribbon (emerald EV accel, red/amber stop/brake, blue cruising)
+    // 3. Dynamic acceleration-colored FSD path ribbon (hidden while Parked)
     const aTarget = d.a_target != null ? Number(d.a_target) : 0;
     const rpm = Number(d.engine_rpm || 0);
     const assistReason = String(d.assist_reason || '');
-    const isStopping = Boolean(d.should_stop || assistReason === 'red_light_stop' || assistReason === 'queue_slow');
-    const warn = isStopping || aTarget < -0.6 || (primaryLead && Number(primaryLead.a || 0) < -1.8);
-    const evAccel = !warn && aTarget > 0.35 && rpm < 400;
+    const isStopping = !isParked && Boolean(d.should_stop || assistReason === 'red_light_stop' || assistReason === 'queue_slow');
+    const warn = !isParked && (isStopping || aTarget < -0.6 || (primaryLead && Number(primaryLead.a || 0) < -1.8));
+    const evAccel = !isParked && !warn && aTarget > 0.35 && rpm < 400;
     const pBot = proj(4, 0, hM);
     const pTop = proj(maxPathX, samplePolylineYZ(pathPts, maxPathX)[0], hM);
     const grad = ctx.createLinearGradient(0, pBot ? pBot[1] : this.h, 0, pTop ? pTop[1] : this.h * 0.45);
@@ -599,7 +600,9 @@ export class ARView {
     }
     const edgeCol = isStopping ? 'rgba(252, 165, 165, 0.95)' : (warn ? 'rgba(251, 191, 36, 0.95)' : (evAccel ? 'rgba(110, 231, 183, 0.95)' : (engaged ? 'rgba(125, 211, 252, 0.95)' : 'rgba(203, 213, 225, 0.55)')));
     const glowCol = isStopping ? '#ef4444' : (warn ? '#f59e0b' : (evAccel ? '#10b981' : '#38bdf8'));
-    this._drawRibbon(ctx, proj, pathPts, 0.96, hM, maxPathX, grad, edgeCol, glowCol);
+    if (!isParked) {
+      this._drawRibbon(ctx, proj, pathPts, 0.96, hM, maxPathX, grad, edgeCol, glowCol);
+    }
 
     // 3b. Perspective glowing red stop bar across ego lane
     if (isStopping) {
@@ -623,11 +626,11 @@ export class ARView {
       }
     }
 
-    // 4. Crisp luminous perspective chevrons scrolling along the blue path ribbon (never collide with lead bracket!)
+    // 4. Crisp luminous perspective chevrons scrolling along the blue path ribbon (hidden while Parked)
     const numChev = 5;
     const spacing = 5.6;
     const phase = (this.scrollDist * 0.6) % spacing;
-    for (let i = 0; i < numChev; i++) {
+    for (let i = 0; !isParked && i < numChev; i++) {
       const fx = 5.5 + i * spacing + phase;
       if (fx > maxPathX - 1.5) continue;
       const [cy, cz] = samplePolylineYZ(pathPts, fx);
@@ -652,8 +655,8 @@ export class ARView {
       ctx.restore();
     }
 
-    // 5. Primary radar lead lock bracket + floating distance / time-gap / speed pill
-    if (primaryLead) {
+    // 5. Primary radar lead lock bracket + floating distance / time-gap / speed pill (hidden while Parked)
+    if (!isParked && primaryLead) {
       const lx = Number(primaryLead.x || 0);
       const ly = Number(primaryLead.y || 0);
       const [_, lz] = samplePolylineYZ(pathPts, lx);

@@ -413,9 +413,9 @@ body.view-split { overflow:hidden; height:100dvh; width:100vw; background:#070b1
 .seg { display:inline-flex; background:rgba(24,24,27,0.82); border:1px solid rgba(255,255,255,0.14); border-radius:999px; padding:3px; backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
 .seg button { border:none; background:transparent; color:#a1a1aa; font-size:12px; font-weight:700; padding:5px 10px; border-radius:999px; cursor:pointer; letter-spacing:.01em; }
 .seg button.active { background:#fff; color:#09090b; }
-body.rv-light .rv-hud .seg { background:rgba(255,255,255,0.78); border-color:rgba(15,23,42,0.12); }
-body.rv-light .rv-hud .seg button { color:#64748b; }
-body.rv-light .rv-hud .seg button.active { background:#0f172a; color:#fff; }
+body.rv-light #realityView .rv-hud .seg { background:rgba(255,255,255,0.78); border-color:rgba(15,23,42,0.12); }
+body.rv-light #realityView .rv-hud .seg button { color:#64748b; }
+body.rv-light #realityView .rv-hud .seg button.active { background:#0f172a; color:#fff; }
 
 /* Dashboard View */
 #dashView { padding:calc(env(safe-area-inset-top) + 12px) 12px calc(env(safe-area-inset-bottom) + 20px); }
@@ -464,24 +464,24 @@ body.view-split #realityView #rvNavBtn, body.view-split #realityView #rvTripBtn,
 .rv-top { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
 .rv-hud button, .rv-hud .seg, .rv-hud .rv-chip { pointer-events:auto; }
 .rv-spd-block { color:#f8fafc; text-shadow:0 2px 14px rgba(0,0,0,0.42); }
-body.rv-light .rv-spd-block { color:#0f172a; text-shadow:none; }
+body.rv-light #realityView .rv-spd-block { color:#0f172a; text-shadow:none; }
 .rv-spd-num { font-size:56px; font-weight:600; line-height:.92; letter-spacing:-.04em; font-variant-numeric:tabular-nums; }
 .rv-spd-meta { display:flex; align-items:center; gap:10px; margin-top:4px; font-size:12px; font-weight:600; color:rgba(241,245,249,0.7); }
-body.rv-light .rv-spd-meta { color:rgba(15,23,42,0.58); }
+body.rv-light #realityView .rv-spd-meta { color:rgba(15,23,42,0.58); }
 .rv-gears { display:inline-flex; gap:6px; letter-spacing:.04em; }
 .rv-gears span { opacity:.42; }
 .rv-gears span.on { opacity:1; color:#fff; font-weight:800; }
-body.rv-light .rv-gears span.on { color:#0f172a; }
+body.rv-light #realityView .rv-gears span.on { color:#0f172a; }
 /* Tesla-style bidirectional Regen / Power bar */
 .rv-pwr-wrap { position:relative; width:min(160px, 38vw); height:4px; background:rgba(255,255,255,0.16); border-radius:999px; margin-top:8px; overflow:visible; }
-body.rv-light .rv-pwr-wrap { background:rgba(15,23,42,0.14); }
+body.rv-light #realityView .rv-pwr-wrap { background:rgba(15,23,42,0.14); }
 .rv-pwr-center { position:absolute; left:30%; top:-2px; bottom:-2px; width:1.5px; background:rgba(255,255,255,0.55); }
-body.rv-light .rv-pwr-center { background:rgba(15,23,42,0.45); }
+body.rv-light #realityView .rv-pwr-center { background:rgba(15,23,42,0.45); }
 .rv-pwr-v6 { position:absolute; left:94%; top:-2px; bottom:-2px; width:1.5px; background:rgba(255,255,255,0.65); }
-body.rv-light .rv-pwr-v6 { background:rgba(15,23,42,0.55); }
+body.rv-light #realityView .rv-pwr-v6 { background:rgba(15,23,42,0.55); }
 .rv-pwr-fill { position:absolute; top:0; bottom:0; left:30%; width:0%; border-radius:999px; background:#38bdf8; transition:all .14s linear; }
 .rv-pwr-txt { font-size:11px; font-weight:700; margin-top:5px; color:rgba(226,232,240,0.82); letter-spacing:.02em; font-variant-numeric:tabular-nums; }
-body.rv-light .rv-pwr-txt { color:rgba(15,23,42,0.72); }
+body.rv-light #realityView .rv-pwr-txt { color:rgba(15,23,42,0.72); }
 
 .rv-right { display:flex; flex-direction:column; align-items:flex-end; gap:8px; }
 .rv-ap-row { display:flex; align-items:center; gap:8px; }
@@ -489,12 +489,12 @@ body.rv-light .rv-pwr-txt { color:rgba(15,23,42,0.72); }
 .rv-wheel svg { transition:transform .12s linear; }
 .rv-wheel.mads { background:rgba(13,148,136,0.90); border-color:#2dd4bf; box-shadow:0 0 16px rgba(45,212,191,0.50); }
 .rv-wheel.engaged { background:rgba(37,99,235,0.92); border-color:#60a5fa; box-shadow:0 0 18px rgba(59,130,246,0.55); }
-body.rv-light .rv-wheel { background:rgba(255,255,255,0.82); border-color:rgba(15,23,42,0.12); }
-body.rv-light .rv-wheel.mads { background:#0d9488; border-color:#0d9488; }
-body.rv-light .rv-wheel.engaged { background:#2563eb; border-color:#2563eb; }
+body.rv-light #realityView .rv-wheel { background:rgba(255,255,255,0.82); border-color:rgba(15,23,42,0.12); }
+body.rv-light #realityView .rv-wheel.mads { background:#0d9488; border-color:#0d9488; }
+body.rv-light #realityView .rv-wheel.engaged { background:#2563eb; border-color:#2563eb; }
 .rv-evramp { display:none; padding:3px 8px; border-radius:999px; font-size:9.5px; font-weight:800; letter-spacing:.06em; background:rgba(16,185,129,0.20); border:1px solid rgba(52,211,153,0.75); color:#6ee7b7; backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); }
 .rv-evramp.on { display:inline-block; }
-body.rv-light .rv-evramp { background:rgba(16,185,129,0.16); color:#047857; border-color:rgba(5,150,105,0.55); }
+body.rv-light #realityView .rv-evramp { background:rgba(16,185,129,0.16); color:#047857; border-color:rgba(5,150,105,0.55); }
 .rv-banner { display:none; position:fixed; top:calc(env(safe-area-inset-top) + 12px); left:50%; transform:translateX(-50%); padding:6px 14px; border-radius:999px; font-size:12px; font-weight:800; letter-spacing:.06em; text-transform:uppercase; z-index:20; pointer-events:none; backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 6px 20px rgba(0,0,0,0.34); }
 .rv-banner.open { display:block; }
 .rv-banner.stop { background:rgba(185,28,28,0.88); border:1px solid #f87171; color:#fff; }
@@ -503,16 +503,20 @@ body.rv-light .rv-evramp { background:rgba(16,185,129,0.16); color:#047857; bord
 .rv-max { display:flex; flex-direction:column; align-items:center; justify-content:center; min-width:44px; padding:3px 7px; border-radius:10px; background:rgba(15,23,42,0.62); border:1px solid rgba(255,255,255,0.16); color:#fff; backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); line-height:1.02; }
 .rv-max small { font-size:7.5px; letter-spacing:.06em; color:#60a5fa; font-weight:800; }
 .rv-max span { font-size:17px; font-weight:700; font-variant-numeric:tabular-nums; }
-body.rv-light .rv-max { background:rgba(255,255,255,0.84); border-color:rgba(15,23,42,0.12); color:#0f172a; }
+body.rv-light #realityView .rv-max { background:rgba(255,255,255,0.84); border-color:rgba(15,23,42,0.12); color:#0f172a; }
 
-.rv-bottom { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
-.rv-road { font-size:12px; font-weight:600; color:rgba(241,245,249,0.78); background:rgba(15,23,42,0.54); border:1px solid rgba(255,255,255,0.12); border-radius:999px; padding:6px 12px; backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); max-width:46vw; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-body.rv-light .rv-road { background:rgba(255,255,255,0.78); border-color:rgba(15,23,42,0.10); color:#0f172a; }
-.rv-actions { display:flex; align-items:center; gap:6px; }
-.rv-chip { border:1px solid rgba(255,255,255,0.16); background:rgba(15,23,42,0.62); color:#f8fafc; border-radius:999px; padding:6px 11px; font-size:11.5px; font-weight:700; cursor:pointer; backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); }
+.rv-bottom { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:nowrap; overflow:hidden; }
+@media (max-width: 680px) {
+  .rv-bottom { flex-direction:column; align-items:stretch; gap:6px; }
+}
+.rv-road { font-size:12px; font-weight:600; color:rgba(241,245,249,0.78); background:rgba(15,23,42,0.54); border:1px solid rgba(255,255,255,0.12); border-radius:999px; padding:6px 12px; backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); max-width:46vw; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex-shrink:0; }
+body.rv-light #realityView .rv-road { background:rgba(255,255,255,0.78); border-color:rgba(15,23,42,0.10); color:#0f172a; }
+.rv-actions { display:flex; align-items:center; gap:6px; overflow-x:auto; flex-wrap:nowrap; max-width:100%; -webkit-overflow-scrolling:touch; scrollbar-width:none; padding-bottom:2px; }
+.rv-actions::-webkit-scrollbar { display:none; }
+.rv-chip { border:1px solid rgba(255,255,255,0.16); background:rgba(15,23,42,0.62); color:#f8fafc; border-radius:999px; padding:6px 11px; font-size:11.5px; font-weight:700; cursor:pointer; backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); flex-shrink:0; white-space:nowrap; }
 .rv-chip.on { background:#2563eb; border-color:#60a5fa; color:#fff; }
-body.rv-light .rv-chip { background:rgba(255,255,255,0.82); border-color:rgba(15,23,42,0.12); color:#0f172a; }
-body.rv-light .rv-chip.on { background:#2563eb; color:#fff; border-color:#2563eb; }
+body.rv-light #realityView .rv-chip { background:rgba(255,255,255,0.82); border-color:rgba(15,23,42,0.12); color:#0f172a; }
+body.rv-light #realityView .rv-chip.on { background:#2563eb; color:#fff; border-color:#2563eb; }
 
 /* Quick floating speed-tag sheet inside Reality View */
 .rv-tag-sheet { display:none; position:fixed; left:50%; bottom:calc(env(safe-area-inset-bottom) + 60px); transform:translateX(-50%); background:rgba(15,23,42,0.9); border:1px solid rgba(255,255,255,0.16); border-radius:16px; padding:10px; backdrop-filter:blur(18px); -webkit-backdrop-filter:blur(18px); z-index:40; pointer-events:auto; width:min(92vw, 390px); }
@@ -530,8 +534,8 @@ body.rv-light .rv-chip.on { background:#2563eb; color:#fff; border-color:#2563eb
 /* Floating 3D-projected primary lead distance/speed pill (inspired by carrot-hud-3d) */
 .rv-lead-tag { position:fixed; left:0; top:0; transform:translate(-50%, -100%); pointer-events:none; z-index:12; font-size:11px; font-weight:700; letter-spacing:.01em; padding:3px 9px; border-radius:999px; white-space:nowrap; font-variant-numeric:tabular-nums; color:#f8fafc; background:rgba(15,23,42,0.72); border:1px solid rgba(96,165,250,0.65); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); box-shadow:0 4px 14px rgba(0,0,0,0.32); }
 .rv-lead-tag.warn { border-color:rgba(245,158,11,0.92); color:#fef3c7; }
-body.rv-light .rv-lead-tag { color:#0f172a; background:rgba(255,255,255,0.86); border-color:rgba(37,99,235,0.45); box-shadow:0 4px 12px rgba(15,23,42,0.12); }
-body.rv-light .rv-lead-tag.warn { border-color:rgba(217,119,6,0.9); color:#92400e; }
+body.rv-light #realityView .rv-lead-tag { color:#0f172a; background:rgba(255,255,255,0.86); border-color:rgba(37,99,235,0.45); box-shadow:0 4px 12px rgba(15,23,42,0.12); }
+body.rv-light #realityView .rv-lead-tag.warn { border-color:rgba(217,119,6,0.9); color:#92400e; }
 
 /* AR Reality Mode (live webrtcd video + exact openpilot projection overlay) */
 #arView { display:none; position:fixed; inset:0; width:100vw; height:100dvh; overflow:hidden; background:#070b18; }
@@ -570,8 +574,8 @@ body.view-split #arView { display:block; position:relative; inset:auto; width:10
 .rv-nav-arrow { font-size:24px; line-height:1; color:#60a5fa; font-weight:800; }
 .rv-nav-txt strong { display:block; font-size:14px; font-weight:800; line-height:1.1; }
 .rv-nav-txt span { display:block; font-size:11px; color:#cbd5e1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:160px; }
-body.rv-light .rv-nav-card { background:rgba(255,255,255,0.84); border-color:rgba(15,23,42,0.12); color:#0f172a; }
-body.rv-light .rv-nav-txt span { color:#475569; }
+body.rv-light #realityView .rv-nav-card { background:rgba(255,255,255,0.84); border-color:rgba(15,23,42,0.12); color:#0f172a; }
+body.rv-light #realityView .rv-nav-txt span { color:#475569; }
 .rv-eta { display:none; align-items:center; gap:6px; font-size:11.5px; font-weight:700; padding:5px 11px; border-radius:999px; background:rgba(15,23,42,0.76); border:1px solid rgba(56,189,248,0.45); color:#e2e8f0; backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); margin-left:6px; }
 .rv-eta.open { display:inline-flex; }
 body.view-split #rvEtaPill { display:none !important; }
@@ -1354,10 +1358,11 @@ function updateAlertBanner(bannerId, d) {
   const el = document.getElementById(bannerId);
   if (!el) return;
   const reason = String(d.assist_reason || '');
+  const isParked = String(d.gear || 'P').toUpperCase() === 'P' || (!d.engaged && Number(d.v_ego_mph || 0) < 1.0);
   const aiTl = latestVisionDets.find(v => v.label === 'traffic light' && v.color && v.color !== 'unknown');
   let txt = '', cls = '';
-  if (d.should_stop || reason === 'red_light_stop') { txt = 'STOPPING AHEAD'; cls = 'stop'; }
-  else if (reason === 'queue_slow') { txt = 'QUEUE SLOWING'; cls = 'amber'; }
+  if (!isParked && (d.should_stop || reason === 'red_light_stop')) { txt = 'STOPPING AHEAD'; cls = 'stop'; }
+  else if (!isParked && reason === 'queue_slow') { txt = 'QUEUE SLOWING'; cls = 'amber'; }
   else if (d.green_light_alert) { txt = 'GREEN LIGHT'; cls = 'go'; }
   else if (d.lead_depart_alert) { txt = 'LEAD MOVING'; cls = 'go'; }
   else if (aiTl && aiTl.color === 'red') { txt = 'RED LIGHT'; cls = 'stop'; }
@@ -1577,8 +1582,10 @@ function updateRealityHUD(d) {
     } else if (kw < -0.5) {
       const w = Math.min(30, (Math.abs(kw) / 40) * 30);
       fill.style.left = `${30 - w}%`; fill.style.width = `${w}%`;
-      fill.style.background = pad ? '#f97316' : '#22c55e';
-      txt.textContent = `${kwi} kW ${pad ? 'PAD' : 'REGEN'} · ${socTxt}`;
+      const isIdlePark = g === 'P' && Number(d.v_ego_mph || 0) < 1.0;
+      const modeLbl = isIdlePark ? (kw < -3.5 ? 'CHG' : 'IDLE') : (pad ? 'PAD' : 'REGEN');
+      fill.style.background = isIdlePark ? (kw < -3.5 ? '#22c55e' : '#38bdf8') : (pad ? '#f97316' : '#22c55e');
+      txt.textContent = `${modeLbl === 'CHG' ? Math.abs(kwi) : kwi} kW ${modeLbl} · ${socTxt}`;
     } else {
       const w = Math.min(70, (Math.max(0, kw) / 75) * 70);
       fill.style.left = '30%'; fill.style.width = `${w}%`;
@@ -1617,6 +1624,12 @@ function applyLiveData(d) {
     let col = '#38bdf8', txt = `EV ${kwi} kW`, pct = Math.max(0, kw) / 75 * 100;
     if (rpm >= 400) { col = '#ef4444'; txt = `V6 ${rpm} rpm`; pct = 100; }
     else if (pad && kw <= 0) { col = '#f97316'; txt = `${kwi} kW PAD`; pct = Math.abs(kw) / 45 * 100; }
+    else if (kw < -0.5 && (d.gear || 'P').toUpperCase() === 'P' && Number(d.v_ego_mph || 0) < 1.0) {
+      const isChg = kw < -3.5;
+      col = isChg ? '#22c55e' : '#38bdf8';
+      txt = isChg ? `${Math.abs(kwi)} kW CHG` : `${kwi} kW IDLE`;
+      pct = Math.abs(kw) / 45 * 100;
+    }
     else if (kw <= -2) { col = '#22c55e'; txt = `${kwi} kW REGEN`; pct = Math.abs(kw) / 45 * 100; }
     else if (kw >= 50) { col = '#fbbf24'; txt = `${kwi} kW HIGH`; }
     badge.textContent = txt;
@@ -1704,7 +1717,13 @@ function updateArHUD(d) {
   const socTxt = soc != null ? `${soc}%` : '--%';
   if (kw == null) { fill.style.left = '30%'; fill.style.width = '0%'; txt.textContent = `STANDBY · ${socTxt}`; }
   else if (rpm >= 400) { fill.style.left = '30%'; fill.style.width = '70%'; fill.style.background = '#ef4444'; txt.textContent = `V6 ${rpm} rpm · ${socTxt}`; }
-  else if (kw < -0.5) { const w = Math.min(30, (Math.abs(kw)/40)*30); fill.style.left = `${30-w}%`; fill.style.width = `${w}%`; fill.style.background = pad ? '#f97316' : '#22c55e'; txt.textContent = `${Math.round(kw)} kW ${pad?'PAD':'REGEN'} · ${socTxt}`; }
+  else if (kw < -0.5) {
+    const w = Math.min(30, (Math.abs(kw)/40)*30); fill.style.left = `${30-w}%`; fill.style.width = `${w}%`;
+    const isIdlePark = g === 'P' && Number(d.v_ego_mph || 0) < 1.0;
+    const modeLbl = isIdlePark ? (kw < -3.5 ? 'CHG' : 'IDLE') : (pad ? 'PAD' : 'REGEN');
+    fill.style.background = isIdlePark ? (kw < -3.5 ? '#22c55e' : '#38bdf8') : (pad ? '#f97316' : '#22c55e');
+    txt.textContent = `${modeLbl === 'CHG' ? Math.abs(Math.round(kw)) : Math.round(kw)} kW ${modeLbl} · ${socTxt}`;
+  }
   else {
     const w = Math.min(70, (Math.max(0,kw)/75)*70);
     fill.style.left = '30%'; fill.style.width = `${w}%`; fill.style.background = kw>=50?'#fbbf24':'#38bdf8';
