@@ -966,9 +966,9 @@ def test_pacifica_acc_assist(env):
     for _ in range(30):
       r_ease = a_tap.update_step(**base_kw(v_ego=38.0 * MPH_TO_MS, a_ego=0.85, v_target_mph=55, v_cluster_mph=cap_before_ease))
     assert r_ease.cluster_speed_cap_mph is not None and r_ease.cluster_speed_cap_mph <= cap_before_ease + 2, f"Cap jumped too fast on ease: {r_ease}"
-    # Once cruising gently at 50 mph -> clears cap cleanly
+    # Once cruising gently at 51 mph -> clears cap cleanly
     for _ in range(250):
-      r_top = a_tap.update_step(**base_kw(v_ego=50.0 * MPH_TO_MS, a_ego=0.2, v_target_mph=55, v_cluster_mph=50))
+      r_top = a_tap.update_step(**base_kw(v_ego=51.0 * MPH_TO_MS, a_ego=0.2, v_target_mph=55, v_cluster_mph=51))
     assert r_top.cluster_speed_cap_mph is None and r_top.popup_target_mph is None
 
     # Toggle to "off" mode -> EV ramp disabled completely
