@@ -947,6 +947,10 @@ def test_pacifica_acc_assist(env):
     for _ in range(120):
       r_kw = a_tap.update_step(**base_kw(v_ego=38.0 * MPH_TO_MS, a_ego=1.55, v_target_mph=55, v_cluster_mph=48))
     assert r_kw.ev_power_kw >= 60.0 and r_kw.cluster_speed_cap_mph in (41, 42), f"Expected tight 41-42 mph cap at >=60 kW, got {r_kw}"
+    # Uphill climb power check (5% bridge at 40 mph -> climb_mps ~ 0.90 m/s adds ~20.7 kW!)
+    kw_flat = mod.PacificaAccAssist.estimate_ev_power_kw(40.0 * MPH_TO_MS, 0.8, climb_mps=0.0)
+    kw_hill = mod.PacificaAccAssist.estimate_ev_power_kw(40.0 * MPH_TO_MS, 0.8, climb_mps=0.9)
+    assert kw_hill - kw_flat > 19.0, f"Expected ~20.7 kW climb power, got flat={kw_flat} hill={kw_hill}"
     # Smooth release check (no sawtooth snap!): 0.3s after kW eases to ~40 kW, cap must NOT jump immediately to 47 mph
     cap_before_ease = r_kw.cluster_speed_cap_mph
     for _ in range(30):

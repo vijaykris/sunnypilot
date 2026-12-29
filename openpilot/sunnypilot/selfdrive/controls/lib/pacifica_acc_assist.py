@@ -171,11 +171,12 @@ class PacificaAccAssist:
     )
 
   @staticmethod
-  def estimate_ev_power_kw(v_ego: float, a_ego: float) -> float:
-    """Estimate live wheel propulsion power (kW) for a 2023 Pacifica Hybrid (~2350 kg)."""
+  def estimate_ev_power_kw(v_ego: float, a_ego: float, climb_mps: float = 0.0) -> float:
+    """Estimate live wheel propulsion power (kW) for a 2023 Pacifica Hybrid (~2350 kg), including uphill climb."""
     v = max(0.0, v_ego)
     a = max(0.0, a_ego)
-    return (PACIFICA_MASS_KG * a * v + 220.0 * v + 0.42 * (v ** 3)) / 1000.0
+    climb = max(0.0, climb_mps) if v > 3.0 else 0.0
+    return (PACIFICA_MASS_KG * (a * v + 9.81 * climb) + 220.0 * v + 0.42 * (v ** 3)) / 1000.0
 
   def update_step(
     self,
@@ -197,6 +198,7 @@ class PacificaAccAssist:
     model_x: list[float] | tuple[float, ...] | None,
     user_speed_button: bool = False,
     a_ego: float = 0.0,
+    climb_mps: float = 0.0,
   ) -> AccAssistOutput:
     self._mode_poll_frames += 1
     if self._mode_poll_frames >= int(1.0 / self.dt):
@@ -334,7 +336,7 @@ class PacificaAccAssist:
     # ------------------------------------------------------------------
     # Feature 1: Power-Aware EV Smooth Ramp (brisk low-speed, caps before V6 kW line)
     # ------------------------------------------------------------------
-    raw_kw = self.estimate_ev_power_kw(v_ego, a_ego)
+    raw_kw = self.estimate_ev_power_kw(v_ego, a_ego, climb_mps=climb_mps)
     alpha = min(1.0, self.dt / 0.25)  # ~0.25 s smooth low-pass filter
     self._ev_power_kw_filt = (1.0 - alpha) * self._ev_power_kw_filt + alpha * raw_kw
 

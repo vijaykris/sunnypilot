@@ -2,6 +2,8 @@
 import sys
 import os
 import re
+import time
+import contextlib
 import datetime
 import subprocess
 import shutil
@@ -69,6 +71,84 @@ def write_time_to_param(params, param) -> None:
 
 def run(cmd: list[str], cwd: str | None = None) -> str:
   return subprocess.check_output(cmd, cwd=cwd, stderr=subprocess.STDOUT, encoding='utf8')
+
+
+def run_with_progress(cmd: list[str], cwd: str | None, params: Params, prefix: str = "downloading") -> str:
+  """Run a command streaming \\r/\\n progress lines and mirror percentage into UpdaterState."""
+  proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+  assert proc.stdout is not None
+  chunks: list[str] = []
+  buf = ""
+  last_state = ""
+  last_t = 0.0
+  prog_re = re.compile(r"(Receiving objects|Resolving deltas|Downloading|Fetching):\s*(\d+)%")
+
+  def _handle_line(line: str) -> None:
+    nonlocal last_state, last_t
+    m = prog_re.search(line)
+    if not m:
+      return
+    pct = int(m.group(2))
+    label = "resolving" if m.group(1) == "Resolving deltas" else prefix
+    state = f"{label} {pct}%"
+    now = time.monotonic()
+    if state != last_state and (now - last_t >= 0.4 or pct == 100):
+      last_state = state
+      last_t = now
+      try:
+        params.put("UpdaterState", state)
+      except Exception:
+        pass
+
+  while True:
+    raw = proc.stdout.read(256)
+    if not raw:
+      break
+    text = raw.decode("utf-8", errors="replace")
+    chunks.append(text)
+    buf += text
+    parts = re.split(r"[\r\n]", buf)
+    buf = parts[-1]
+    for line in parts[:-1]:
+      _handle_line(line)
+  if buf:
+    _handle_line(buf)
+
+  rc = proc.wait()
+  output = "".join(chunks)
+  if rc != 0:
+    raise subprocess.CalledProcessError(rc, cmd, output=output)
+  return output
+
+
+class _AgnosProgressTee:
+  """Mirrors agnos.py stdout 'Installing <part>: <pct>' lines into UpdaterState."""
+  _RE = re.compile(r"Installing\s+([a-zA-Z0-9_-]+):\s*(\d+)")
+
+  def __init__(self, orig_stdout, params: Params):
+    self._orig = orig_stdout
+    self._params = params
+    self._buf = ""
+    self._last_state = ""
+
+  def write(self, s: str) -> int:
+    n = self._orig.write(s)
+    self._buf += s
+    while "\n" in self._buf:
+      line, self._buf = self._buf.split("\n", 1)
+      m = self._RE.search(line)
+      if m:
+        state = f"agnos {m.group(1)} {int(m.group(2))}%"
+        if state != self._last_state:
+          self._last_state = state
+          try:
+            self._params.put("UpdaterState", state)
+          except Exception:
+            pass
+    return n
+
+  def flush(self) -> None:
+    self._orig.flush()
 
 
 def set_consistent_flag(consistent: bool) -> None:
@@ -193,7 +273,7 @@ def finalize_update() -> None:
   cloudlog.info("done finalizing overlay")
 
 
-def handle_agnos_update() -> None:
+def handle_agnos_update(params: Params | None = None) -> None:
   from openpilot.common.hardware.comma.agnos import flash_agnos_update, get_target_slot_number
 
   cur_version = HARDWARE.get_os_version()
@@ -208,12 +288,18 @@ def handle_agnos_update() -> None:
   set_consistent_flag(False)
 
   cloudlog.info(f"Beginning background installation for AGNOS {updated_version}")
+  if params is not None:
+    params.put("UpdaterState", "downloading agnos...", block=True)
 
   manifest_path = os.path.join(OVERLAY_MERGED, "openpilot/system/hardware/comma/agnos.json")
   if not os.path.isfile(manifest_path):  # releases before the openpilot/ move
     manifest_path = os.path.join(OVERLAY_MERGED, "system/hardware/tici/agnos.json")
   target_slot_number = get_target_slot_number()
-  flash_agnos_update(manifest_path, target_slot_number, cloudlog)
+  if params is not None:
+    with contextlib.redirect_stdout(_AgnosProgressTee(sys.stdout, params)):
+      flash_agnos_update(manifest_path, target_slot_number, cloudlog)
+  else:
+    flash_agnos_update(manifest_path, target_slot_number, cloudlog)
 
 
 class Updater:
@@ -367,10 +453,11 @@ class Updater:
     run(["git", "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], OVERLAY_MERGED)
 
     branch = self.target_branch
-    git_fetch_output = run(["git", "fetch", "origin", branch], OVERLAY_MERGED)
+    git_fetch_output = run_with_progress(["git", "fetch", "--progress", "origin", branch], OVERLAY_MERGED, self.params)
     cloudlog.info("git fetch success: %s", git_fetch_output)
 
     cloudlog.info("git reset in progress")
+    self.params.put("UpdaterState", "applying update...", block=True)
     # Check out without running the installed LFS client, the new checkout installs its own below
     nolfs = ["-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-c", "core.hooksPath=/dev/null"]
     cmds = [
@@ -388,12 +475,12 @@ class Updater:
 
     # Only checkouts with LFS files need a client, so release updates don't depend on git-lfs
     if run(["git", "ls-files", ":(attr:filter=lfs)"], OVERLAY_MERGED):
+      self.params.put("UpdaterState", "downloading lfs...", block=True)
       lfs = os.path.join(OVERLAY_MERGED, "tools/lfs.sh")
       run([lfs, "pull"] if os.path.isfile(lfs) else ["git", "lfs", "pull"], OVERLAY_MERGED)
 
-    # TODO: show agnos download progress
     if AGNOS:
-      handle_agnos_update()
+      handle_agnos_update(self.params)
 
     # Create the finalized, ready-to-swap update
     self.params.put("UpdaterState", "finalizing update...", block=True)

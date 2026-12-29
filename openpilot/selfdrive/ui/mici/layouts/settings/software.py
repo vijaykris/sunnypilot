@@ -61,6 +61,7 @@ class CheckUpdateButton(BigButton):
 
     self._waiting_for_updater_t: float | None = None
     self._hide_value_t: float | None = None
+    self._keepalive_t: float = 0.0
     self._state: UpdaterState = UpdaterState.IDLE
     self._auto_download_pending: bool = False
 
@@ -115,6 +116,12 @@ class CheckUpdateButton(BigButton):
     updater_state = ui_state.params.get("UpdaterState") or ""
     failed_count = ui_state.params.get("UpdateFailedCount") or 0
     failed = int(failed_count) > 0
+
+    if self._state in (UpdaterState.WAITING_FOR_UPDATER, UpdaterState.UPDATER_RESPONDING):
+      now = rl.get_time()
+      if now - self._keepalive_t >= 10.0:
+        self._keepalive_t = now
+        device.set_override_interactive_timeout(300)
 
     if self._state == UpdaterState.WAITING_FOR_UPDATER:
       self.set_rotate_icon(True)

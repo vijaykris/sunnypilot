@@ -611,6 +611,11 @@ class SelfdriveD:
       v_cruise_mph = round(CS.vCruise * CV.KPH_TO_MS * CV.MS_TO_MPH) if 0 < CS.vCruise < 250 else 0
       lp_target_mph = round(self.sm['longitudinalPlanSP'].vTarget * CV.MS_TO_MPH)
       eff_target_mph = min(lp_target_mph, v_cruise_mph) if (v_cruise_mph > 0 and lp_target_mph > 0) else v_cruise_mph
+      climb_mps = 0.0
+      if self.sm.valid[self.gps_location_service]:
+        gps = self.sm[self.gps_location_service]
+        if gps.hasFix and len(gps.vNED) == 3 and 0.0 < gps.verticalAccuracy < 5.0 and abs(gps.vNED[2]) < 5.0:
+          climb_mps = max(0.0, -float(gps.vNED[2]))
       acc_assist = self.pacifica_acc_assist.update_step(
         enabled=self.enabled and v_cruise_mph >= 20,
         is_metric=self.is_metric,
@@ -629,6 +634,7 @@ class SelfdriveD:
         model_x=model_v2.position.x if model_v2 is not None else None,
         user_speed_button=user_speed_btn,
         a_ego=CS.aEgo,
+        climb_mps=climb_mps,
       )
       if acc_assist.cancel_acc:
         self.events.add(EventName.buttonCancel)
@@ -701,9 +707,11 @@ class SelfdriveD:
     alerts = self.events.create_alerts(self.state_machine.current_alert_types, callback_args)
     alerts_sp = self.events_sp.create_alerts(self.state_machine.current_alert_types, callback_args)
     if self._ev_ramp_popup_target_mph is not None:
+      kw = int(round(self._ev_ramp_power_kw))
+      ev_sub = f"EV Ramp {kw} kW" if kw > 0 else "EV Ramp"
       ev_alert = Alert(
         f"Target: {self._ev_ramp_popup_target_mph} mph",
-        f"EV Ramp · {int(round(self._ev_ramp_power_kw))} kW",
+        ev_sub,
         AlertStatus.normal,
         AlertSize.small,
         AlertPriority.LOW,
