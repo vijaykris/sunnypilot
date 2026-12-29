@@ -195,6 +195,76 @@ def parse_maps_destination(payload: dict[str, Any]) -> dict[str, Any]:
   return {"active": True, "lat": None, "lon": None, "name": raw[:80], "query": raw[:160]}
 
 
+LIVE_MANEUVER_TTL_S = 90.0
+ALLOWED_NAV_APP_IDS = frozenset({"com.apple.Maps", "com.google.Maps"})
+
+
+def parse_nav_notification(
+  *,
+  title: str = "",
+  subtitle: str = "",
+  message: str = "",
+  app_id: str = "",
+  source: str = "ancs",
+) -> dict[str, Any] | None:
+  """Parse Apple Maps / Google Maps ANCS notifications (or CAN text) into a live maneuver."""
+  app = str(app_id or "").strip()
+  src = str(source or "ancs").strip().lower()
+  if src != "can" and app and app not in ALLOWED_NAV_APP_IDS:
+    return None
+
+  combined = " · ".join(p.strip() for p in (title, subtitle, message) if str(p or "").strip())
+  if not combined:
+    return None
+
+  low = combined.lower()
+  if "arrive" in low or "destination" in low:
+    arrow = "⚑"
+  elif "roundabout" in low or "rotary" in low:
+    arrow = "↻"
+  elif "u-turn" in low or "uturn" in low:
+    arrow = "↷"
+  elif "slight right" in low or "keep right" in low:
+    arrow = "↗"
+  elif "slight left" in low or "keep left" in low:
+    arrow = "↖"
+  elif "right" in low:
+    arrow = "↱"
+  elif "left" in low:
+    arrow = "↰"
+  else:
+    arrow = "↑"
+
+  dist_txt = ""
+  m_dist = re.search(r"(\d+(?:\.\d+)?\s*(?:mi|ft|km|m)\b)", combined, re.IGNORECASE)
+  if m_dist:
+    dist_txt = m_dist.group(1).strip()
+
+  street = ""
+  for pat in (
+    r"\b(?:onto|on|toward|towards|at)\s+([A-Za-z0-9 .'\-/]+)",
+    r"\b(?:right|left)\s+-\s+([A-Za-z0-9 .'\-/]+)",
+  ):
+    m_st = re.search(pat, combined, re.IGNORECASE)
+    if m_st:
+      street = m_st.group(1).strip(" .,-·")
+      break
+  if not street:
+    street = re.sub(r"^\s*(in\s+)?\d+(?:\.\d+)?\s*(?:mi|ft|km|m)\b[\s,·:-]*", "", combined, flags=re.IGNORECASE).strip()
+
+  return {
+    "active": True,
+    "dest_name": street[:64] if street else "Navigation",
+    "maneuver_arrow": arrow,
+    "next_dist_txt": dist_txt or "NOW",
+    "next_street": street[:64] if street else combined[:64],
+    "next_instruction": combined[:120],
+    "app": app or src,
+    "source": src,
+    "updated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+  }
+
+
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
   r = 6371000.0
   p1, p2 = math.radians(lat1), math.radians(lat2)
@@ -964,11 +1034,18 @@ function renderNavUI(ns) {
     card.classList.add('open');
   }
   const evPart = ns.est_arrival_soc != null ? ` · ~${ns.est_arrival_soc}% EV` : '';
-  const etaLine = `${ns.rem_min} min · ${ns.rem_miles} mi${evPart}`;
-  if (etaRv) { etaRv.textContent = etaLine; etaRv.classList.add('open'); }
-  if (etaAr) { etaAr.textContent = etaLine; etaAr.classList.add('open'); }
-  if (dStat) dStat.textContent = `${ns.dest_name}: ${etaLine}`;
-  if (nStat) nStat.textContent = `${ns.dest_name} · ${etaLine}`;
+  const hasEta = ns.rem_min != null && ns.rem_miles != null;
+  const etaLine = hasEta ? `${ns.rem_min} min · ${ns.rem_miles} mi${evPart}` : '';
+  if (etaRv) {
+    if (hasEta) { etaRv.textContent = etaLine; etaRv.classList.add('open'); }
+    else etaRv.classList.remove('open');
+  }
+  if (etaAr) {
+    if (hasEta) { etaAr.textContent = etaLine; etaAr.classList.add('open'); }
+    else etaAr.classList.remove('open');
+  }
+  if (dStat) dStat.textContent = hasEta ? `${ns.dest_name}: ${etaLine}` : `${ns.maneuver_arrow || ''} ${ns.next_dist_txt || ''} ${ns.next_street || ''}`.trim();
+  if (nStat) nStat.textContent = hasEta ? `${ns.dest_name} · ${etaLine}` : `${ns.next_street || ns.dest_name}`;
 }
 
 async function submitNav(inputId) {
@@ -1556,7 +1633,11 @@ function applyLiveData(d) {
         renderNavUI(navState);
       }
     });
+  } else if (d.live_maneuver && d.live_maneuver.active) {
+    navState = d.live_maneuver;
+    renderNavUI(d.live_maneuver);
   } else if (navState) {
+    navState = null;
     renderNavUI(null);
   }
   if (rvDemoCurveMph > 0) {
@@ -2044,6 +2125,8 @@ class CompanionState:
     self._bookmark_pm: Any = None
     self.trip = TripTracker()
     self._nav_dest: dict[str, Any] | None = None
+    self._live_maneuver: dict[str, Any] | None = None
+    self._live_maneuver_t: float = 0.0
     self._snapshot: dict[str, Any] = {
       "v_ego_mph": None,
       "v_cruise_mph": 0,
@@ -2213,6 +2296,7 @@ class CompanionState:
     snap["trip"] = self.trip.summary()
     with self._lock:
       snap["nav_dest"] = dict(self._nav_dest) if self._nav_dest is not None else None
+    snap["live_maneuver"] = self.get_live_maneuver()
     return snap
 
   def set_nav_dest(self, dest: dict[str, Any]) -> dict[str, Any]:
@@ -2224,9 +2308,28 @@ class CompanionState:
     with self._lock:
       return dict(self._nav_dest) if self._nav_dest is not None else {"active": False}
 
+  def set_live_maneuver(self, maneuver: dict[str, Any], now_t: float | None = None) -> dict[str, Any]:
+    t = time.monotonic() if now_t is None else now_t
+    with self._lock:
+      self._live_maneuver = dict(maneuver)
+      self._live_maneuver_t = t
+      return dict(self._live_maneuver)
+
+  def get_live_maneuver(self, now_t: float | None = None) -> dict[str, Any] | None:
+    t = time.monotonic() if now_t is None else now_t
+    with self._lock:
+      if self._live_maneuver is None:
+        return None
+      if (t - self._live_maneuver_t) > LIVE_MANEUVER_TTL_S:
+        self._live_maneuver = None
+        return None
+      return dict(self._live_maneuver)
+
   def clear_nav_dest(self) -> None:
     with self._lock:
       self._nav_dest = None
+      self._live_maneuver = None
+      self._live_maneuver_t = 0.0
 
   def update_snapshot(self, patch: dict[str, Any], scene_patch: dict[str, Any] | None = None) -> None:
     with self._lock:
@@ -2451,6 +2554,34 @@ def make_handler(state: CompanionState):
         try:
           dest = parse_maps_destination(body)
           self._send_json(state.set_nav_dest(dest), 201)
+        except Exception as e:
+          self._send_json({"error": str(e)}, 400)
+      elif path == "/api/nav/maneuver":
+        try:
+          if body.get("maneuver_arrow") and body.get("next_street"):
+            maneuver = {
+              "active": True,
+              "dest_name": str(body.get("dest_name") or body["next_street"])[:64],
+              "maneuver_arrow": str(body["maneuver_arrow"])[:4],
+              "next_dist_txt": str(body.get("next_dist_txt") or "NOW")[:24],
+              "next_street": str(body["next_street"])[:64],
+              "next_instruction": str(body.get("next_instruction") or body["next_street"])[:120],
+              "app": str(body.get("app_id") or body.get("source") or "live"),
+              "source": str(body.get("source") or "live"),
+              "updated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+            }
+          else:
+            maneuver = parse_nav_notification(
+              title=str(body.get("title") or ""),
+              subtitle=str(body.get("subtitle") or ""),
+              message=str(body.get("message") or ""),
+              app_id=str(body.get("app_id") or ""),
+              source=str(body.get("source") or "ancs"),
+            )
+          if maneuver is None:
+            self._send_json({"ignored": True}, 200)
+          else:
+            self._send_json(state.set_live_maneuver(maneuver), 201)
         except Exception as e:
           self._send_json({"error": str(e)}, 400)
       elif path == "/api/toggles":

@@ -1633,6 +1633,57 @@ def test_pacifica_companion_and_personal_signs():
       assert "setCalOffset" in js_ar, "ar_view.js must support setCalOffset"
       for v6_tok in ("curve_active", "curve_speed_mph", "arCalSheet", "navDrawer", "rvNavCard"):
         assert v6_tok in comp_src, f"pacifica_companion.py missing {v6_tok}"
+
+      # 11. Zero-touch nav bridge: parse_nav_notification, /api/nav/maneuver, TTL expiry, BLE ANCS packet codec
+      m_apple = comp.parse_nav_notification(message="In 500 ft, turn right onto Shore Dr", app_id="com.apple.Maps")
+      assert m_apple and m_apple["maneuver_arrow"] == "↱" and m_apple["next_dist_txt"] == "500 ft" and "Shore Dr" in m_apple["next_street"]
+      m_gmap = comp.parse_nav_notification(title="0.3 mi", message="Turn left onto N Military Hwy", app_id="com.google.Maps")
+      assert m_gmap and m_gmap["maneuver_arrow"] == "↰" and m_gmap["next_dist_txt"] == "0.3 mi"
+      m_merge = comp.parse_nav_notification(message="Keep right to merge onto I-264 W", app_id="com.apple.Maps")
+      assert m_merge and m_merge["maneuver_arrow"] == "↗"
+      m_uturn = comp.parse_nav_notification(message="Make a U-turn", app_id="com.apple.Maps")
+      assert m_uturn and m_uturn["maneuver_arrow"] == "↷"
+      m_arr = comp.parse_nav_notification(message="Arrive at Home", app_id="com.apple.Maps")
+      assert m_arr and m_arr["maneuver_arrow"] == "⚑"
+      assert comp.parse_nav_notification(message="Hey what's up", app_id="com.apple.MobileSMS") is None
+
+      # /api/nav/maneuver lifecycle + 90s TTL + DELETE /api/nav clear
+      req_ig = urllib.request.Request(
+        base_rv + "/api/nav/maneuver",
+        data=json.dumps({"message": "Ping", "app_id": "com.apple.MobileSMS"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+      )
+      assert json.loads(urllib.request.urlopen(req_ig).read().decode("utf-8")).get("ignored") is True
+      req_mv = urllib.request.Request(
+        base_rv + "/api/nav/maneuver",
+        data=json.dumps({"message": "In 500 ft, turn right onto Shore Dr", "app_id": "com.apple.Maps"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+      )
+      mv_res = json.loads(urllib.request.urlopen(req_mv).read().decode("utf-8"))
+      assert mv_res["active"] is True and mv_res["maneuver_arrow"] == "↱"
+      sc_mv = json.loads(urllib.request.urlopen(base_rv + "/api/scene").read().decode("utf-8"))
+      assert sc_mv["live_maneuver"]["next_street"] == "Shore Dr"
+      assert st_rv.get_live_maneuver(now_t=st_rv._live_maneuver_t + 95.0) is None
+      st_rv.set_live_maneuver(mv_res)
+      urllib.request.urlopen(urllib.request.Request(base_rv + "/api/nav", method="DELETE")).read()
+      assert st_rv.get_live_maneuver() is None
+
+      # BLE ANCS command builder & TLV data-source parser
+      import struct
+      ancs = _load_module(
+        "pacifica_ancs_bridge_mod",
+        REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_ancs_bridge.py",
+      )
+      cmd = ancs.build_get_notification_attrs_cmd(42)
+      assert cmd[0] == 0 and struct.unpack_from("<I", cmd, 1)[0] == 42
+      def _tlv(aid: int, val: str) -> bytes:
+        b = val.encode("utf-8")
+        return struct.pack("<BH", aid, len(b)) + b
+      pkt = struct.pack("<BI", 0, 42) + _tlv(0, "com.apple.Maps") + _tlv(1, "Maps") + _tlv(3, "In 0.2 mi, turn right onto Shore Dr")
+      dec = ancs.parse_ancs_data_source_packet(pkt)
+      assert dec and dec["uid"] == 42 and dec["app_id"] == "com.apple.Maps" and "Shore Dr" in dec["message"]
     finally:
       srv_rv.shutdown()
       srv_rv.server_close()
