@@ -1085,6 +1085,24 @@ def test_pacifica_acc_assist(env):
   ))
   assert r_qrel.reason != "queue_slow" and r_qrel.cluster_speed_cap_mph is None, f"Expected clean release, got {r_qrel}"
 
+  # Lead pulling away in slow city traffic (lead_vlead ~22 mph < 29 mph, lead_vrel >= 2.0 m/s) -> releases cleanly
+  a5b = mod.PacificaAccAssist(dt=0.01)
+  for _ in range(40):
+    r_q2 = a5b.update_step(**base_kw(
+      v_ego=45.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=45,
+      lead_present=True, lead_drel=90.0, lead_vlead=15.0 * MPH_TO_MS,
+      lead_vrel=-30.0 * MPH_TO_MS, lead_yrel=0.1, lead_prob=0.80, a_ego=-0.03,
+    ))
+    if r_q2.reason == "queue_slow":
+      break
+  assert a5b._queue_slow_cap_mph is not None
+  r_qpull = a5b.update_step(**base_kw(
+    v_ego=17.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=20,
+    lead_present=True, lead_drel=35.0, lead_vlead=10.0,
+    lead_vrel=2.5, lead_yrel=0.1, lead_prob=0.85, a_ego=0.1,
+  ))
+  assert r_qpull.reason != "queue_slow", f"Expected opening-gap release, got {r_qpull}"
+
   # Verify controlsd.py keeps clean upstream standstill shouldStop behavior (never pushes forward on red)
   ctrl_src = Path("openpilot/selfdrive/controls/controlsd.py").read_text(encoding="utf-8")
   assert "lead_departed" not in ctrl_src

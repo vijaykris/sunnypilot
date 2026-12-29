@@ -486,7 +486,7 @@ class PacificaAccAssist:
       and a_ego > QUEUE_SLOW_MAX_AEGO
     )
     if self._queue_slow_cap_mph is not None:
-      if not queue_hold_ok or not lead_present or lead_vlead >= 13.0 or lead_drel > 120.0:
+      if not queue_hold_ok or not lead_present or lead_vlead >= 13.0 or lead_vrel >= 2.0 or lead_drel > 120.0:
         self._queue_slow_cap_mph = None
         self._queue_slow_s = 0.0
       else:
