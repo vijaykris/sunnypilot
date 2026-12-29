@@ -1631,6 +1631,8 @@ def test_pacifica_companion_and_personal_signs():
 
       assert "getVideoEl" in vis_src, "vision_ai.js must support dynamic getVideoEl"
       assert "setCalOffset" in js_ar, "ar_view.js must support setCalOffset"
+      assert "applyTheme" in js_ar, "ar_view.js must support applyTheme"
+      assert "Meshescarnivalkcvl05411Mtl.003" in js_rv, "reality_view.js must paint ego body material Meshescarnivalkcvl05411Mtl.003"
       for v6_tok in ("curve_active", "curve_speed_mph", "arCalSheet", "navDrawer", "rvNavCard"):
         assert v6_tok in comp_src, f"pacifica_companion.py missing {v6_tok}"
 

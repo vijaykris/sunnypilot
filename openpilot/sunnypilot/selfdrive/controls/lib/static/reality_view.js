@@ -25,7 +25,26 @@ const MODEL_SPECS = {
     url: '/static/models/ego_minivan.glb',
     targetLength: 5.18,
     yawOffset: 0, // Rear tailgate & taillights point +Z (toward chase camera)
-    paintMats: ['Meshescarnivalkcvl26211Mtl.005'],
+    scaleBias: [1.08, 0.86, 1.0], // Wider, sleeker 2023 Chrysler Pacifica proportions
+    paintMats: ['Meshescarnivalkcvl05411Mtl.003'],
+    blackoutMats: [
+      'meshescarnivalkcvl01011mtl.003',
+      'meshescarnivalkcvl05611mtl.003',
+      'meshescarnivalkcvl06111mtl.003',
+      'meshescarnivalkcvl05311mtl.016',
+      'meshescarnivalkcvl05311mtl.020',
+      'meshescarnivalkcvl05311mtl.021',
+      'meshescarnivalkcvl05311mtl.019',
+      'meshescarnivalkcvl26211mtl.006',
+    ],
+    hideMats: ['logo.002'],
+    smokedTailMats: [
+      'meshescarnivalkcvl01511mtl.003',
+      'tailight_glass.001',
+      'taillight.002',
+      'reverse.002',
+      'blinker.002',
+    ],
   },
   suv: {
     url: '/static/models/traffic_suv.glb',
@@ -64,7 +83,7 @@ const THEMES = {
     pathStop: new THREE.Color('#ef4444'),
     pathStopGlow: new THREE.Color('#b91c1c'),
     pathWarn: new THREE.Color('#f59e0b'),
-    egoPaint: 0x363c48,      // True Granite Crystal Metallic charcoal
+    egoPaint: 0x3b3f46,      // True Chrysler PAU Granite Crystal Metallic charcoal
     trafficPaint: 0xaab3c2,  // Tesla ghost-silver
     leadPaint: 0xd0e3fb,     // Locked primary lead highlight
     hemiSky: 0xdbeafe,
@@ -93,7 +112,7 @@ const THEMES = {
     pathStop: new THREE.Color('#dc2626'),
     pathStopGlow: new THREE.Color('#991b1b'),
     pathWarn: new THREE.Color('#d97706'),
-    egoPaint: 0x3d4452,      // True Granite Crystal Metallic charcoal
+    egoPaint: 0x454a52,      // True Chrysler PAU Granite Crystal Metallic charcoal
     trafficPaint: 0xf4f6f9,  // Tesla crisp alabaster-silver
     leadPaint: 0xdbeafe,
     hemiSky: 0xffffff,
@@ -429,6 +448,11 @@ function normalizeVehicleTemplate(gltfScene, spec) {
   box.getSize(size);
   const scale = spec.targetLength / Math.max(0.01, size.z);
   inner.scale.multiplyScalar(scale);
+  if (spec.scaleBias) {
+    inner.scale.x *= spec.scaleBias[0];
+    inner.scale.y *= spec.scaleBias[1];
+    inner.scale.z *= spec.scaleBias[2];
+  }
   inner.updateMatrixWorld(true);
 
   box = new THREE.Box3().setFromObject(inner);
@@ -443,6 +467,9 @@ function normalizeVehicleTemplate(gltfScene, spec) {
   new THREE.Box3().setFromObject(inner).getSize(finalSize);
   wrapper.userData.size = finalSize;
   wrapper.userData.paintNames = new Set((spec.paintMats || []).map(n => n.toLowerCase()));
+  wrapper.userData.blackoutNames = new Set((spec.blackoutMats || []).map(n => n.toLowerCase()));
+  wrapper.userData.hideNames = new Set((spec.hideMats || []).map(n => n.toLowerCase()));
+  wrapper.userData.smokedTailNames = new Set((spec.smokedTailMats || []).map(n => n.toLowerCase()));
   return wrapper;
 }
 
@@ -467,15 +494,22 @@ function cloneAndStyleVehicle(template, isEgo, themeName) {
   const th = THEMES[themeName];
   const root = template.clone(true);
   const paintNames = template.userData.paintNames || new Set();
+  const blackoutNames = template.userData.blackoutNames || new Set();
+  const hideNames = template.userData.hideNames || new Set();
+  const smokedTailNames = template.userData.smokedTailNames || new Set();
   const paintMats = [];
   const brakeMats = [];
 
   root.traverse((obj) => {
     if (!obj.isMesh) return;
+    const origMats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    if (isEgo && origMats.length > 0 && origMats.every(m => m && hideNames.has((m.name || '').toLowerCase()))) {
+      obj.visible = false;
+      return;
+    }
     obj.castShadow = true;
     obj.receiveShadow = true;
 
-    const origMats = Array.isArray(obj.material) ? obj.material : [obj.material];
     const newMats = origMats.map((m) => {
       if (!m) return m;
       const mName = (m.name || '').toLowerCase();
@@ -485,14 +519,40 @@ function cloneAndStyleVehicle(template, isEgo, themeName) {
         const pm = new THREE.MeshPhysicalMaterial({
           name: m.name,
           color: new THREE.Color(isEgo ? th.egoPaint : th.trafficPaint),
-          metalness: isEgo ? 0.72 : 0.25,
-          roughness: isEgo ? 0.22 : 0.36,
-          clearcoat: isEgo ? 1.0 : 0.55,
-          clearcoatRoughness: isEgo ? 0.08 : 0.22,
+          metalness: isEgo ? 0.64 : 0.25,
+          roughness: isEgo ? 0.25 : 0.36,
+          clearcoat: isEgo ? 0.92 : 0.55,
+          clearcoatRoughness: isEgo ? 0.09 : 0.22,
           side: m.side ?? THREE.FrontSide,
         });
         paintMats.push(pm);
         return pm;
+      }
+
+      if (isEgo && smokedTailNames.has(mName)) {
+        return new THREE.MeshPhysicalMaterial({
+          name: m.name,
+          color: new THREE.Color(0x1d2128),
+          metalness: 0.35,
+          roughness: 0.22,
+          clearcoat: 0.7,
+          clearcoatRoughness: 0.14,
+          transparent: false,
+          opacity: 1.0,
+          side: m.side ?? THREE.FrontSide,
+        });
+      }
+
+      if (isEgo && blackoutNames.has(mName)) {
+        return new THREE.MeshPhysicalMaterial({
+          name: m.name,
+          color: new THREE.Color(0x1a1d24),
+          metalness: 0.45,
+          roughness: 0.30,
+          clearcoat: 0.6,
+          clearcoatRoughness: 0.18,
+          side: m.side ?? THREE.FrontSide,
+        });
       }
 
       if (isLightLike(m)) {
@@ -528,9 +588,9 @@ function cloneAndStyleVehicle(template, isEgo, themeName) {
         cloned.roughness = 0.85;
         cloned.metalness = 0.08;
       } else if (/(camry_rin|rim|wheel|disk|iron)/.test(mName)) {
-        cloned.color = new THREE.Color(isEgo ? 0x2a2f3a : 0x525b6c);
-        cloned.metalness = 0.82;
-        cloned.roughness = 0.28;
+        cloned.color = new THREE.Color(isEgo ? 0x1b1f26 : 0x525b6c);
+        cloned.metalness = isEgo ? 0.78 : 0.82;
+        cloned.roughness = isEgo ? 0.26 : 0.28;
       } else if (!isEgo && !isWheelOrTrim(m) && !cloned.map) {
         cloned.color = new THREE.Color(th.trafficPaint).multiplyScalar(0.88);
         cloned.roughness = 0.42;
@@ -548,10 +608,51 @@ function cloneAndStyleVehicle(template, isEgo, themeName) {
   const stripMat = new THREE.MeshBasicMaterial({
     color: 0xff2828, transparent: true, opacity: isEgo ? 0.72 : 0.35, depthWrite: false,
   });
-  const strip = new THREE.Mesh(new THREE.PlaneGeometry(size.x * 0.58, 0.065), stripMat);
-  strip.position.set(0, size.y * 0.52, size.z / 2 + 0.03);
+  const strip = new THREE.Mesh(new THREE.PlaneGeometry(size.x * (isEgo ? 0.76 : 0.58), isEgo ? 0.052 : 0.065), stripMat);
+  strip.position.set(0, size.y * (isEgo ? 0.48 : 0.52), size.z / 2 + (isEgo ? 0.01 : 0.03));
   strip.visible = false; // only lit during braking so real GLB taillights shine cleanly!
   root.add(strip);
+
+  // 2023 Chrysler Pacifica S-Appearance full-width horizontal LED racetrack taillight bar on ego
+  if (isEgo) {
+    const barY = size.y * 0.48;
+    const barHousingMat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(0x111318),
+      metalness: 0.4,
+      roughness: 0.16,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.06,
+    });
+    const barHousing = new THREE.Mesh(
+      new THREE.BoxGeometry(size.x * 0.80, 0.13, 0.08),
+      barHousingMat
+    );
+    barHousing.position.set(0, barY, size.z / 2 - 0.05);
+    root.add(barHousing);
+
+    const ledMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0x991b1b),
+      emissive: new THREE.Color(0xff1e27),
+      emissiveIntensity: 1.15,
+      roughness: 0.18,
+    });
+    const ledMain = new THREE.Mesh(
+      new THREE.BoxGeometry(size.x * 0.76, 0.048, 0.03),
+      ledMat
+    );
+    ledMain.position.set(0, barY, size.z / 2 - 0.015);
+    root.add(ledMain);
+
+    for (const sx of [-1, 1]) {
+      const blade = new THREE.Mesh(
+        new THREE.BoxGeometry(0.22, 0.085, 0.032),
+        ledMat
+      );
+      blade.position.set(sx * size.x * 0.34, barY, size.z / 2 - 0.015);
+      root.add(blade);
+    }
+    brakeMats.push(ledMat);
+  }
 
   // Subtle primary lead halo ring on asphalt
   const haloMat = new THREE.MeshBasicMaterial({
@@ -1261,6 +1362,7 @@ export class RealityView {
     this.hemi.groundColor.setHex(th.hemiGround);
     this.hemi.intensity = th.hemiInt;
     this.keyLight.intensity = th.keyInt;
+    this.rimLight.color.setHex(this.themeName === 'light' ? 0xffffff : 0x93c5fd);
     this.rimLight.intensity = th.rimInt;
     this.scene.environmentIntensity = th.envInt;
     this.shadowPlaneMat.opacity = th.shadowOpacity;

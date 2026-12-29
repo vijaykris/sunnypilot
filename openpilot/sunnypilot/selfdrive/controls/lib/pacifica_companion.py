@@ -1424,6 +1424,7 @@ function applyThemeUI() {
   const label = rvThemePref === 'auto' ? 'Auto' : (rvThemePref === 'light' ? 'Light' : 'Dark');
   document.getElementById('rvThemeBtn').textContent = label;
   if (rvInstance) rvInstance.applyTheme(rvTheme);
+  if (arInstance) arInstance.applyTheme(rvTheme);
 }
 
 function cycleTheme() {
@@ -1500,7 +1501,7 @@ async function ensureARView() {
     arInstance = new mod.ARView(
       document.getElementById('arCanvas'),
       document.getElementById('arVideo'),
-      { camera: cam, demoMode: rvDemo, demoBlinker: rvDemoBlinker, demoAlert: rvDemoAlert, calYaw: arCal.yaw, calPitch: arCal.pitch }
+      { camera: cam, theme: rvTheme, demoMode: rvDemo, demoBlinker: rvDemoBlinker, demoAlert: rvDemoAlert, calYaw: arCal.yaw, calPitch: arCal.pitch }
     );
     if (latestVisionDets.length) arInstance.setVisionDetections(latestVisionDets);
     if (currentView === 'ar' || currentView === 'split') arInstance.start();

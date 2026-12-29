@@ -142,6 +142,7 @@ export class ARView {
     this.ctx = canvas.getContext('2d');
     this.videoEl = videoEl;
     this.cam = opts.camera || 'road';
+    this.themeName = opts.theme === 'light' ? 'light' : 'dark';
     this.demoMode = !!opts.demoMode;
     this.demoBlinker = opts.demoBlinker || '';
     this.demoAlert = opts.demoAlert || '';
@@ -157,6 +158,10 @@ export class ARView {
 
     this.resize();
     window.addEventListener('resize', () => this.resize());
+  }
+
+  applyTheme(name) {
+    this.themeName = name === 'light' ? 'light' : 'dark';
   }
 
   setCamera(cam) {
@@ -260,10 +265,160 @@ export class ARView {
     };
   }
 
-  /** Draw photorealistic dusk highway silhouette ONLY when Demo mode has no live video playing. */
+  /** Draw photorealistic dusk or bright morning highway silhouette ONLY when Demo mode has no live video playing. */
   _drawDemoBackdrop(ctx, proj, d, hM) {
     const vp = proj(1000, 0, 0) || [this.w * 0.5, this.h * 0.5];
     const hy = clamp(vp[1], this.h * 0.28, this.h * 0.62);
+    const isLight = this.themeName === 'light';
+
+    if (isLight) {
+      // Bright clear morning sky gradient
+      const sky = ctx.createLinearGradient(0, 0, 0, hy);
+      sky.addColorStop(0.0, '#5b9cf6');
+      sky.addColorStop(0.45, '#93c5fd');
+      sky.addColorStop(0.82, '#dbeafe');
+      sky.addColorStop(1.0, '#f0f7ff');
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, this.w, hy + 2);
+
+      // Soft warm morning sun-glow on upper-right horizon
+      const sunX = this.w * 0.78;
+      const sunY = hy * 0.42;
+      const sunGlow = ctx.createRadialGradient(sunX, sunY, 8, sunX, sunY, Math.max(this.w, this.h) * 0.36);
+      sunGlow.addColorStop(0.0, 'rgba(255, 250, 230, 0.55)');
+      sunGlow.addColorStop(0.35, 'rgba(255, 248, 220, 0.22)');
+      sunGlow.addColorStop(1.0, 'rgba(255, 248, 220, 0)');
+      ctx.fillStyle = sunGlow;
+      ctx.fillRect(0, 0, this.w, hy + 2);
+
+      // Soft sunlit distant treeline & hills (far ridge + closer ridge)
+      ctx.fillStyle = '#7a9088';
+      ctx.beginPath();
+      ctx.moveTo(0, hy + 2);
+      for (let x = 0; x <= this.w; x += 24) {
+        const ridge = Math.sin(x * 0.007 + 0.5) * 22 + Math.sin(x * 0.022 + 2.0) * 9 + Math.cos(x * 0.05) * 4;
+        ctx.lineTo(x, hy - 14 - Math.max(0, ridge));
+      }
+      ctx.lineTo(this.w, hy + 2);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#556b65';
+      ctx.beginPath();
+      ctx.moveTo(0, hy + 2);
+      for (let x = 0; x <= this.w; x += 20) {
+        const ridge = Math.sin(x * 0.011 + 1.8) * 14 + Math.cos(x * 0.031) * 6;
+        ctx.lineTo(x, hy - 6 - Math.max(0, ridge));
+      }
+      ctx.lineTo(this.w, hy + 2);
+      ctx.closePath();
+      ctx.fill();
+
+      // Sunlit grassy-slate roadside shoulders
+      const gnd = ctx.createLinearGradient(0, hy, 0, this.h);
+      gnd.addColorStop(0.0, '#8c9aa8');
+      gnd.addColorStop(0.4, '#7d8b99');
+      gnd.addColorStop(1.0, '#6e7c8a');
+      ctx.fillStyle = gnd;
+      ctx.fillRect(0, hy, this.w, this.h - hy);
+
+      // Bright daytime gray asphalt roadbed polygon
+      const pathPts = d.path || [];
+      const leftPts = [], rightPts = [];
+      for (let x = 3; x <= 115; x += 4) {
+        const [cy, cz] = samplePolylineYZ(pathPts, x);
+        const pL = proj(x, cy - 7.5, cz + hM);
+        const pR = proj(x, cy + 7.5, cz + hM);
+        if (pL && pR) {
+          leftPts.push(pL);
+          rightPts.push(pR);
+        }
+      }
+      if (leftPts.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(leftPts[0][0], leftPts[0][1]);
+        for (let i = 1; i < leftPts.length; i++) ctx.lineTo(leftPts[i][0], leftPts[i][1]);
+        for (let i = rightPts.length - 1; i >= 0; i--) ctx.lineTo(rightPts[i][0], rightPts[i][1]);
+        ctx.closePath();
+        const rd = ctx.createLinearGradient(0, hy, 0, this.h);
+        rd.addColorStop(0.0, '#6a7280');
+        rd.addColorStop(1.0, '#525a67');
+        ctx.fillStyle = rd;
+        ctx.fill();
+
+        // Crisp subtle white edge shoulders
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+        ctx.lineWidth = 2.0;
+        for (const side of [leftPts, rightPts]) {
+          ctx.beginPath();
+          ctx.moveTo(side[0][0], side[0][1]);
+          for (let i = 1; i < side.length; i++) ctx.lineTo(side[i][0], side[i][1]);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Realistic daytime traffic silhouettes sorted back-to-front (silver/light-gray body, dark glass, contact shadow, crisp taillights)
+      const tracks = [...(d.leads || []), ...(d.tracks || [])].sort((a, b) => Number(b.x || 0) - Number(a.x || 0));
+      for (let ti = 0; ti < tracks.length; ti++) {
+        const car = tracks[ti];
+        const cx = Number(car.x || 0);
+        if (cx < 6) continue;
+        const [cy, cz] = samplePolylineYZ(pathPts, cx);
+        const offY = Number(car.y || 0);
+        const pL = proj(cx, offY - 0.72, cz + hM - 0.85);
+        const pR = proj(cx, offY + 0.72, cz + hM - 0.85);
+        const pBot = proj(cx, offY, cz + hM);
+        if (!pL || !pR || !pBot) continue;
+        const bw = Math.max(12, Math.abs(pR[0] - pL[0]) * 1.15);
+        const bh = bw * 0.62;
+        const x0 = pBot[0] - bw / 2;
+        const y0 = pBot[1] - bh;
+
+        // Soft contact shadow on daytime asphalt
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+        ctx.beginPath();
+        ctx.ellipse(pBot[0], pBot[1] + 2, bw * 0.56, Math.max(3, bh * 0.14), 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Dark tires peeking below bumper
+        ctx.fillStyle = '#334155';
+        const tw = Math.max(3, bw * 0.18);
+        const thTire = Math.max(2, bh * 0.14);
+        roundRectPath(ctx, x0 + bw * 0.06, pBot[1] - thTire * 0.7, tw, thTire, 2);
+        ctx.fill();
+        roundRectPath(ctx, x0 + bw * 0.76, pBot[1] - thTire * 0.7, tw, thTire, 2);
+        ctx.fill();
+
+        // Lower dark bumper trim
+        ctx.fillStyle = '#334155';
+        roundRectPath(ctx, x0, y0 + bh * 0.72, bw, bh * 0.22, Math.max(2, bw * 0.06));
+        ctx.fill();
+
+        // Sleek silver/light-gray body
+        ctx.fillStyle = (ti % 2 === 0) ? '#cbd5e1' : '#94a3b8';
+        roundRectPath(ctx, x0, y0, bw, bh * 0.86, Math.max(3, bw * 0.14));
+        ctx.fill();
+
+        // Subtle roof highlight
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+        roundRectPath(ctx, x0 + bw * 0.14, y0 + bh * 0.04, bw * 0.72, bh * 0.08, Math.max(2, bw * 0.05));
+        ctx.fill();
+
+        // Dark tinted rear windshield
+        ctx.fillStyle = '#1e293b';
+        roundRectPath(ctx, x0 + bw * 0.14, y0 + bh * 0.14, bw * 0.72, bh * 0.28, Math.max(2, bw * 0.06));
+        ctx.fill();
+
+        // Crisp ruby red taillights (no heavy night neon puddle)
+        ctx.fillStyle = '#dc2626';
+        const ly = y0 + bh * 0.50;
+        ctx.fillRect(x0 + bw * 0.08, ly, bw * 0.24, Math.max(2, bh * 0.11));
+        ctx.fillRect(x0 + bw * 0.68, ly, bw * 0.24, Math.max(2, bh * 0.11));
+      }
+      return;
+    }
 
     // Dusk twilight sky gradient (inspired by FSD v15 dusk highway look)
     const sky = ctx.createLinearGradient(0, 0, 0, hy);
@@ -319,8 +474,8 @@ export class ARView {
       ctx.fill();
     }
 
-    // Subtle distant glowing traffic taillights along curved highway for depth
-    const tracks = [...(d.leads || []), ...(d.tracks || [])];
+    // Subtle distant glowing traffic taillights sorted back-to-front along curved highway for depth
+    const tracks = [...(d.leads || []), ...(d.tracks || [])].sort((a, b) => Number(b.x || 0) - Number(a.x || 0));
     for (const car of tracks) {
       const cx = Number(car.x || 0);
       if (cx < 6) continue;
@@ -487,6 +642,7 @@ export class ARView {
     this.scrollDist += vMs * dt;
 
     const hasLiveVideo = this.videoEl && this.videoEl.readyState >= 2 && this.videoEl.videoWidth > 0;
+    const isLightDemo = this.themeName === 'light' && !hasLiveVideo && this.demoMode;
     ctx.clearRect(0, 0, this.w, this.h);
     if (!hasLiveVideo && this.demoMode) {
       this._drawDemoBackdrop(ctx, proj, d, hM);
@@ -516,13 +672,17 @@ export class ARView {
         ctx.shadowBlur = 14;
         ctx.lineWidth = 3.6;
       } else if (isEgo && engaged) {
-        ctx.strokeStyle = `rgba(56, 189, 248, ${clamp(prob, 0.25, 1.0) * 0.92})`;
-        ctx.shadowColor = '#38bdf8';
-        ctx.shadowBlur = 10;
-        ctx.lineWidth = 3.0;
+        ctx.strokeStyle = isLightDemo
+          ? `rgba(37, 99, 235, ${clamp(prob, 0.35, 1.0) * 0.95})`
+          : `rgba(56, 189, 248, ${clamp(prob, 0.25, 1.0) * 0.92})`;
+        ctx.shadowColor = isLightDemo ? '#2563eb' : '#38bdf8';
+        ctx.shadowBlur = isLightDemo ? 8 : 10;
+        ctx.lineWidth = isLightDemo ? 3.2 : 3.0;
       } else {
-        ctx.strokeStyle = `rgba(226, 232, 240, ${clamp(prob, 0.18, 1.0) * 0.52})`;
-        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = isLightDemo
+          ? `rgba(255, 255, 255, ${clamp(prob, 0.30, 1.0) * 0.78})`
+          : `rgba(226, 232, 240, ${clamp(prob, 0.18, 1.0) * 0.52})`;
+        ctx.lineWidth = isLightDemo ? 2.1 : 1.8;
       }
       ctx.beginPath();
       let started = false;
@@ -572,15 +732,21 @@ export class ARView {
       grad.addColorStop(0.55, 'rgba(52, 211, 153, 0.52)');
       grad.addColorStop(1.0, 'rgba(16, 185, 129, 0.10)');
     } else if (engaged) {
-      grad.addColorStop(0.0, 'rgba(37, 99, 235, 0.78)');
-      grad.addColorStop(0.55, 'rgba(56, 189, 248, 0.56)');
-      grad.addColorStop(1.0, 'rgba(96, 165, 250, 0.12)');
+      if (isLightDemo) {
+        grad.addColorStop(0.0, 'rgba(29, 78, 216, 0.72)');
+        grad.addColorStop(0.55, 'rgba(59, 130, 246, 0.48)');
+        grad.addColorStop(1.0, 'rgba(96, 165, 250, 0.14)');
+      } else {
+        grad.addColorStop(0.0, 'rgba(37, 99, 235, 0.78)');
+        grad.addColorStop(0.55, 'rgba(56, 189, 248, 0.56)');
+        grad.addColorStop(1.0, 'rgba(96, 165, 250, 0.12)');
+      }
     } else {
       grad.addColorStop(0.0, 'rgba(148, 163, 184, 0.42)');
       grad.addColorStop(1.0, 'rgba(148, 163, 184, 0.05)');
     }
-    const edgeCol = isStopping ? 'rgba(252, 165, 165, 0.95)' : (warn ? 'rgba(251, 191, 36, 0.95)' : (evAccel ? 'rgba(110, 231, 183, 0.95)' : (engaged ? 'rgba(125, 211, 252, 0.95)' : 'rgba(203, 213, 225, 0.55)')));
-    const glowCol = isStopping ? '#ef4444' : (warn ? '#f59e0b' : (evAccel ? '#10b981' : '#38bdf8'));
+    const edgeCol = isStopping ? 'rgba(252, 165, 165, 0.95)' : (warn ? 'rgba(251, 191, 36, 0.95)' : (evAccel ? 'rgba(110, 231, 183, 0.95)' : (engaged ? (isLightDemo ? 'rgba(191, 219, 254, 0.98)' : 'rgba(125, 211, 252, 0.95)') : 'rgba(203, 213, 225, 0.55)')));
+    const glowCol = isStopping ? '#ef4444' : (warn ? '#f59e0b' : (evAccel ? '#10b981' : (isLightDemo ? '#2563eb' : '#38bdf8')));
     if (!isParked) {
       this._drawRibbon(ctx, proj, pathPts, 0.96, hM, maxPathX, grad, edgeCol, glowCol);
     }
