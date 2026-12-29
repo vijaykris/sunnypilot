@@ -951,6 +951,16 @@ def test_pacifica_acc_assist(env):
     kw_flat = mod.PacificaAccAssist.estimate_ev_power_kw(40.0 * MPH_TO_MS, 0.8, climb_mps=0.0)
     kw_hill = mod.PacificaAccAssist.estimate_ev_power_kw(40.0 * MPH_TO_MS, 0.8, climb_mps=0.9)
     assert kw_hill - kw_flat > 19.0, f"Expected ~20.7 kW climb power, got flat={kw_flat} hill={kw_hill}"
+    # Live CAN 0x2BD HV battery kW check: at 32 mph pulling 66 kW HV (>= 64 kW hard) -> tightens to 35-36 mph!
+    a_can = mod.PacificaAccAssist(dt=0.01, mode_path=mp)
+    for _ in range(30):
+      a_can.update_step(**base_kw(v_ego=32.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=44, hv_power_kw=40.0))
+    for _ in range(120):
+      r_can = a_can.update_step(**base_kw(v_ego=32.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=44, hv_power_kw=66.0))
+    assert r_can.ev_power_kw >= 64.0 and r_can.cluster_speed_cap_mph in (35, 36), f"Expected tight 35-36 mph cap at 66 kW HV, got {r_can}"
+    # At standstill with 5 kW cabin heater -> display ev_power_kw is 0.0 (clean 'EV Ramp' label, no idle heater clutter)
+    r_stop = a_can.update_step(**base_kw(v_ego=0.0, standstill=True, v_target_mph=55, v_cluster_mph=25, hv_power_kw=5.0))
+    assert r_stop.ev_power_kw == 0.0 and r_stop.cluster_speed_cap_mph == 25, f"Got {r_stop}"
     # Smooth release check (no sawtooth snap!): 0.3s after kW eases to ~40 kW, cap must NOT jump immediately to 47 mph
     cap_before_ease = r_kw.cluster_speed_cap_mph
     for _ in range(30):

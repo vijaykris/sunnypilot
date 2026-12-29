@@ -102,6 +102,10 @@ class SelfdriveD:
 
     # TODO: de-couple selfdrived with card/conflate on carState without introducing controls mismatches
     self.car_state_sock = messaging.sub_sock('carState', timeout=20)
+    self.can_sock = messaging.sub_sock('can', conflate=False) if self.CP.brand == 'chrysler' else None
+    self._can_hv_kw: float | None = None
+    self._can_hv_kw_ts: float = 0.0
+    self._can_engine_rpm: int = 0
 
     ignore = self.sensor_packets + self.gps_packets + ['alertDebug', 'lateralManeuverPlan'] + ['modelDataV2SP', 'longitudinalPlanSP']
     if SIMULATION:
@@ -616,6 +620,23 @@ class SelfdriveD:
         gps = self.sm[self.gps_location_service]
         if gps.hasFix and len(gps.vNED) == 3 and 0.0 < gps.verticalAccuracy < 5.0 and abs(gps.vNED[2]) < 5.0:
           climb_mps = max(0.0, -float(gps.vNED[2]))
+      hv_kw = None
+      if self.can_sock is not None:
+        now_t = time.monotonic()
+        try:
+          for can_msg in messaging.drain_sock(self.can_sock):
+            for m in can_msg.can:
+              if m.src != 0:
+                continue
+              if m.address == 0x2BD and len(m.dat) >= 5 and m.dat[4] > 0:
+                self._can_hv_kw = float(m.dat[4] - 128)
+                self._can_hv_kw_ts = now_t
+              elif m.address == 0x108 and len(m.dat) >= 2:
+                self._can_engine_rpm = int.from_bytes(m.dat[0:2], "big")
+        except Exception:
+          pass
+        if self._can_hv_kw is not None and (now_t - self._can_hv_kw_ts) <= 0.6:
+          hv_kw = self._can_hv_kw
       acc_assist = self.pacifica_acc_assist.update_step(
         enabled=self.enabled and v_cruise_mph >= 20,
         is_metric=self.is_metric,
@@ -635,6 +656,8 @@ class SelfdriveD:
         user_speed_button=user_speed_btn,
         a_ego=CS.aEgo,
         climb_mps=climb_mps,
+        hv_power_kw=hv_kw,
+        engine_rpm=self._can_engine_rpm,
       )
       if acc_assist.cancel_acc:
         self.events.add(EventName.buttonCancel)
@@ -708,7 +731,12 @@ class SelfdriveD:
     alerts_sp = self.events_sp.create_alerts(self.state_machine.current_alert_types, callback_args)
     if self._ev_ramp_popup_target_mph is not None:
       kw = int(round(self._ev_ramp_power_kw))
-      ev_sub = f"EV Ramp {kw} kW" if kw > 0 else "EV Ramp"
+      if self._can_engine_rpm >= 400:
+        ev_sub = "EV Ramp V6"
+      elif kw > 0:
+        ev_sub = f"EV Ramp {kw} kW"
+      else:
+        ev_sub = "EV Ramp"
       ev_alert = Alert(
         f"Target: {self._ev_ramp_popup_target_mph} mph",
         ev_sub,
