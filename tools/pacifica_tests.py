@@ -1005,7 +1005,7 @@ def test_pacifica_acc_assist(env):
   for _ in range(110):
     a2b.update_step(**base_kw(
       v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=38,
-      lead_present=True, lead_drel=20.0, model_v_x=vx_stop, model_x=px_stop,
+      lead_present=True, lead_drel=20.0, lead_vlead=30.0 * MPH_TO_MS, model_v_x=vx_stop, model_x=px_stop,
     ))
   r_lstop = a2b.update_step(**base_kw(
     v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=38,
@@ -1023,15 +1023,50 @@ def test_pacifica_acc_assist(env):
   for _ in range(100):
     r_gas = a3.update_step(**base_kw(v_ego=40.0 * MPH_TO_MS, gas_pressed=True, model_v_x=vx_stop, model_x=px_stop))
     assert not r_gas.cancel_acc
-  # Surface 40 mph, no lead, foot off gas -> fires cleanly at 0.65 s (65 frames)
+  # Surface 40 mph, no lead, foot off gas -> fires cleanly at 0.50 s (50 frames)
   fired = False
-  for i in range(70):
+  for i in range(60):
     r_rl = a3.update_step(**base_kw(v_ego=40.0 * MPH_TO_MS, model_v_x=vx_stop, model_x=px_stop))
     if r_rl.cancel_acc:
-      assert i >= 64 and r_rl.soft_chime and r_rl.reason == "red_light_coast"
+      assert i >= 49 and r_rl.soft_chime and r_rl.reason == "red_light_coast"
       fired = True
       break
-  assert fired, "Red-light coast did not fire at 0.65 s"
+  assert fired, "Red-light coast did not fire at 0.50 s"
+
+  # 5. Early Traffic-Block / Queue Pre-Slow (reproduces real a3/seg_04: 45 mph -> 97m stopped/slowing queue)
+  a5 = mod.PacificaAccAssist(dt=0.01)
+  # Highway (> 56 mph) MUST NEVER trigger queue_slow
+  for _ in range(50):
+    r_hw_q = a5.update_step(**base_kw(
+      v_ego=62.0 * MPH_TO_MS, v_target_mph=65, v_cluster_mph=65,
+      lead_present=True, lead_drel=97.0, lead_vlead=21.0 * MPH_TO_MS,
+      lead_vrel=-41.0 * MPH_TO_MS, lead_yrel=0.1, lead_prob=0.85, a_ego=-0.03,
+    ))
+    assert r_hw_q.reason != "queue_slow", f"Queue pre-slow must never fire on highway: {r_hw_q}"
+  # Surface 45 mph closing rapidly on 21 mph queue at 97 m -> triggers cap=26 mph after 0.35s
+  q_fired = False
+  for _ in range(40):
+    r_q = a5.update_step(**base_kw(
+      v_ego=45.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=45,
+      lead_present=True, lead_drel=97.0, lead_vlead=21.0 * MPH_TO_MS,
+      lead_vrel=-24.0 * MPH_TO_MS, lead_yrel=0.1, lead_prob=0.78, a_ego=-0.03,
+    ))
+    if r_q.reason == "queue_slow":
+      assert r_q.cluster_speed_cap_mph == 26 and r_q.popup_target_mph is None, f"Got {r_q}"
+      q_fired = True
+      break
+  assert q_fired, "Expected queue_slow to trigger on a3/seg_04 scenario"
+  # Queue speeds back up to 30 mph -> releases cleanly
+  r_qrel = a5.update_step(**base_kw(
+    v_ego=35.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=26,
+    lead_present=True, lead_drel=60.0, lead_vlead=30.0 * MPH_TO_MS,
+    lead_vrel=-5.0 * MPH_TO_MS, lead_yrel=0.1, lead_prob=0.85, a_ego=0.0,
+  ))
+  assert r_qrel.reason != "queue_slow" and r_qrel.cluster_speed_cap_mph is None, f"Expected clean release, got {r_qrel}"
+
+  # Verify controlsd.py standstill auto-resume guard for departed lead
+  ctrl_src = Path("openpilot/selfdrive/controls/controlsd.py").read_text(encoding="utf-8")
+  assert "lead_departed" in ctrl_src and "not self.sm['longitudinalPlan'].shouldStop or lead_departed" in ctrl_src
 
   # 4. Turn-Lane / Off-Ramp Blinker Auto-Coast (never fires on straight highway lane change or curved highway ramp)
   a4 = mod.PacificaAccAssist(dt=0.01)

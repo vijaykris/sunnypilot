@@ -91,11 +91,21 @@ ANTI_SURGE_OPEN_ROAD_DV_MS = 3.0  # modelV2 3s speed must be < vEgo + 3 m/s to h
 RED_LIGHT_MIN_V_MS = 20.0 * CV.MPH_TO_MS   # 8.94 m/s
 RED_LIGHT_MAX_V_MS = 56.0 * CV.MPH_TO_MS   # 25.03 m/s (surface streets only, never highway)
 RED_LIGHT_LEAD_CLEAR_M = 65.0
-RED_LIGHT_V7S_MAX_MS = 4.5                 # ~10 mph predicted at t ~ 7.7 s (idx 28)
-RED_LIGHT_VEND_MAX_MS = 1.8                # ~4.0 mph predicted at t = 10 s (idx 32)
+RED_LIGHT_V7S_MAX_MS = 5.0                 # ~11.2 mph predicted at t ~ 7.7 s (idx 28)
+RED_LIGHT_VEND_MAX_MS = 2.0                # ~4.5 mph predicted at t = 10 s (idx 32)
 RED_LIGHT_DECEL_DROP_MS = 2.5              # model wants at least 2.5 m/s slower by t ~ 3.2 s (idx 18)
-RED_LIGHT_CONFIRM_S = 0.65
+RED_LIGHT_CONFIRM_S = 0.50
 RED_LIGHT_COOLDOWN_S = 6.0
+
+# --- 5. Early Traffic-Block / Queue Pre-Slow (surface streets only) ---
+QUEUE_SLOW_MIN_V_MS = 20.0 * CV.MPH_TO_MS
+QUEUE_SLOW_MAX_V_MS = 56.0 * CV.MPH_TO_MS
+QUEUE_SLOW_MIN_DREL_M = 25.0
+QUEUE_SLOW_MAX_DREL_M = 115.0
+QUEUE_SLOW_MAX_VLEAD_MS = 11.2             # ~25 mph slow/stopped queue ahead
+QUEUE_SLOW_MIN_CLOSING_MS = -8.5           # ~-19 mph closing rate
+QUEUE_SLOW_CONFIRM_S = 0.35
+QUEUE_SLOW_MAX_AEGO = -0.45                # Skip if stock ACC is already braking meaningfully
 
 # --- 4. Turn-Lane / Off-Ramp Blinker Auto-Coast ---
 BLINKER_MIN_V_MS = 15.0 * CV.MPH_TO_MS
@@ -144,6 +154,9 @@ class PacificaAccAssist:
     self._blinker_steer_s: float = 0.0
     self._blinker_decel_s: float = 0.0
     self._blinker_cooldown_s: float = 0.0
+    # Feature 5 state
+    self._queue_slow_s: float = 0.0
+    self._queue_slow_cap_mph: int | None = None
 
   def reset(self) -> None:
     self._ev_ramp_cap_mph = None
@@ -159,6 +172,8 @@ class PacificaAccAssist:
     self._red_light_s = 0.0
     self._blinker_steer_s = 0.0
     self._blinker_decel_s = 0.0
+    self._queue_slow_s = 0.0
+    self._queue_slow_cap_mph = None
 
   @staticmethod
   def _extract_model_profile(
@@ -208,6 +223,10 @@ class PacificaAccAssist:
     climb_mps: float = 0.0,
     hv_power_kw: float | None = None,
     engine_rpm: int = 0,
+    lead_vlead: float = 0.0,
+    lead_vrel: float = 0.0,
+    lead_yrel: float = 0.0,
+    lead_prob: float = 0.0,
   ) -> AccAssistOutput:
     self._mode_poll_frames += 1
     if self._mode_poll_frames >= int(1.0 / self.dt):
@@ -224,9 +243,11 @@ class PacificaAccAssist:
     self._enabled_s = min(self._enabled_s + self.dt, 10.0)
 
     if user_speed_button:
-      # Driver tapped +/- directly -> release anti-surge hold immediately (EV ramp stays active)
+      # Driver tapped +/- directly -> release anti-surge & queue pre-slow holds immediately (EV ramp stays active)
       self._anti_surge_timer_s = 0.0
       self._anti_surge_cap_mph = None
+      self._queue_slow_s = 0.0
+      self._queue_slow_cap_mph = None
 
     v_ego_mph = v_ego * CV.MS_TO_MPH
     profile = self._extract_model_profile(model_v_x, model_x)
@@ -270,8 +291,12 @@ class PacificaAccAssist:
     # ------------------------------------------------------------------
     # Feature 3: Red-Light / Stop-Sign Coast-Cancel (surface streets only)
     # ------------------------------------------------------------------
-    no_close_lead = (not lead_present) or (lead_drel > RED_LIGHT_LEAD_CLEAR_M)
-    max_stop_dist_m = max(65.0, min(115.0, v_ego * 5.0))
+    no_close_lead = (
+      (not lead_present)
+      or (lead_drel > RED_LIGHT_LEAD_CLEAR_M)
+      or (lead_vlead < 1.5 and lead_prob >= 0.70 and a_ego > -0.35)
+    )
+    max_stop_dist_m = max(70.0, min(125.0, v_ego * 5.5))
     if (
       profile is not None
       and not standstill
@@ -413,12 +438,50 @@ class PacificaAccAssist:
       self._ev_power_trim_mph = 0.0
       self._ev_pulldown_cd_s = 0.0
 
-    # Combine caps (Anti-Surge takes priority if stricter than EV Ramp)
-    caps = [c for c in (ev_cap, self._anti_surge_cap_mph) if c is not None]
-    final_cap = min(caps) if caps else None
-    reason = "anti_surge" if (self._anti_surge_cap_mph is not None and final_cap == self._anti_surge_cap_mph) else (
-      "ev_ramp" if final_cap is not None else ""
+    # ------------------------------------------------------------------
+    # Feature 5: Early Traffic-Block / Queue Pre-Slow (surface streets only)
+    # ------------------------------------------------------------------
+    surface_straight = (
+      not standstill
+      and not blinking
+      and abs(steer_angle_deg) < 18.0
+      and QUEUE_SLOW_MIN_V_MS <= v_ego <= QUEUE_SLOW_MAX_V_MS
     )
+    queue_trigger = (
+      surface_straight
+      and lead_present
+      and lead_prob >= 0.70
+      and abs(lead_yrel) < 1.3
+      and QUEUE_SLOW_MIN_DREL_M <= lead_drel <= QUEUE_SLOW_MAX_DREL_M
+      and lead_vlead <= QUEUE_SLOW_MAX_VLEAD_MS
+      and lead_vrel <= QUEUE_SLOW_MIN_CLOSING_MS
+      and a_ego > QUEUE_SLOW_MAX_AEGO
+    )
+    if self._queue_slow_cap_mph is not None:
+      if not surface_straight or not lead_present or lead_vlead >= 13.0 or lead_vrel > -2.0:
+        self._queue_slow_cap_mph = None
+        self._queue_slow_s = 0.0
+      else:
+        lead_cap = max(PAC_MIN_ACC_MPH, min(v_target_mph, int(round(lead_vlead * CV.MS_TO_MPH)) + 5))
+        self._queue_slow_cap_mph = min(self._queue_slow_cap_mph, lead_cap)
+    elif queue_trigger:
+      self._queue_slow_s += self.dt
+      if self._queue_slow_s >= QUEUE_SLOW_CONFIRM_S:
+        self._queue_slow_cap_mph = max(PAC_MIN_ACC_MPH, min(v_target_mph, int(round(lead_vlead * CV.MS_TO_MPH)) + 5))
+    else:
+      self._queue_slow_s = 0.0
+
+    # Combine caps (Anti-Surge > Queue Pre-Slow > EV Ramp)
+    caps = [c for c in (ev_cap, self._queue_slow_cap_mph, self._anti_surge_cap_mph) if c is not None]
+    final_cap = min(caps) if caps else None
+    if self._anti_surge_cap_mph is not None and final_cap == self._anti_surge_cap_mph:
+      reason = "anti_surge"
+    elif self._queue_slow_cap_mph is not None and final_cap == self._queue_slow_cap_mph:
+      reason = "queue_slow"
+    elif final_cap is not None:
+      reason = "ev_ramp"
+    else:
+      reason = ""
     popup_target = (
       v_target_mph
       if (self.ev_ramp_mode == EV_RAMP_MODE_ON and reason == "ev_ramp" and final_cap is not None and final_cap < v_target_mph)

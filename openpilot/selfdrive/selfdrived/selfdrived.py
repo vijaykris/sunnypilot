@@ -666,6 +666,10 @@ class SelfdriveD:
         climb_mps=climb_mps,
         hv_power_kw=hv_kw,
         engine_rpm=self._can_engine_rpm,
+        lead_vlead=float(lead.vLead) if lead is not None else 0.0,
+        lead_vrel=float(lead.vRel) if lead is not None else 0.0,
+        lead_yrel=float(lead.yRel) if lead is not None else 0.0,
+        lead_prob=float(lead.modelProb) if lead is not None else 0.0,
       )
       if acc_assist.cancel_acc:
         self.events.add(EventName.buttonCancel)

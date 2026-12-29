@@ -180,7 +180,16 @@ class Controls(ControlsExt):
 
     CC.cruiseControl.override = CC.enabled and not CC.longActive and (self.CP.openpilotLongitudinalControl or not self.CP_SP.pcmCruiseSpeed)
     CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
-    CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
+    lead_one = self.sm['radarState'].leadOne if self.sm.valid['radarState'] else None
+    lead_departed = (
+      not self.CP.openpilotLongitudinalControl
+      and lead_one is not None
+      and lead_one.present
+      and lead_one.vLead >= 1.2
+      and lead_one.dRel >= 5.5
+      and not CS.brakePressed
+    )
+    CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and (not self.sm['longitudinalPlan'].shouldStop or lead_departed)
 
     hudControl = CC.hudControl
     hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
