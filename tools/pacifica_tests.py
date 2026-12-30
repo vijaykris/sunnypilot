@@ -985,18 +985,28 @@ def test_acc_five_mph_snap_and_increments(env):
   h_dn.update_v_cruise(make_cs(55, v_ego_mph=52, events=[(BT.decelCruise, False)], gas=False), enabled=True, is_metric=False)
   assert to_mph(h_dn) == 54, f"SET- below set speed with recent gas expected 54, got {to_mph(h_dn)}"
 
-  # 11. No false jump when NOT on gas (>0.8s grace): engaged at 45 mph, coasting downhill at 52 mph -> SET+ gives 50 mph
-  h_coast = cruise_mod.VCruiseHelper(CP, CP_SP)
-  h_coast.update_v_cruise(make_cs(0), enabled=False, is_metric=False)
-  h_coast.update_v_cruise(make_cs(45, v_ego_mph=45, events=[(BT.decelCruise, True)]), enabled=True, is_metric=False)
-  h_coast.update_v_cruise(make_cs(45, v_ego_mph=45, events=[(BT.decelCruise, False)]), enabled=True, is_metric=False)
-  h_coast.update_v_cruise(make_cs(45, v_ego_mph=45), enabled=True, is_metric=False)
-  h_coast.update_v_cruise(make_cs(45, v_ego_mph=52, gas=True), enabled=True, is_metric=False)
-  for _ in range(85):
-    h_coast.update_v_cruise(make_cs(45, v_ego_mph=52, gas=False), enabled=True, is_metric=False)
-  h_coast.update_v_cruise(make_cs(45, v_ego_mph=52, events=[(BT.accelCruise, True)], gas=False), enabled=True, is_metric=False)
-  h_coast.update_v_cruise(make_cs(45, v_ego_mph=52, events=[(BT.accelCruise, False)], gas=False), enabled=True, is_metric=False)
-  assert to_mph(h_coast) == 50, f"Downhill coast SET+ after grace expected 50, got {to_mph(h_coast)}"
+  # 11. Exact seg51 scenario: engaged at 64 mph, lifted off gas > 1.0s ago at 72.7 mph, tap SET+ -> jumps straight to 75 mph
+  h_seg51 = cruise_mod.VCruiseHelper(CP, CP_SP)
+  h_seg51.update_v_cruise(make_cs(0), enabled=False, is_metric=False)
+  h_seg51.update_v_cruise(make_cs(64, v_ego_mph=64, events=[(BT.resumeCruise, True)]), enabled=True, is_metric=False)
+  h_seg51.update_v_cruise(make_cs(64, v_ego_mph=64, events=[(BT.resumeCruise, False)]), enabled=True, is_metric=False)
+  h_seg51.update_v_cruise(make_cs(64, v_ego_mph=64), enabled=True, is_metric=False)
+  h_seg51.update_v_cruise(make_cs(64, v_ego_mph=72.7, gas=True), enabled=True, is_metric=False)
+  for _ in range(120):  # 1.2s after releasing gas (past old 0.8s grace)
+    h_seg51.update_v_cruise(make_cs(64, v_ego_mph=72.7, gas=False), enabled=True, is_metric=False)
+  h_seg51.update_v_cruise(make_cs(64, v_ego_mph=72.7, events=[(BT.accelCruise, True)], gas=False), enabled=True, is_metric=False)
+  h_seg51.update_v_cruise(make_cs(64, v_ego_mph=72.7, events=[(BT.accelCruise, False)], gas=False), enabled=True, is_metric=False)
+  assert to_mph(h_seg51) == 75, f"seg51 late SET+ at 72.7 mph over 64 mph expected 75, got {to_mph(h_seg51)}"
+
+  # 11b. When vEgo (48 mph) is within the next 5-mph step of vCruise (45 mph), SET+ still steps normally to 50 mph
+  h_norm = cruise_mod.VCruiseHelper(CP, CP_SP)
+  h_norm.update_v_cruise(make_cs(0), enabled=False, is_metric=False)
+  h_norm.update_v_cruise(make_cs(45, v_ego_mph=45, events=[(BT.decelCruise, True)]), enabled=True, is_metric=False)
+  h_norm.update_v_cruise(make_cs(45, v_ego_mph=45, events=[(BT.decelCruise, False)]), enabled=True, is_metric=False)
+  h_norm.update_v_cruise(make_cs(45, v_ego_mph=45), enabled=True, is_metric=False)
+  h_norm.update_v_cruise(make_cs(45, v_ego_mph=48, events=[(BT.accelCruise, True)], gas=False), enabled=True, is_metric=False)
+  h_norm.update_v_cruise(make_cs(45, v_ego_mph=48, events=[(BT.accelCruise, False)], gas=False), enabled=True, is_metric=False)
+  assert to_mph(h_norm) == 50, f"SET+ at 48 mph over 45 mph expected 50, got {to_mph(h_norm)}"
 
   # 12. SET- right after lifting off gas while vEgo > vCruise (53 > 50 mph) -> drops to 49 mph, never jumps to 55
   h_lift = cruise_mod.VCruiseHelper(CP, CP_SP)

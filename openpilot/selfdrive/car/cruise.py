@@ -37,9 +37,8 @@ class VCruiseHelper(VCruiseHelperSP):
     self.v_cruise_kph_last = 0
     self._non_pcm_enabled_prev = False
     self._last_engage_button = None
-    self._gas_override_frames = 0
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
-    self.button_change_states = {btn: {"standstill": False, "enabled": False, "gas": False} for btn in self.button_timers}
+    self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
 
   @property
   def v_cruise_initialized(self):
@@ -65,7 +64,6 @@ class VCruiseHelper(VCruiseHelperSP):
 
     if CS.cruiseState.available:
       if not self.CP.pcmCruise or (not self.CP_SP.pcmCruiseSpeed and _enabled):
-        self._gas_override_frames = 80 if CS.gasPressed else max(0, self._gas_override_frames - 1)
         # On initial ICBM engagement via SET (not RES), seed from live vEgo (avoiding stale DAS_4 speed)
         if (
           not self.CP_SP.pcmCruiseSpeed
@@ -99,7 +97,6 @@ class VCruiseHelper(VCruiseHelperSP):
         self.v_cruise_cluster_kph = self.v_cruise_kph
       else:
         self._non_pcm_enabled_prev = False
-        self._gas_override_frames = 0
         self.v_cruise_kph = CS.cruiseState.speed * CV.MS_TO_KPH
         self.v_cruise_cluster_kph = CS.cruiseState.speedCluster * CV.MS_TO_KPH
         if CS.cruiseState.speed == 0:
@@ -111,7 +108,6 @@ class VCruiseHelper(VCruiseHelperSP):
     else:
       self._non_pcm_enabled_prev = False
       self._last_engage_button = None
-      self._gas_override_frames = 0
       self.v_cruise_kph = V_CRUISE_UNSET
       self.v_cruise_cluster_kph = V_CRUISE_UNSET
 
@@ -182,22 +178,19 @@ class VCruiseHelper(VCruiseHelperSP):
       else:
         self.v_cruise_kph += v_cruise_delta * CRUISE_INTERVAL_SIGN[button_type]
 
-    # If SET+/SET- is pressed while overriding with gas, jump to vEgo.
-    # Keep the 0.8s post-gas grace strictly for SET+/setCruise so tapping SET- right after lifting off drops speed.
-    if button_type == ButtonType.decelCruise:
-      gas_override = bool(CS.gasPressed)
-    else:
-      gas_override = (
-        CS.gasPressed
-        or self.button_change_states[button_type].get("gas", False)
-        or self._gas_override_frames > 0
-      )
+    # On SET+/setCruise when already driving faster than set speed (e.g., after gas override,
+    # even if driver lifted off gas > 0.8s before tapping), jump to at least vEgo (next 5 mph)
+    # so openpilot matches Chrysler's PCM instead of dragging cluster speed back down.
+    # On SET- (decelCruise), only jump up to vEgo when foot is actively pressing the gas pedal.
     v_ego_kph = CS.vEgo * CV.MS_TO_KPH
-    if (
-      gas_override
-      and button_type in (ButtonType.accelCruise, ButtonType.decelCruise, ButtonType.setCruise)
-      and v_ego_kph > pre_button_v_cruise_kph
-    ):
+    jump_to_ego = (
+      v_ego_kph > pre_button_v_cruise_kph
+      and (
+        button_type in (ButtonType.accelCruise, ButtonType.setCruise)
+        or (button_type == ButtonType.decelCruise and CS.gasPressed)
+      )
+    )
+    if jump_to_ego:
       target_kph = self._snap_mph_up_5(v_ego_kph) if step_5_imperial else v_ego_kph
       self.v_cruise_kph = max(self.v_cruise_kph, target_kph)
 
@@ -216,7 +209,6 @@ class VCruiseHelper(VCruiseHelperSP):
         self.button_change_states[b.type.raw] = {
           "standstill": CS.cruiseState.standstill,
           "enabled": enabled,
-          "gas": bool(CS.gasPressed),
         }
 
   def initialize_v_cruise(self, CS, initial_speed: int) -> None:
