@@ -1806,9 +1806,52 @@ def test_pacifica_companion_and_personal_signs():
       except urllib.error.HTTPError as e:
         assert e.code == 400, f"Expected 400 for oversized POST, got {e.code}"
 
-      # 13. Security & SSE cap: CSRF Origin/Sec-Fetch-Site block, JSON Content-Type guard, SSE eviction, light split manifest
+      # 13. Security & SSE cap: CSRF Origin/Sec-Fetch-Site block, JSON Content-Type guard, SSE eviction, minimal Speed + Timeline manifest
       man = json.loads(urllib.request.urlopen(base_rv + "/manifest.json").read().decode("utf-8"))
-      assert man["start_url"] == "/?view=split" and man["background_color"] == "#f2f2f7", f"Unexpected manifest: {man}"
+      assert man["start_url"] == "/" and man["background_color"] == "#f2f2f7", f"Unexpected manifest: {man}"
+
+      # 14. SpeedTimeline grouping, retroactive override, reset to base, GET /api/timeline & minimal UI tokens
+      tl_st = comp.CompanionState(
+        sign_map_path=td_e / "tl_signs.json",
+        ev_ramp_path=ev_e,
+        hybrid_hud_path=hud_e,
+      )
+      tl_st.timeline.update(
+        {"gps_ok": True, "lat": 36.8500, "lon": -76.1900, "heading_deg": 90.0, "road_name": "Shore Dr", "v_ego_mph": 34.0, "v_cruise_mph": 35, "speed_limit_mph": 35, "speed_limit_source": "map", "resolved_speed_limit_mph": 35},
+        trip_miles=0.1, now_epoch=1000.0,
+      )
+      # Same road, same limit, < 400 m -> grouped into 1 row keeping entry anchor
+      tl_st.timeline.update(
+        {"gps_ok": True, "lat": 36.8500, "lon": -76.1890, "heading_deg": 92.0, "road_name": "Shore Dr", "v_ego_mph": 36.0, "v_cruise_mph": 35, "speed_limit_mph": 35, "speed_limit_source": "map", "resolved_speed_limit_mph": 35},
+        trip_miles=0.16, now_epoch=1020.0,
+      )
+      # Road change -> new row
+      tl_st.timeline.update(
+        {"gps_ok": True, "lat": 36.8510, "lon": -76.1850, "heading_deg": 90.0, "road_name": "Great Neck Rd", "v_ego_mph": 44.0, "v_cruise_mph": 45, "speed_limit_mph": 45, "speed_limit_source": "map", "resolved_speed_limit_mph": 45},
+        trip_miles=0.5, now_epoch=1080.0,
+      )
+      # Same road, >= 400 m -> checkpoint split row
+      tl_st.timeline.update(
+        {"gps_ok": True, "lat": 36.8510, "lon": -76.1800, "heading_deg": 90.0, "road_name": "Great Neck Rd", "v_ego_mph": 45.0, "v_cruise_mph": 45, "speed_limit_mph": 45, "speed_limit_source": "map", "resolved_speed_limit_mph": 45},
+        trip_miles=0.8, now_epoch=1120.0,
+      )
+      rows_before = tl_st.get_timeline(now_epoch=1180.0)
+      assert len(rows_before) == 3, f"Expected 3 timeline rows, got {len(rows_before)}"
+      assert rows_before[0]["road_name"] == "Great Neck Rd" and rows_before[2]["road_name"] == "Shore Dr"
+      assert rows_before[2]["lat"] == 36.8500 and rows_before[2]["lon"] == -76.1900, "Anchor must stay at segment start"
+      # Retroactively override past Shore Dr row -> flips to personal with sign ID
+      ov = comp.upsert_sign(speed_mph=45, lat=rows_before[2]["lat"], lon=rows_before[2]["lon"], heading_deg=rows_before[2]["heading_deg"], road_name="Shore Dr", path=tl_st.sign_map_path)
+      rows_ov = tl_st.get_timeline(now_epoch=1180.0)
+      assert rows_ov[2]["speed_limit_source"] == "personal" and rows_ov[2]["speed_limit_mph"] == 45 and rows_ov[2]["personal_sign_id"] == ov["id"]
+      # Delete override -> reverts cleanly back to base map limit (35)
+      assert comp.delete_sign(ov["id"], path=tl_st.sign_map_path) is True
+      rows_rev = tl_st.get_timeline(now_epoch=1180.0)
+      assert rows_rev[2]["speed_limit_source"] == "map" and rows_rev[2]["speed_limit_mph"] == 35 and rows_rev[2]["personal_sign_id"] == ""
+      # Live HTTP GET /api/timeline
+      tl_api = json.loads(urllib.request.urlopen(base_rv + "/api/timeline").read().decode("utf-8"))
+      assert isinstance(tl_api, list)
+      for tl_tok in ('id="tlList"', "openTagForRow", "renderTimeline", "toggleDashMore", "view-dashboard"):
+        assert tl_tok in comp.INDEX_HTML, f"INDEX_HTML missing {tl_tok}"
 
       try:
         req_csrf = urllib.request.Request(

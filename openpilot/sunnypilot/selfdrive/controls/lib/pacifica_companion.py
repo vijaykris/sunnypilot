@@ -370,7 +370,7 @@ def delete_sign(sign_id: str, path: Path = DEFAULT_SIGN_MAP_PATH) -> bool:
 MANIFEST_JSON = json.dumps({
   "name": "Pacifica Companion",
   "short_name": "Pacifica",
-  "start_url": "/?view=split",
+  "start_url": "/",
   "display": "fullscreen",
   "background_color": "#f2f2f7",
   "theme_color": "#f2f2f7",
@@ -484,9 +484,60 @@ body.view-reality #dashView, body.view-ar #dashView, body.view-split #dashView {
   .ctrl-tile { padding:11px 8px; font-size:12.5px; }
 }
 .pill { padding:4px 10px; border-radius:999px; font-size:11.5px; font-weight:700; background:var(--card-subtle); color:var(--txt); white-space:nowrap; }
-.sign-badge { min-width:56px; flex-shrink:0; text-align:center; background:#fff; color:#0f172a; border:2.5px solid #1e293b; border-radius:10px; padding:5px 8px; font-weight:800; font-size:24px; line-height:1; box-shadow:0 3px 12px rgba(0,0,0,0.12); font-variant-numeric:tabular-nums; cursor:pointer; pointer-events:auto; transition:transform .12s; }
+.sign-badge { min-width:56px; flex-shrink:0; text-align:center; background:#fff; color:#0f172a; border:2.5px solid #1e293b; border-radius:10px; padding:5px 8px; font-weight:800; font-size:24px; line-height:1; box-shadow:0 3px 12px rgba(0,0,0,0.12); font-variant-numeric:tabular-nums; cursor:pointer; pointer-events:auto; transition:transform .12s, border-color .15s; }
 .sign-badge:active { transform:scale(.95); }
 .sign-badge small { display:block; font-size:7.5px; letter-spacing:.08em; margin-bottom:2px; font-weight:800; color:#334155; }
+.sign-badge.personal { border-color:#2563eb; }
+.sign-badge.personal small { color:#2563eb; }
+
+/* Minimal Speed + Drive Timeline default view */
+body.view-dashboard #dashView { max-width:560px; padding:calc(env(safe-area-inset-top) + 12px) 14px calc(env(safe-area-inset-bottom) + 28px); }
+.speed-hero { padding:18px 18px 14px; margin-bottom:12px; }
+.speed-hero-grid { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.speed-hero-left { min-width:0; }
+.speed-hero-left .big { font-size:64px; font-weight:300; line-height:.92; letter-spacing:-.045em; }
+.speed-hero-mid { display:flex; flex-direction:column; align-items:center; gap:3px; flex-shrink:0; }
+.max-pill { min-width:66px; text-align:center; padding:8px 12px; border-radius:14px; background:var(--card-subtle); border:1px solid var(--line); }
+.max-pill small { display:block; font-size:9px; font-weight:800; letter-spacing:.08em; color:var(--accent); text-transform:uppercase; }
+.max-pill strong { display:block; font-size:26px; font-weight:700; line-height:1.05; letter-spacing:-.02em; font-variant-numeric:tabular-nums; color:var(--txt); }
+.max-state { font-size:10.5px; font-weight:600; color:var(--mut); }
+.max-state.on { color:var(--accent); }
+.speed-hero .sign-badge { min-width:68px; border-width:3px; border-radius:12px; padding:6px 10px 7px; font-size:30px; box-shadow:0 4px 16px rgba(15,23,42,0.12); }
+.speed-hero .sign-badge small { font-size:8.5px; letter-spacing:.09em; margin-bottom:2px; }
+.hero-foot { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:14px; padding-top:11px; border-top:1px solid var(--line); }
+.hero-road { font-size:13.5px; font-weight:600; color:var(--txt); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+.more-btn { border:1px solid var(--line); background:var(--card-subtle); color:var(--mut); border-radius:999px; padding:5px 12px; font-size:12px; font-weight:600; cursor:pointer; flex-shrink:0; white-space:nowrap; transition:background .15s, color .15s; }
+.more-btn.open { background:var(--accent-soft); color:var(--accent); border-color:transparent; }
+
+.tl-card { padding:14px 0 6px; margin-bottom:12px; }
+.tl-hdr { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:0 18px 10px; }
+.tl-hdr .title { margin:0; }
+.tl-hint { font-size:11.5px; color:var(--mut); }
+.tl-list { display:flex; flex-direction:column; max-height:calc(100dvh - 270px); min-height:140px; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain; }
+.tl-empty { padding:24px 18px; text-align:center; font-size:13px; color:var(--mut); line-height:1.45; }
+.tl-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 18px; min-height:64px; border:none; border-top:1px solid var(--line); background:transparent; color:var(--txt); text-align:left; width:100%; cursor:pointer; transition:background .12s; contain:layout style; }
+.tl-row:active { background:var(--card-subtle); }
+.tl-row-main { min-width:0; flex:1; }
+.tl-row-top { display:flex; align-items:center; gap:7px; min-width:0; }
+.tl-road { font-size:15px; font-weight:600; letter-spacing:-.01em; color:var(--txt); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.tl-now { font-size:10px; font-weight:800; letter-spacing:.05em; text-transform:uppercase; color:#16a34a; background:var(--ok-bg); padding:2px 7px; border-radius:999px; flex-shrink:0; }
+.tl-meta { font-size:12px; color:var(--mut); margin-top:3px; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.tl-row-right { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+.tl-sign { min-width:46px; text-align:center; background:#fff; color:#0f172a; border:2px solid #1e293b; border-radius:8px; padding:3px 6px 4px; font-weight:800; font-size:19px; line-height:1; font-variant-numeric:tabular-nums; box-shadow:0 2px 6px rgba(0,0,0,0.08); }
+.tl-sign small { display:block; font-size:6.5px; letter-spacing:.08em; font-weight:800; color:#475569; margin-bottom:1px; }
+.tl-sign.personal { border-color:#2563eb; }
+.tl-sign.personal small { color:#2563eb; }
+.tl-chev { color:var(--mut); opacity:.55; font-size:19px; font-weight:400; line-height:1; }
+
+.dash-more-panel { display:none; flex-direction:column; gap:12px; margin-top:4px; }
+.dash-more-panel.open { display:flex; }
+.spd-btn.current { background:#2563eb; color:#fff; border-color:#2563eb; }
+@media (max-width: 480px) {
+  .speed-hero .big { font-size:54px; }
+  .speed-hero .sign-badge { min-width:60px; font-size:26px; }
+  .max-pill { min-width:58px; padding:7px 9px; }
+  .max-pill strong { font-size:23px; }
+}
 
 .bar-wrap { position:relative; height:10px; background:var(--card-subtle); border-radius:999px; overflow:hidden; margin:10px 0 8px; }
 .bar-fill { height:100%; width:0%; border-radius:999px; transition:width .18s linear, background-color .18s linear; background:var(--accent); }
@@ -685,44 +736,70 @@ body.view-split #arEtaPill.open { display:inline-flex; }
 <!-- ==================== DEFAULT DASHBOARD VIEW ==================== -->
 <div id="dashView">
   <div class="dash-header">
-    <div class="dash-brand">
-      <div style="min-width:0">
-        <div class="dash-title">Pacifica Hybrid</div>
-        <div id="road" class="dash-sub">Connecting...</div>
+      <div class="dash-brand">
+        <div style="min-width:0">
+          <div class="dash-title">Pacifica</div>
+        </div>
+      </div>
+      <div class="dash-hdr-right">
+        <div class="seg" role="tablist" aria-label="View mode">
+          <button id="segDash1" class="active" aria-label="Dashboard Speed view" onclick="setView('dashboard')">Speed</button>
+          <button id="segReal1" onclick="setView('reality')">Reality</button>
+          <button id="segAr1" onclick="setView('ar')">AR</button>
+          <button id="segSplit1" onclick="setView('split')">Split</button>
+        </div>
+        <button id="dashThemeBtn" class="dash-theme-btn" onclick="cycleTheme()">Auto</button>
+        <div id="conn" class="conn-pill offline">OFFLINE</div>
       </div>
     </div>
-    <div class="dash-hdr-right">
-      <div class="seg" role="tablist" aria-label="View mode">
-        <button id="segDash1" class="active" onclick="setView('dashboard')">Dash</button>
-        <button id="segReal1" onclick="setView('reality')">Reality</button>
-        <button id="segAr1" onclick="setView('ar')">AR</button>
-        <button id="segSplit1" onclick="setView('split')">Split</button>
-      </div>
-      <button id="dashThemeBtn" class="dash-theme-btn" onclick="cycleTheme()">Auto</button>
-      <div id="conn" class="conn-pill offline">OFFLINE</div>
-    </div>
-  </div>
 
-  <div class="dash-grid">
-    <!-- Left Column: Hero Drive + Trip Coach + Navigation -->
-    <div class="dash-col">
-      <div class="card">
-        <div class="hero-top">
-          <div style="min-width:0">
-            <div style="display:flex;align-items:baseline">
-              <span id="spd" class="big">--</span>
-              <span class="unit">mph</span>
-              <span class="dash-gears">
-                <span id="dgP" class="on">P</span><span id="dgR">R</span><span id="dgN">N</span><span id="dgD">D</span>
-              </span>
-            </div>
-            <div style="font-size:13px;color:var(--mut);margin-top:8px">Set <strong id="vset" style="color:var(--txt)">--</strong> mph &middot; <span id="engState">Standby</span></div>
+    <!-- Pinned Minimal Hero: Current Speed · Set Speed · Speed Limit Sign -->
+    <div class="card speed-hero">
+      <div class="speed-hero-grid">
+        <div class="speed-hero-left">
+          <div style="display:flex;align-items:baseline">
+            <span id="spd" class="big">--</span>
+            <span class="unit">mph</span>
           </div>
-          <div class="sign-badge" onclick="toggleTagSheet(true)" title="Tap to override speed limit"><small id="slimSrc">LIMIT</small><span id="slim">--</span></div>
+          <div class="dash-gears" style="margin:6px 0 0 2px">
+            <span id="dgP" class="on">P</span><span id="dgR">R</span><span id="dgN">N</span><span id="dgD">D</span>
+          </div>
         </div>
 
-        <div class="dash-divider"></div>
+        <div class="speed-hero-mid">
+          <div class="max-pill">
+            <small>MAX</small>
+            <strong id="vset">--</strong>
+          </div>
+          <div id="engState" class="max-state">Standby</div>
+        </div>
 
+        <div id="slimBadge" class="sign-badge" onclick="openTagForCurrent()" title="Tap to override speed limit">
+          <small id="slimSrc">LIMIT</small>
+          <span id="slim">--</span>
+        </div>
+      </div>
+
+      <div class="hero-foot">
+        <div id="road" class="hero-road">Connecting...</div>
+        <button id="dashMoreBtn" class="more-btn" onclick="toggleDashMore()">More &#9662;</button>
+      </div>
+    </div>
+
+    <!-- Smooth Scrollable Speed-Limit Timeline -->
+    <div class="card tl-card">
+      <div class="tl-hdr">
+        <div class="title">Timeline</div>
+        <div class="tl-hint">Tap any row to correct</div>
+      </div>
+      <div id="tlList" class="tl-list">
+        <div class="tl-empty">Drive to build your speed timeline — or tap the sign above to tag here.</div>
+      </div>
+    </div>
+
+    <!-- Collapsible Advanced Tools (tucked out of the way by default) -->
+    <div id="dashMorePanel" class="dash-more-panel">
+      <div class="card">
         <div class="row">
           <div class="title" style="margin:0">Electric Drive</div>
           <div id="hvBadge" class="pill">EV -- kW</div>
@@ -759,25 +836,10 @@ body.view-split #arEtaPill.open { display:inline-flex; }
       </div>
 
       <div class="card">
-        <div class="row" style="margin-bottom:10px">
-          <div class="title" style="margin:0">Navigation</div>
-          <button class="btn-ghost" onclick="endNav()">End</button>
-        </div>
-        <div class="nav-row">
-          <input id="dashNavInput" class="nav-input" placeholder="Address or Apple / Google Maps link">
-          <button class="btn on" style="padding:10px 18px;flex-shrink:0" onclick="submitNav('dashNavInput')">Go</button>
-        </div>
-        <div id="dashNavStatus" style="font-size:12px;color:var(--mut)">No active route.</div>
-      </div>
-    </div>
-
-    <!-- Right Column: Controls + Speed Limit Tag + Camera + Saved Signs -->
-    <div class="dash-col">
-      <div class="card">
         <div class="title">Vehicle Controls</div>
         <div class="ctrl-grid">
           <button id="togEv" class="ctrl-tile" onclick="toggleOpt('ev_ramp')">EV Ramp: --</button>
-          <button id="togHud" class="ctrl-tile" onclick="toggleOpt('hybrid_hud')">Hybrid HUD: --</button>
+          <button id="togHud" class="ctrl-tile" onclick="toggleOpt('hybrid_hud')">PAD HUD: --</button>
           <button id="togSound" class="ctrl-tile" onclick="toggleSound()">Sound: Off</button>
           <button class="ctrl-tile" onclick="saveClip()">Save Clip</button>
         </div>
@@ -789,6 +851,18 @@ body.view-split #arEtaPill.open { display:inline-flex; }
           <span id="gpsStat" style="font-size:11.5px;color:var(--mut);font-variant-numeric:tabular-nums">GPS --</span>
         </div>
         <div class="grid-speeds" id="spdGrid"></div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="margin-bottom:10px">
+          <div class="title" style="margin:0">Navigation</div>
+          <button class="btn-ghost" onclick="endNav()">End</button>
+        </div>
+        <div class="nav-row">
+          <input id="dashNavInput" class="nav-input" placeholder="Address or Apple / Google Maps link">
+          <button class="btn on" style="padding:10px 18px;flex-shrink:0" onclick="submitNav('dashNavInput')">Go</button>
+        </div>
+        <div id="dashNavStatus" style="font-size:12px;color:var(--mut)">No active route.</div>
       </div>
 
       <div class="card">
@@ -812,7 +886,6 @@ body.view-split #arEtaPill.open { display:inline-flex; }
         <div id="signList" style="color:var(--mut);font-size:13px">No custom signs yet.</div>
       </div>
     </div>
-  </div>
 </div>
 
 <!-- ==================== TESLA FSD 3D REALITY + AR SPLIT STAGE ==================== -->
@@ -1023,8 +1096,8 @@ body.view-split #arEtaPill.open { display:inline-flex; }
 
 <div id="rvTagSheet" class="rv-tag-sheet">
   <div class="row" style="margin-bottom:8px">
-    <span style="font-size:11px;font-weight:800;letter-spacing:.08em;color:#94a3b8;text-transform:uppercase">Tag Speed Limit</span>
-    <button class="rv-chip" style="padding:3px 9px" onclick="toggleTagSheet(false)">Close</button>
+    <span id="rvTagTitle" style="font-size:11px;font-weight:800;letter-spacing:.06em;color:#e2e8f0;text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Tag Speed Limit</span>
+    <button class="rv-chip" style="padding:3px 9px;flex-shrink:0" onclick="toggleTagSheet(false)">Close</button>
   </div>
   <div class="grid-speeds" id="rvSpdGrid"></div>
   <button id="rvResetOverrideBtn" class="rv-chip" style="display:none;width:100%;margin-top:8px;padding:8px 12px;background:#dc2626;border-color:#f87171;color:#fff" onclick="resetCurrentSignOverride()">Reset to TomTom / Map</button>
@@ -1052,6 +1125,9 @@ let rvDemoSignMph = Number(qs.get('sign_prompt') || 0);
 let rvDemoNav = qs.get('nav_demo') === '1';
 let rvDemoCurveMph = Number(qs.get('curve') || 0);
 let live = {};
+let tagTarget = null;
+let tlTimer = null;
+let tlRowEls = new Map();
 let arCal = { yaw: 0, pitch: 0 };
 try {
   const savedCal = JSON.parse(lsGet('pacifica_ar_cal', '{}'));
@@ -1604,8 +1680,13 @@ function buildSpeedButtons(containerId, closeSheet) {
   SPEEDS.forEach(s => {
     const b = document.createElement('button');
     b.className = 'spd-btn';
+    b.dataset.mph = String(s);
     b.textContent = s;
-    b.onclick = () => { tagSpeed(s); if (closeSheet) toggleTagSheet(false); };
+    b.onclick = () => {
+      if (closeSheet && tagTarget) tagSpeed(s, tagTarget);
+      else tagSpeed(s);
+      if (closeSheet) toggleTagSheet(false);
+    };
     el.appendChild(b);
   });
 }
@@ -1677,11 +1758,79 @@ function toggleDemo() {
   toast(rvDemo ? 'Demo traffic ON' : 'Demo OFF (live data)');
 }
 
+function formatTlAge(sec) {
+  if (sec <= 15) return 'Now';
+  if (sec < 60) return `${sec}s ago`;
+  const m = Math.round(sec / 60);
+  if (m < 60) return `${m}m ago`;
+  return `${Math.round(m / 60)}h ago`;
+}
+
+function toggleDashMore() {
+  const panel = document.getElementById('dashMorePanel');
+  const btn = document.getElementById('dashMoreBtn');
+  if (!panel || !btn) return;
+  const open = panel.classList.toggle('open');
+  btn.classList.toggle('open', open);
+  btn.innerHTML = open ? 'Less &#9652;' : 'More &#9662;';
+}
+
+function _activeTagInfo() {
+  if (tagTarget) return tagTarget;
+  return {
+    lat: live.lat,
+    lon: live.lon,
+    heading_deg: live.heading_deg,
+    road_name: live.road_name || '',
+    gps_ok: !!live.gps_ok,
+    speed_limit_mph: Number(live.speed_limit_mph || 0),
+    speed_limit_source: live.speed_limit_source || '',
+    personal_sign_id: live.personal_sign_id || '',
+    age_s: 0,
+  };
+}
+
 function syncResetOverrideBtn() {
   const rb = document.getElementById('rvResetOverrideBtn');
   if (!rb) return;
-  const canReset = live.speed_limit_source === 'personal' && !!live.personal_sign_id;
+  const info = _activeTagInfo();
+  const canReset = info.speed_limit_source === 'personal' && !!info.personal_sign_id;
   rb.style.display = canReset ? 'block' : 'none';
+  const grid = document.getElementById('rvSpdGrid');
+  if (grid) {
+    grid.querySelectorAll('.spd-btn').forEach(btn => {
+      btn.classList.toggle('current', Number(btn.dataset.mph) === Number(info.speed_limit_mph || 0));
+    });
+  }
+}
+
+function openTagForCurrent() {
+  tagTarget = null;
+  const ttl = document.getElementById('rvTagTitle');
+  if (ttl) ttl.textContent = live.road_name ? `Tag: ${live.road_name}` : 'Tag Speed Limit';
+  toggleTagSheet(true);
+}
+
+function openTagForRow(row) {
+  tagTarget = {
+    lat: row.lat,
+    lon: row.lon,
+    heading_deg: row.heading_deg,
+    road_name: row.road_name || '',
+    gps_ok: true,
+    speed_limit_mph: Number(row.speed_limit_mph || 0),
+    speed_limit_source: row.speed_limit_source || '',
+    personal_sign_id: row.personal_sign_id || '',
+    age_s: Number(row.age_s || 0),
+    dist_back_mi: Number(row.dist_back_mi || 0),
+    fromTimeline: true,
+  };
+  const ttl = document.getElementById('rvTagTitle');
+  if (ttl) {
+    const roadLbl = row.road_name || `${Number(row.lat).toFixed(4)}, ${Number(row.lon).toFixed(4)}`;
+    ttl.textContent = `Correct: ${roadLbl} · ${formatTlAge(Number(row.age_s || 0))}`;
+  }
+  toggleTagSheet(true);
 }
 
 function toggleTagSheet(force) {
@@ -1689,19 +1838,108 @@ function toggleTagSheet(force) {
   const open = typeof force === 'boolean' ? force : !el.classList.contains('open');
   el.classList.toggle('open', open);
   if (open) syncResetOverrideBtn();
+  else tagTarget = null;
 }
 
 async function resetCurrentSignOverride() {
-  if (!live.personal_sign_id) return;
-  const r = await fetch('/api/signs/' + encodeURIComponent(live.personal_sign_id), { method: 'DELETE' });
+  const info = _activeTagInfo();
+  if (!info.personal_sign_id) return;
+  const r = await fetch('/api/signs/' + encodeURIComponent(info.personal_sign_id), { method: 'DELETE' });
   if (r.ok) {
     toggleTagSheet(false);
     refreshSigns();
+    fetchTimeline();
     pollOnce();
     toast('Override removed — back to TomTom');
   } else {
     toast('Reset failed');
   }
+}
+
+function renderTimeline(rows) {
+  const list = document.getElementById('tlList');
+  if (!list) return;
+  if (!Array.isArray(rows) || !rows.length) {
+    tlRowEls.clear();
+    if (!list.querySelector('.tl-empty')) {
+      list.innerHTML = '<div class="tl-empty">Drive to build your speed timeline — or tap the sign above to tag here.</div>';
+    }
+    return;
+  }
+  const emptyEl = list.querySelector('.tl-empty');
+  if (emptyEl) emptyEl.remove();
+
+  const seenIds = new Set();
+  rows.forEach((row, idx) => {
+    const id = String(row.id);
+    seenIds.add(id);
+    let el = tlRowEls.get(id);
+    if (!el) {
+      el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'tl-row';
+      el.innerHTML =
+        '<div class="tl-row-main">' +
+          '<div class="tl-row-top"><span class="tl-road"></span><span class="tl-now" style="display:none">Now</span></div>' +
+          '<div class="tl-meta"></div>' +
+        '</div>' +
+        '<div class="tl-row-right">' +
+          '<div class="tl-sign"><small></small><span></span></div>' +
+          '<span class="tl-chev">&#8250;</span>' +
+        '</div>';
+      el._roadEl = el.querySelector('.tl-road');
+      el._nowEl = el.querySelector('.tl-now');
+      el._metaEl = el.querySelector('.tl-meta');
+      el._signEl = el.querySelector('.tl-sign');
+      el._signLbl = el._signEl.querySelector('small');
+      el._signVal = el._signEl.querySelector('span');
+      el.onclick = () => { if (el._rowData) openTagForRow(el._rowData); };
+      tlRowEls.set(id, el);
+    }
+    el._rowData = row;
+    const roadTxt = row.road_name || `${Number(row.lat).toFixed(4)}, ${Number(row.lon).toFixed(4)}`;
+    if (el._roadEl.textContent !== roadTxt) el._roadEl.textContent = roadTxt;
+
+    const isNow = idx === 0 && Number(row.age_s || 0) <= 15;
+    el._nowEl.style.display = isNow ? 'inline-block' : 'none';
+
+    const parts = [];
+    if (!isNow) parts.push(formatTlAge(Number(row.age_s || 0)));
+    const distMi = Number(row.dist_back_mi || 0);
+    if (distMi >= 0.08) parts.push(`${distMi.toFixed(1)} mi back`);
+    if (row.v_ego_mph != null && Number(row.v_ego_mph) >= 1) parts.push(`${Math.round(row.v_ego_mph)} mph`);
+    if (Number(row.v_cruise_mph || 0) > 0) parts.push(`Set ${Math.round(row.v_cruise_mph)}`);
+    const metaTxt = parts.length ? parts.join(' · ') : 'Parked';
+    if (el._metaEl.textContent !== metaTxt) el._metaEl.textContent = metaTxt;
+
+    const isPers = row.speed_limit_source === 'personal';
+    el._signEl.classList.toggle('personal', isPers);
+    const lblTxt = isPers ? 'MY' : 'LIMIT';
+    const valTxt = Number(row.speed_limit_mph || 0) > 0 ? String(row.speed_limit_mph) : '--';
+    if (el._signLbl.textContent !== lblTxt) el._signLbl.textContent = lblTxt;
+    if (el._signVal.textContent !== valTxt) el._signVal.textContent = valTxt;
+
+    const curChild = list.children[idx];
+    if (curChild !== el) list.insertBefore(el, curChild || null);
+  });
+
+  Array.from(tlRowEls.keys()).forEach(id => {
+    if (!seenIds.has(id)) {
+      const old = tlRowEls.get(id);
+      if (old && old.parentNode) old.remove();
+      tlRowEls.delete(id);
+    }
+  });
+}
+
+async function fetchTimeline() {
+  if (currentView !== 'dashboard') return;
+  try {
+    const r = await fetch('/api/timeline', { cache: 'no-store' });
+    if (!r.ok) return;
+    const rows = await r.json();
+    renderTimeline(rows);
+  } catch (e) {}
 }
 
 function recenterCam() {
@@ -1758,6 +1996,7 @@ function setView(v) {
   const isReal = currentView === 'reality';
   const isAr = currentView === 'ar';
   const isSplit = currentView === 'split';
+  document.body.classList.toggle('view-dashboard', currentView === 'dashboard');
   document.body.classList.toggle('view-reality', isReal);
   document.body.classList.toggle('view-ar', isAr);
   document.body.classList.toggle('view-split', isSplit);
@@ -1866,9 +2105,14 @@ function applyLiveData(d) {
     if (gel) gel.classList.toggle('on', gDash === k);
   });
   document.getElementById('vset').textContent = d.v_cruise_mph > 0 ? d.v_cruise_mph : '--';
-  document.getElementById('engState').textContent = d.engaged ? 'ACC Engaged' : 'Standby';
+  const engEl = document.getElementById('engState');
+  engEl.textContent = d.engaged ? 'Engaged' : 'Standby';
+  engEl.classList.toggle('on', !!d.engaged);
   document.getElementById('slim').textContent = d.speed_limit_mph > 0 ? d.speed_limit_mph : '--';
-  document.getElementById('slimSrc').textContent = d.speed_limit_source === 'personal' ? 'MY SIGN' : 'LIMIT';
+  const isPers = d.speed_limit_source === 'personal';
+  document.getElementById('slimSrc').textContent = isPers ? 'MY' : 'LIMIT';
+  const sbEl = document.getElementById('slimBadge');
+  if (sbEl) sbEl.classList.toggle('personal', isPers);
   document.getElementById('gpsStat').textContent = d.gps_ok ? `hdg ${Math.round(d.heading_deg || 0)} deg` : 'No GPS';
 
   const kw = d.hv_kw;
@@ -2018,6 +2262,7 @@ async function pollOnce() {
 function pauseLiveUpdates() {
   if (sseSource) { sseSource.close(); sseSource = null; }
   clearInterval(pollTimer); pollTimer = null;
+  clearInterval(tlTimer); tlTimer = null;
   clearTimeout(sseRetryTimer); sseRetryTimer = null;
   if (rvInstance) rvInstance.stop();
   if (arInstance) arInstance.stop();
@@ -2041,9 +2286,14 @@ function resumeLiveUpdates() {
 function restartPoller() {
   if (sseSource) { sseSource.close(); sseSource = null; }
   clearInterval(pollTimer); pollTimer = null;
+  clearInterval(tlTimer); tlTimer = null;
   clearTimeout(sseRetryTimer); sseRetryTimer = null;
   const mode = (currentView === 'reality' || currentView === 'ar' || currentView === 'split') ? 'scene' : 'live';
   pollOnce();
+  if (mode === 'live') {
+    fetchTimeline();
+    tlTimer = setInterval(fetchTimeline, 2000);
+  }
   if (typeof EventSource !== 'undefined' && qs.get('poll') !== '1') {
     try {
       sseSource = new EventSource(`/api/stream?mode=${mode}`);
@@ -2112,11 +2362,16 @@ async function tagSpeed(mph, snap = null) {
   });
   const d = await r.json();
   if (r.ok) {
-    const backMsg = (snap && snap.lastDistMi >= 0.05)
-      ? `Saved ${mph} mph (${snap.lastDistMi < 0.10 ? Math.round(snap.lastDistMi * 5280 / 50) * 50 + ' ft' : snap.lastDistMi.toFixed(1) + ' mi'} back)`
-      : `Saved ${mph} mph here`;
+    let backMsg = `Saved ${mph} mph here`;
+    if (snap && snap.fromTimeline) {
+      const roadLbl = snap.road_name || 'segment';
+      backMsg = `Saved ${mph} mph for ${roadLbl}`;
+    } else if (snap && snap.lastDistMi >= 0.05) {
+      backMsg = `Saved ${mph} mph (${snap.lastDistMi < 0.10 ? Math.round(snap.lastDistMi * 5280 / 50) * 50 + ' ft' : snap.lastDistMi.toFixed(1) + ' mi'} back)`;
+    }
     toast(backMsg);
     refreshSigns();
+    fetchTimeline();
     pollOnce();
   } else {
     toast(d.error || 'Save failed');
@@ -2491,6 +2746,154 @@ class TripTracker:
       }
 
 
+TIMELINE_MAX_ROWS = 60
+TIMELINE_SPLIT_DIST_M = 400.0
+TIMELINE_HEADING_SPLIT_DEG = 60.0
+TIMELINE_MIN_MOVE_MPH = 3.0
+
+
+class SpeedTimeline:
+  """RAM-only rolling drive timeline grouping road/speed-limit segments for effortless retroactive correction."""
+
+  def __init__(self, max_rows: int = TIMELINE_MAX_ROWS) -> None:
+    self._lock = threading.Lock()
+    self._max_rows = max_rows
+    self._rows: list[dict[str, Any]] = []
+
+  def reset(self) -> None:
+    with self._lock:
+      self._rows.clear()
+
+  def update(self, snap: dict[str, Any], *, trip_miles: float = 0.0, now_epoch: float | None = None) -> None:
+    if not snap.get("gps_ok"):
+      return
+    try:
+      lat = float(snap["lat"])
+      lon = float(snap["lon"])
+    except Exception:
+      return
+    if abs(lat) < 1.0 and abs(lon) < 1.0:
+      return
+
+    t_now = time.time() if now_epoch is None else float(now_epoch)
+    road = str(snap.get("road_name") or "").strip()
+    v_ego = round(float(snap.get("v_ego_mph") or 0.0), 1)
+    v_cruise = int(round(float(snap.get("v_cruise_mph") or 0)))
+    hdg = round(float(snap.get("heading_deg") or 0.0) % 360.0, 1)
+    sl_mph = int(snap.get("speed_limit_mph") or 0)
+    sl_src = str(snap.get("speed_limit_source") or "")
+    base_mph = int(snap.get("resolved_speed_limit_mph") or snap.get("osm_speed_limit_mph") or 0)
+    base_src = "map" if int(snap.get("resolved_speed_limit_mph") or 0) > 0 else ("osm" if int(snap.get("osm_speed_limit_mph") or 0) > 0 else "")
+    if sl_src != "personal" and sl_mph > 0:
+      base_mph = sl_mph
+      base_src = sl_src
+
+    with self._lock:
+      start_new = not self._rows
+      if not start_new:
+        cur = self._rows[-1]
+        cur_road = str(cur.get("road_name") or "").strip()
+        if road and cur_road and road.lower() != cur_road.lower():
+          start_new = True
+        elif int(cur.get("speed_limit_mph") or 0) != sl_mph or str(cur.get("speed_limit_source") or "") != sl_src:
+          start_new = True
+        elif _haversine_m(float(cur["lat"]), float(cur["lon"]), lat, lon) >= TIMELINE_SPLIT_DIST_M:
+          start_new = True
+        elif v_ego >= TIMELINE_MIN_MOVE_MPH and _angular_diff_deg(float(cur["heading_deg"]), hdg) > TIMELINE_HEADING_SPLIT_DEG:
+          start_new = True
+
+      if start_new:
+        self._rows.append({
+          "id": uuid.uuid4().hex[:8],
+          "road_name": road,
+          "lat": round(lat, 6),
+          "lon": round(lon, 6),
+          "heading_deg": hdg,
+          "hdg_locked": v_ego >= TIMELINE_MIN_MOVE_MPH,
+          "v_ego_mph": v_ego,
+          "v_cruise_mph": v_cruise,
+          "speed_limit_mph": sl_mph,
+          "speed_limit_source": sl_src,
+          "base_speed_limit_mph": base_mph,
+          "base_speed_limit_source": base_src,
+          "started_at": t_now,
+          "updated_at": t_now,
+          "end_trip_miles": float(trip_miles),
+        })
+        if len(self._rows) > self._max_rows:
+          self._rows = self._rows[-self._max_rows:]
+      else:
+        cur = self._rows[-1]
+        if not cur.get("road_name") and road:
+          cur["road_name"] = road
+        if not cur.get("hdg_locked") and v_ego >= 5.0:
+          cur["heading_deg"] = hdg
+          cur["hdg_locked"] = True
+        cur["v_ego_mph"] = v_ego
+        if v_cruise > 0:
+          cur["v_cruise_mph"] = v_cruise
+        if base_mph > 0:
+          cur["base_speed_limit_mph"] = base_mph
+          cur["base_speed_limit_source"] = base_src
+        cur["updated_at"] = t_now
+        cur["end_trip_miles"] = float(trip_miles)
+
+  def rows(
+    self,
+    *,
+    sign_map_path: Path,
+    cur_lat: float | None = None,
+    cur_lon: float | None = None,
+    cur_trip_miles: float = 0.0,
+    now_epoch: float | None = None,
+  ) -> list[dict[str, Any]]:
+    t_now = time.time() if now_epoch is None else float(now_epoch)
+    with self._lock:
+      snap_rows = [dict(r) for r in reversed(self._rows)]
+    out: list[dict[str, Any]] = []
+    for r in snap_rows:
+      pers = None
+      try:
+        pers = lookup_personal_sign_entry(
+          float(r["lat"]),
+          float(r["lon"]),
+          heading_deg=r.get("heading_deg"),
+          road_name=str(r.get("road_name") or ""),
+          path=sign_map_path,
+        )
+      except Exception:
+        pers = None
+      if pers is not None:
+        sl_mph = int(pers["speed_mph"])
+        sl_src = "personal"
+        pers_id = str(pers.get("id") or "")
+      else:
+        sl_mph = int(r.get("base_speed_limit_mph") or 0)
+        sl_src = str(r.get("base_speed_limit_source") or "")
+        pers_id = ""
+      if cur_trip_miles > 0.01 and float(r.get("end_trip_miles") or 0.0) <= cur_trip_miles:
+        dist_back_mi = max(0.0, cur_trip_miles - float(r.get("end_trip_miles") or 0.0))
+      elif cur_lat is not None and cur_lon is not None:
+        dist_back_mi = _haversine_m(float(r["lat"]), float(r["lon"]), float(cur_lat), float(cur_lon)) / 1609.344
+      else:
+        dist_back_mi = 0.0
+      out.append({
+        "id": r["id"],
+        "road_name": r.get("road_name") or "",
+        "lat": r["lat"],
+        "lon": r["lon"],
+        "heading_deg": r["heading_deg"],
+        "v_ego_mph": r["v_ego_mph"],
+        "v_cruise_mph": r["v_cruise_mph"],
+        "speed_limit_mph": sl_mph,
+        "speed_limit_source": sl_src,
+        "personal_sign_id": pers_id,
+        "age_s": max(0, int(t_now - float(r["updated_at"]))),
+        "dist_back_mi": round(dist_back_mi, 2),
+      })
+    return out
+
+
 class CompanionState:
   def __init__(
     self,
@@ -2523,6 +2926,7 @@ class CompanionState:
     self._file_cache: dict[str, tuple[float | None, Any]] = {}
     self._bookmark_pm: Any = None
     self.trip = TripTracker()
+    self.timeline = SpeedTimeline()
     self._nav_dest: dict[str, Any] | None = None
     self._live_maneuver: dict[str, Any] | None = None
     self._live_maneuver_t: float = 0.0
@@ -2679,18 +3083,7 @@ class CompanionState:
         pass
     return entry
 
-  def get_live(self, *, _touch: bool = True) -> dict[str, Any]:
-    if _touch:
-      self.touch_client("live")
-    with self._lock:
-      snap = dict(self._snapshot)
-      if self._webrtc_active:
-        self._webrtc_last_ping = time.monotonic()
-    if self._telemetry_fn is not None:
-      try:
-        snap.update(self._telemetry_fn())
-      except Exception:
-        pass
+  def _resolve_snap_speed_limit(self, snap: dict[str, Any]) -> None:
     personal_entry: dict[str, Any] | None = None
     if snap.get("gps_ok"):
       try:
@@ -2722,6 +3115,20 @@ class CompanionState:
       snap["speed_limit_mph"] = 0
       snap["speed_limit_source"] = ""
       snap["personal_sign_id"] = ""
+
+  def get_live(self, *, _touch: bool = True) -> dict[str, Any]:
+    if _touch:
+      self.touch_client("live")
+    with self._lock:
+      snap = dict(self._snapshot)
+      if self._webrtc_active:
+        self._webrtc_last_ping = time.monotonic()
+    if self._telemetry_fn is not None:
+      try:
+        snap.update(self._telemetry_fn())
+      except Exception:
+        pass
+    self._resolve_snap_speed_limit(snap)
     snap["ev_ramp_mode"] = self._read_cached("ev_ramp", self.ev_ramp_path, lambda: read_ev_ramp_mode(self.ev_ramp_path))
     snap["hybrid_hud_mode"] = self._read_cached("hybrid_hud", self.hybrid_hud_path, lambda: read_hybrid_hud_mode(self.hybrid_hud_path))
     snap["signs_count"] = self._read_cached("signs_count", self.sign_map_path, lambda: len(load_sign_map(self.sign_map_path)))
@@ -2730,6 +3137,19 @@ class CompanionState:
       snap["nav_dest"] = dict(self._nav_dest) if self._nav_dest is not None else None
     snap["live_maneuver"] = self.get_live_maneuver()
     return snap
+
+  def get_timeline(self, now_epoch: float | None = None) -> list[dict[str, Any]]:
+    with self._lock:
+      snap = dict(self._snapshot)
+    cur_lat = float(snap["lat"]) if snap.get("gps_ok") else None
+    cur_lon = float(snap["lon"]) if snap.get("gps_ok") else None
+    return self.timeline.rows(
+      sign_map_path=self.sign_map_path,
+      cur_lat=cur_lat,
+      cur_lon=cur_lon,
+      cur_trip_miles=float(self.trip.summary()["trip_miles"]),
+      now_epoch=now_epoch,
+    )
 
   def set_nav_dest(self, dest: dict[str, Any]) -> dict[str, Any]:
     with self._lock:
@@ -2770,6 +3190,8 @@ class CompanionState:
       if scene_patch is not None:
         self._scene.update(scene_patch)
     v6_ev = self.trip.update(snap_copy)
+    self._resolve_snap_speed_limit(snap_copy)
+    self.timeline.update(snap_copy, trip_miles=float(self.trip.summary()["trip_miles"]))
     if v6_ev is not None:
       try:
         self.add_bookmark(note=f"v6_start:{v6_ev['cause']}")
@@ -2908,6 +3330,8 @@ def make_handler(state: CompanionState):
           state.unregister_sse_client(client_stop)
       elif path == "/api/signs":
         self._send_json(load_sign_map(state.sign_map_path))
+      elif path == "/api/timeline":
+        self._send_json(state.get_timeline())
       elif path == "/api/trip":
         self._send_json(state.trip.summary())
       elif path == "/api/nav":
@@ -3150,6 +3574,33 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
     mode, sleep_s = state.desired_poll_mode()
     if mode == "idle":
       try:
+        sm.update(0)
+        idle_patch: dict[str, Any] = {}
+        if sm.recv_frame["carState"] > 0:
+          cs = sm["carState"]
+          idle_patch["v_ego_mph"] = round(float(cs.vEgo) * CV.MS_TO_MPH, 1)
+          idle_patch["v_cruise_mph"] = round(float(cs.vCruise) * CV.KPH_TO_MPH) if 0 < cs.vCruise < 250 else 0
+          idle_patch["gear"] = _gear_label(cs.gearShifter)
+        if sm.recv_frame["longitudinalPlanSP"] > 0:
+          res = sm["longitudinalPlanSP"].speedLimit.resolver
+          rv = bool(res.speedLimitValid or res.speedLimitLastValid)
+          rr = float(res.speedLimit if res.speedLimitValid else res.speedLimitLast)
+          idle_patch["resolved_speed_limit_mph"] = round(rr * CV.MS_TO_MPH) if (rv and rr > 0.0) else 0
+        for svc in ("gpsLocationExternal", "gpsLocation"):
+          if sm.recv_frame[svc] > 0 and sm[svc].hasFix:
+            g = sm[svc]
+            if not (abs(g.latitude) < 1.0 and abs(g.longitude) < 1.0):
+              idle_patch["gps_ok"] = True
+              idle_patch["lat"] = float(g.latitude)
+              idle_patch["lon"] = float(g.longitude)
+              idle_patch["heading_deg"] = float(g.bearingDeg)
+            break
+        if sm.recv_frame["liveMapDataSP"] > 0:
+          lmd = sm["liveMapDataSP"]
+          idle_patch["road_name"] = str(getattr(lmd, "roadName", "") or "")
+          idle_patch["osm_speed_limit_mph"] = round(float(lmd.speedLimit) * CV.MS_TO_MPH) if lmd.speedLimitValid else 0
+        if idle_patch:
+          state.update_snapshot(idle_patch)
         state.check_webrtc_watchdog()
       except Exception:
         pass
@@ -3396,6 +3847,26 @@ def _demo_poller(state: CompanionState, stop_event: threading.Event) -> None:
   state.trip.regen_s = 47.0
   state.trip.pad_s = 3.0
   state.trip.peak_hv_kw = 58.2
+  # Seed realistic timeline segments + 1 personal override for demo preview
+  now_ep = time.time()
+  demo_rows = [
+    ("Carriage Dr", 36.8147, -76.1527, 90.0, 24.0, 0, 25, "map", 420.0, 8.9),
+    ("Independence Blvd", 36.8350, -76.1350, 15.0, 44.0, 45, 45, "map", 290.0, 9.8),
+    ("Great Neck Rd", 36.8720, -76.0980, 35.0, 46.0, 45, 35, "map", 160.0, 10.6),
+    ("I-264 W", 36.8900, -76.1100, 270.0, 58.0, 60, 55, "map", 65.0, 11.1),
+  ]
+  upsert_sign(speed_mph=45, lat=36.8720, lon=-76.0980, heading_deg=35.0, road_name="Great Neck Rd", path=state.sign_map_path)
+  for rname, rlat, rlon, rhdg, rvego, rvc, rlim, rsrc, rage, rtm in demo_rows:
+    state.timeline.update(
+      {
+        "gps_ok": True, "lat": rlat, "lon": rlon, "heading_deg": rhdg,
+        "road_name": rname, "v_ego_mph": rvego, "v_cruise_mph": rvc,
+        "speed_limit_mph": rlim, "speed_limit_source": rsrc,
+        "resolved_speed_limit_mph": rlim, "osm_speed_limit_mph": rlim,
+      },
+      trip_miles=rtm,
+      now_epoch=now_ep - rage,
+    )
   t0 = time.monotonic()
   while not stop_event.is_set():
     t = time.monotonic() - t0
