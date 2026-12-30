@@ -998,6 +998,29 @@ def test_acc_five_mph_snap_and_increments(env):
   h_coast.update_v_cruise(make_cs(45, v_ego_mph=52, events=[(BT.accelCruise, False)], gas=False), enabled=True, is_metric=False)
   assert to_mph(h_coast) == 50, f"Downhill coast SET+ after grace expected 50, got {to_mph(h_coast)}"
 
+  # 12. SET- right after lifting off gas while vEgo > vCruise (53 > 50 mph) -> drops to 49 mph, never jumps to 55
+  h_lift = cruise_mod.VCruiseHelper(CP, CP_SP)
+  h_lift.update_v_cruise(make_cs(0), enabled=False, is_metric=False)
+  h_lift.update_v_cruise(make_cs(50, v_ego_mph=50, events=[(BT.decelCruise, True)]), enabled=True, is_metric=False)
+  h_lift.update_v_cruise(make_cs(50, v_ego_mph=50, events=[(BT.decelCruise, False)]), enabled=True, is_metric=False)
+  h_lift.update_v_cruise(make_cs(50, v_ego_mph=50), enabled=True, is_metric=False)
+  assert to_mph(h_lift) == 50
+  h_lift.update_v_cruise(make_cs(50, v_ego_mph=53, gas=True), enabled=True, is_metric=False)
+  for _ in range(30):  # 0.3s after releasing gas (inside 0.8s grace)
+    h_lift.update_v_cruise(make_cs(50, v_ego_mph=53, gas=False), enabled=True, is_metric=False)
+  h_lift.update_v_cruise(make_cs(50, v_ego_mph=53, events=[(BT.decelCruise, True)], gas=False), enabled=True, is_metric=False)
+  h_lift.update_v_cruise(make_cs(50, v_ego_mph=53, events=[(BT.decelCruise, False)], gas=False), enabled=True, is_metric=False)
+  assert to_mph(h_lift) == 49, f"SET- right after lifting off gas expected 49, got {to_mph(h_lift)}"
+
+  # 13. Stale DAS_4 guard works even when custom_acc_enabled=False (35 mph stale at 52 mph vEgo -> 52 mph)
+  h_off_stale = cruise_mod.VCruiseHelper(CP, CP_SP)
+  h_off_stale.custom_acc_enabled = False
+  h_off_stale.update_v_cruise(make_cs(35, v_ego_mph=52), enabled=False, is_metric=False)
+  h_off_stale.update_v_cruise(make_cs(35, v_ego_mph=52, events=[(BT.accelCruise, True)]), enabled=True, is_metric=False)
+  h_off_stale.update_v_cruise(make_cs(35, v_ego_mph=52, events=[(BT.accelCruise, False)]), enabled=True, is_metric=False)
+  h_off_stale.update_v_cruise(make_cs(35, v_ego_mph=52), enabled=True, is_metric=False)
+  assert to_mph(h_off_stale) == 52, f"custom_acc_enabled=False stale DAS_4 35 at 52 mph expected 52, got {to_mph(h_off_stale)}"
+
 
 def test_pacifica_acc_assist(env):
   mod = _load_module(
