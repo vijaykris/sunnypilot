@@ -37,8 +37,9 @@ class VCruiseHelper(VCruiseHelperSP):
     self.v_cruise_kph_last = 0
     self._non_pcm_enabled_prev = False
     self._last_engage_button = None
+    self._gas_override_frames = 0
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
-    self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
+    self.button_change_states = {btn: {"standstill": False, "enabled": False, "gas": False} for btn in self.button_timers}
 
   @property
   def v_cruise_initialized(self):
@@ -64,6 +65,7 @@ class VCruiseHelper(VCruiseHelperSP):
 
     if CS.cruiseState.available:
       if not self.CP.pcmCruise or (not self.CP_SP.pcmCruiseSpeed and _enabled):
+        self._gas_override_frames = 80 if CS.gasPressed else max(0, self._gas_override_frames - 1)
         # On initial ICBM engagement via SET (not RES), ceil imperial speed to next multiple of 5 mph (min 25)
         if (
           not self.CP_SP.pcmCruiseSpeed
@@ -75,10 +77,11 @@ class VCruiseHelper(VCruiseHelperSP):
             and not is_metric
             and self.custom_acc_enabled
             and int(np.clip(self.short_increment, 1, 10)) == 5
-            and self.v_cruise_kph not in (V_CRUISE_UNSET, -1)
-            and self.v_cruise_kph > 0
           ):
-            self.v_cruise_kph = self._snap_mph_up_5(self.v_cruise_kph)
+            if self._last_engage_button in (ButtonType.setCruise, ButtonType.accelCruise, ButtonType.decelCruise):
+              self.v_cruise_kph = self._snap_mph_up_5(CS.vEgo * CV.MS_TO_KPH)
+            elif self.v_cruise_kph not in (V_CRUISE_UNSET, -1) and self.v_cruise_kph > 0:
+              self.v_cruise_kph = self._snap_mph_up_5(self.v_cruise_kph)
           self._last_engage_button = None
         self._non_pcm_enabled_prev = _enabled
 
@@ -88,6 +91,7 @@ class VCruiseHelper(VCruiseHelperSP):
         self.v_cruise_cluster_kph = self.v_cruise_kph
       else:
         self._non_pcm_enabled_prev = False
+        self._gas_override_frames = 0
         self.v_cruise_kph = CS.cruiseState.speed * CV.MS_TO_KPH
         self.v_cruise_cluster_kph = CS.cruiseState.speedCluster * CV.MS_TO_KPH
         if CS.cruiseState.speed == 0:
@@ -99,6 +103,7 @@ class VCruiseHelper(VCruiseHelperSP):
     else:
       self._non_pcm_enabled_prev = False
       self._last_engage_button = None
+      self._gas_override_frames = 0
       self.v_cruise_kph = V_CRUISE_UNSET
       self.v_cruise_cluster_kph = V_CRUISE_UNSET
 
@@ -147,6 +152,7 @@ class VCruiseHelper(VCruiseHelperSP):
     if self.update_speed_limit_assist_pre_active_confirmed(button_type):
       return
 
+    pre_button_v_cruise_kph = self.v_cruise_kph
     step_5_imperial = (
       not is_metric
       and self.custom_acc_enabled
@@ -168,12 +174,20 @@ class VCruiseHelper(VCruiseHelperSP):
       else:
         self.v_cruise_kph += v_cruise_delta * CRUISE_INTERVAL_SIGN[button_type]
 
-    # If set is pressed while overriding, clip cruise speed to minimum of vEgo
-    if CS.gasPressed and button_type in (ButtonType.decelCruise, ButtonType.setCruise):
-      v_ego_kph = CS.vEgo * CV.MS_TO_KPH
-      if step_5_imperial:
-        v_ego_kph = self._snap_mph_up_5(v_ego_kph)
-      self.v_cruise_kph = max(self.v_cruise_kph, v_ego_kph)
+    # If SET+/SET- is pressed while overriding with gas (or lifting off right at release), jump to vEgo
+    gas_override = (
+      CS.gasPressed
+      or self.button_change_states[button_type].get("gas", False)
+      or self._gas_override_frames > 0
+    )
+    v_ego_kph = CS.vEgo * CV.MS_TO_KPH
+    if (
+      gas_override
+      and button_type in (ButtonType.accelCruise, ButtonType.decelCruise, ButtonType.setCruise)
+      and v_ego_kph > pre_button_v_cruise_kph
+    ):
+      target_kph = self._snap_mph_up_5(v_ego_kph) if step_5_imperial else v_ego_kph
+      self.v_cruise_kph = max(self.v_cruise_kph, target_kph)
 
     self.v_cruise_kph = np.clip(round(self.v_cruise_kph, 1), self.v_cruise_min, V_CRUISE_MAX)
 
@@ -187,7 +201,11 @@ class VCruiseHelper(VCruiseHelperSP):
       if b.type.raw in self.button_timers:
         # Start/end timer and store current state on change of button pressed
         self.button_timers[b.type.raw] = 1 if b.pressed else 0
-        self.button_change_states[b.type.raw] = {"standstill": CS.cruiseState.standstill, "enabled": enabled}
+        self.button_change_states[b.type.raw] = {
+          "standstill": CS.cruiseState.standstill,
+          "enabled": enabled,
+          "gas": bool(CS.gasPressed),
+        }
 
   def initialize_v_cruise(self, CS, initial_speed: int) -> None:
     # initializing is handled by the PCM
