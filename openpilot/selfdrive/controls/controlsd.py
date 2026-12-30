@@ -24,6 +24,7 @@ from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import StandstillAutoResume
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -53,6 +54,7 @@ class Controls(ControlsExt):
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    self.standstill_auto_resume = StandstillAutoResume(dt=DT_CTRL)
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -180,7 +182,28 @@ class Controls(ControlsExt):
 
     CC.cruiseControl.override = CC.enabled and not CC.longActive and (self.CP.openpilotLongitudinalControl or not self.CP_SP.pcmCruiseSpeed)
     CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
-    CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
+    if not self.CP.openpilotLongitudinalControl and self.CP.brand == "chrysler":
+      lead = self.sm['radarState'].leadOne
+      CC.cruiseControl.resume = self.standstill_auto_resume.update(
+        enabled=bool(CC.enabled),
+        cruise_standstill=bool(CS.cruiseState.standstill),
+        v_ego=float(CS.vEgo),
+        should_stop=bool(self.sm['longitudinalPlan'].shouldStop),
+        brake_pressed=bool(CS.brakePressed),
+        gas_pressed=bool(CS.gasPressed),
+        door_open=bool(CS.doorOpen),
+        seatbelt_unlatched=bool(CS.seatbeltUnlatched),
+        left_blinker=bool(CS.leftBlinker),
+        right_blinker=bool(CS.rightBlinker),
+        steer_angle_deg=float(CS.steeringAngleDeg),
+        lead_present=bool(lead.present),
+        lead_drel=float(lead.dRel),
+        lead_yrel=float(lead.yRel),
+        lead_vlead=float(lead.vLead),
+        lead_prob=float(lead.modelProb),
+      )
+    else:
+      CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
 
     hudControl = CC.hudControl
     hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)

@@ -525,3 +525,146 @@ class PacificaAccAssist:
       soft_chime=False,
       reason=reason,
     )
+
+
+# Safety-hardened stop-and-go ACC auto-resume for Chrysler Pacifica (replaces stock 0.1 s spam).
+RESUME_CLEAR_CONFIRM_S = 0.60
+RESUME_DEPART_CONFIRM_S = 0.35
+RESUME_PULSE_S = 0.15
+RESUME_COOLDOWN_S = 2.0
+RESUME_MAX_ATTEMPTS = 2
+RESUME_LEAD_ARM_DREL_MAX_M = 12.0
+RESUME_LEAD_ARM_VLEAD_MAX_MS = 1.5
+RESUME_LEAD_MIN_MOVE_M = 1.5
+RESUME_LEAD_MIN_VLEAD_MS = 1.8  # ~4.0 mph
+RESUME_LEAD_MIN_DREL_M = 4.5
+RESUME_LEAD_MAX_DREL_M = 25.0
+RESUME_LEAD_MAX_YREL_M = 1.3
+RESUME_LEAD_MIN_PROB = 0.75
+RESUME_MAX_STEER_DEG = 25.0
+
+
+class StandstillAutoResume:
+  """Edge-triggered, lead-gated ACC_Resume pulse generator for stop-and-go traffic.
+
+  Unlike stock controlsd.py (which fires continuous 20 Hz ACC_Resume whenever
+  shouldStop flips False for 0.1 s), this controller:
+    - Arms ONLY after witnessing a stopped, centered, high-confidence in-lane lead.
+    - Never resumes as the first car at a red light or when the lead turns off the lane.
+    - Suppresses immediately on should_stop, brake/gas, door open, seatbelt unlatched,
+      either turn signal, or steering wheel turned > 25 deg.
+    - Sends a crisp 150 ms pulse (~3 CAN frames at 50 ms spacing), max 2 attempts per stop.
+  """
+
+  def __init__(self, dt: float = DT_CTRL) -> None:
+    self.dt = float(dt)
+    self.reset_all()
+
+  def reset_all(self) -> None:
+    self._clear_s: float = 0.0
+    self._depart_s: float = 0.0
+    self._pulse_rem_s: float = 0.0
+    self._cooldown_s: float = 0.0
+    self._attempts: int = 0
+    self._min_lead_drel: float | None = None
+    self._had_stopped_lead: bool = False
+
+  def _reset_stop_state(self) -> None:
+    self._clear_s = 0.0
+    self._depart_s = 0.0
+    self._pulse_rem_s = 0.0
+    self._min_lead_drel = None
+    self._had_stopped_lead = False
+
+  def update(
+    self,
+    *,
+    enabled: bool,
+    cruise_standstill: bool,
+    v_ego: float,
+    should_stop: bool,
+    brake_pressed: bool = False,
+    gas_pressed: bool = False,
+    door_open: bool = False,
+    seatbelt_unlatched: bool = False,
+    left_blinker: bool = False,
+    right_blinker: bool = False,
+    steer_angle_deg: float = 0.0,
+    lead_present: bool = False,
+    lead_drel: float = 999.0,
+    lead_yrel: float = 999.0,
+    lead_vlead: float = 0.0,
+    lead_prob: float = 0.0,
+  ) -> bool:
+    if not enabled or v_ego > 1.0:
+      self._attempts = 0
+
+    if not enabled or not cruise_standstill or v_ego > 0.3:
+      self._reset_stop_state()
+      self._cooldown_s = max(0.0, self._cooldown_s - self.dt)
+      return False
+
+    in_lane_lead = (
+      lead_present
+      and lead_prob >= RESUME_LEAD_MIN_PROB
+      and abs(lead_yrel) < RESUME_LEAD_MAX_YREL_M
+      and 2.0 <= lead_drel <= RESUME_LEAD_MAX_DREL_M
+    )
+
+    # Track stopped in-lane lead BEFORE should_stop gate (should_stop is True while waiting!)
+    if in_lane_lead and lead_drel <= RESUME_LEAD_ARM_DREL_MAX_M:
+      if self._min_lead_drel is None or lead_drel < self._min_lead_drel:
+        self._min_lead_drel = lead_drel
+      if lead_vlead <= RESUME_LEAD_ARM_VLEAD_MAX_MS:
+        self._had_stopped_lead = True
+
+    # Hard safety suppressors: immediately abort any active pulse and reset timers
+    if (
+      should_stop
+      or brake_pressed
+      or gas_pressed
+      or door_open
+      or seatbelt_unlatched
+      or left_blinker
+      or right_blinker
+      or abs(steer_angle_deg) > RESUME_MAX_STEER_DEG
+    ):
+      self._clear_s = 0.0
+      self._depart_s = 0.0
+      self._pulse_rem_s = 0.0
+      self._cooldown_s = max(0.0, self._cooldown_s - self.dt)
+      return False
+
+    # Continue an active 150 ms resume pulse only while the departing in-lane lead remains valid
+    if self._pulse_rem_s > 0.0:
+      if not in_lane_lead:
+        self._pulse_rem_s = 0.0
+        return False
+      self._pulse_rem_s = max(0.0, self._pulse_rem_s - self.dt)
+      return True
+
+    self._cooldown_s = max(0.0, self._cooldown_s - self.dt)
+    self._clear_s += self.dt
+
+    lead_departing = (
+      self._had_stopped_lead
+      and in_lane_lead
+      and self._min_lead_drel is not None
+      and (lead_drel - self._min_lead_drel) >= RESUME_LEAD_MIN_MOVE_M
+      and lead_drel >= RESUME_LEAD_MIN_DREL_M
+      and lead_vlead >= RESUME_LEAD_MIN_VLEAD_MS
+    )
+    self._depart_s = (self._depart_s + self.dt) if lead_departing else 0.0
+
+    if (
+      self._clear_s >= RESUME_CLEAR_CONFIRM_S
+      and self._depart_s >= RESUME_DEPART_CONFIRM_S
+      and self._cooldown_s <= 0.0
+      and self._attempts < RESUME_MAX_ATTEMPTS
+    ):
+      self._pulse_rem_s = max(0.0, RESUME_PULSE_S - self.dt)
+      self._cooldown_s = RESUME_COOLDOWN_S
+      self._attempts += 1
+      return True
+
+    return False

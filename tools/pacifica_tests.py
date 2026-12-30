@@ -1937,6 +1937,86 @@ def test_ondevice_chassis_health_fft():
   assert w.snr_1x_db >= 20.0
 
 
+def test_standstill_auto_resume():
+  mod = _load_module(
+    "openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_acc_assist.py",
+  )
+
+  def kw(**over):
+    d = dict(
+      enabled=True, cruise_standstill=True, v_ego=0.0, should_stop=False,
+      brake_pressed=False, gas_pressed=False, door_open=False, seatbelt_unlatched=False,
+      left_blinker=False, right_blinker=False, steer_angle_deg=0.0,
+      lead_present=True, lead_drel=5.5, lead_yrel=0.1, lead_vlead=0.0, lead_prob=0.92,
+    )
+    d.update(over)
+    return d
+
+  def arm_stopped(r, n=20):
+    for _ in range(n):
+      assert r.update(**kw(should_stop=True, lead_drel=5.0, lead_vlead=0.0)) is False
+
+  # 1. Valid departure after stopped lead -> 0.15 s pulse (15 ticks @ 100 Hz), then 2.0 s cooldown
+  r = mod.StandstillAutoResume(dt=0.01)
+  arm_stopped(r)
+  outs = [r.update(**kw(should_stop=False, lead_drel=7.2, lead_vlead=2.4)) for _ in range(100)]
+  # Clear confirm is 0.60 s (tick index 59) -> pulse ticks 59..73 (15 ticks)
+  assert not any(outs[:59]), f"Fired too early: {outs.index(True) if True in outs else -1}"
+  assert sum(outs) == 15 and all(outs[59:74]) and not any(outs[74:]), f"Unexpected pulse shape: count={sum(outs)}"
+
+  # 2. Max 2 attempts per standstill stop; resets only after rolling v_ego > 1.0 m/s
+  outs_cd = [r.update(**kw(should_stop=False, lead_drel=8.5, lead_vlead=3.0)) for _ in range(250)]
+  assert sum(outs_cd) == 15, f"Expected 2nd attempt pulse after cooldown, got {sum(outs_cd)}"
+  outs_cap = [r.update(**kw(should_stop=False, lead_drel=10.0, lead_vlead=3.5)) for _ in range(400)]
+  assert not any(outs_cap), "Must cap at 2 attempts per standstill stop"
+  # Roll forward > 1.0 m/s and stop again -> attempts reset cleanly
+  r.update(**kw(cruise_standstill=False, v_ego=2.0))
+  arm_stopped(r)
+  outs_new = [r.update(**kw(should_stop=False, lead_drel=7.5, lead_vlead=2.6)) for _ in range(85)]
+  assert sum(outs_new) == 15, "Must re-arm after rolling > 1.0 m/s"
+
+  # 3. First car at red light (no stopped lead ever seen) -> NEVER resumes
+  r3 = mod.StandstillAutoResume(dt=0.01)
+  assert not any(r3.update(**kw(should_stop=False, lead_present=False, lead_drel=999.0, lead_vlead=0.0)) for _ in range(200))
+
+  # 4. Lead turns right-on-red (disappears or moves to yRel=1.6 m) -> NEVER resumes
+  r4 = mod.StandstillAutoResume(dt=0.01)
+  arm_stopped(r4)
+  assert not any(r4.update(**kw(should_stop=False, lead_present=False, lead_drel=999.0, lead_vlead=0.0)) for _ in range(150))
+  assert not any(r4.update(**kw(should_stop=False, lead_present=True, lead_drel=9.0, lead_yrel=1.6, lead_vlead=3.0)) for _ in range(150))
+
+  # 5. Short 0.25 s should_stop=False flicker -> NEVER resumes
+  r5 = mod.StandstillAutoResume(dt=0.01)
+  arm_stopped(r5)
+  assert not any(r5.update(**kw(should_stop=False, lead_drel=7.5, lead_vlead=2.6)) for _ in range(25))
+  assert r5.update(**kw(should_stop=True, lead_drel=7.5, lead_vlead=2.6)) is False
+  assert not any(r5.update(**kw(should_stop=False, lead_drel=7.5, lead_vlead=2.6)) for _ in range(50))
+
+  # 6-8. Suppressors: blinkers, steering angle > 25 deg, brake, gas, door open, seatbelt unlatched
+  for bad in (
+    dict(left_blinker=True), dict(right_blinker=True), dict(steer_angle_deg=28.0),
+    dict(brake_pressed=True), dict(gas_pressed=True), dict(door_open=True), dict(seatbelt_unlatched=True),
+  ):
+    rx = mod.StandstillAutoResume(dt=0.01)
+    arm_stopped(rx)
+    assert not any(rx.update(**kw(should_stop=False, lead_drel=7.5, lead_vlead=2.6, **bad)) for _ in range(120)), f"Failed suppressor {bad}"
+
+  # 9. Mid-pulse abort when should_stop flips True
+  r9 = mod.StandstillAutoResume(dt=0.01)
+  arm_stopped(r9)
+  assert not any(r9.update(**kw(should_stop=False, lead_drel=7.5, lead_vlead=2.6)) for _ in range(59))
+  assert r9.update(**kw(should_stop=False, lead_drel=7.5, lead_vlead=2.6)) is True
+  assert r9.update(**kw(should_stop=True, lead_drel=7.5, lead_vlead=2.6)) is False
+  assert r9.update(**kw(should_stop=False, lead_drel=7.5, lead_vlead=2.6)) is False
+
+  # 10. Semantic integration check on controlsd.py
+  ctrl_src = (REPO_ROOT / "openpilot/selfdrive/controls/controlsd.py").read_text(encoding="utf-8")
+  assert "from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import StandstillAutoResume" in ctrl_src
+  assert "self.standstill_auto_resume = StandstillAutoResume(dt=DT_CTRL)" in ctrl_src
+  assert "self.standstill_auto_resume.update(" in ctrl_src
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -1949,6 +2029,7 @@ def main():
     test_vdot_speed_limit_overrides,
     test_acc_five_mph_snap_and_increments,
     test_pacifica_acc_assist,
+    lambda _env: test_standstill_auto_resume(),
     lambda _env: test_pacifica_companion_and_personal_signs(),
     lambda _env: test_ondevice_chassis_health_fft(),
   ]
