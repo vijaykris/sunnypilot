@@ -1031,6 +1031,37 @@ def test_acc_five_mph_snap_and_increments(env):
   h_off_stale.update_v_cruise(make_cs(35, v_ego_mph=52), enabled=True, is_metric=False)
   assert to_mph(h_off_stale) == 52, f"custom_acc_enabled=False stale DAS_4 35 at 52 mph expected 52, got {to_mph(h_off_stale)}"
 
+  # 14. EV-Ramp/SCC-V-corrupted PCM speed on brake + RES (seg38 65->25, seg51 75->64) restores true openpilot set speed
+  for orig_mph, dipped_pcm_mph, res_ego_mph in [(65, 25, 10), (75, 64, 56)]:
+    h_mem = cruise_mod.VCruiseHelper(CP, CP_SP)
+    h_mem.update_v_cruise(make_cs(0), enabled=False, is_metric=False)
+    h_mem.update_v_cruise(make_cs(orig_mph, v_ego_mph=orig_mph, events=[(BT.decelCruise, True)]), enabled=True, is_metric=False)
+    h_mem.update_v_cruise(make_cs(orig_mph, v_ego_mph=orig_mph, events=[(BT.decelCruise, False)]), enabled=True, is_metric=False)
+    h_mem.update_v_cruise(make_cs(orig_mph, v_ego_mph=orig_mph), enabled=True, is_metric=False)
+    assert to_mph(h_mem) == orig_mph
+    # Driver brakes while EV Ramp / SCC-V had dash dipped to dipped_pcm_mph
+    h_mem.update_v_cruise(make_cs(dipped_pcm_mph, v_ego_mph=res_ego_mph), enabled=False, is_metric=False)
+    # Press RES -> must restore orig_mph (NOT stuck at dipped_pcm_mph)
+    h_mem.update_v_cruise(make_cs(dipped_pcm_mph, v_ego_mph=res_ego_mph, events=[(BT.resumeCruise, True)]), enabled=True, is_metric=False)
+    h_mem.update_v_cruise(make_cs(dipped_pcm_mph, v_ego_mph=res_ego_mph, events=[(BT.resumeCruise, False)]), enabled=True, is_metric=False)
+    h_mem.update_v_cruise(make_cs(dipped_pcm_mph, v_ego_mph=res_ego_mph), enabled=True, is_metric=False)
+    assert to_mph(h_mem) == orig_mph, f"RES after {orig_mph}->{dipped_pcm_mph} dip expected {orig_mph}, got {to_mph(h_mem)}"
+
+  # 15. SET after brake still uses live vEgo (NOT old RES memory), and updates RES memory
+  h_mem.update_v_cruise(make_cs(64, v_ego_mph=33), enabled=False, is_metric=False)
+  h_mem.update_v_cruise(make_cs(64, v_ego_mph=33, events=[(BT.accelCruise, True)]), enabled=True, is_metric=False)
+  h_mem.update_v_cruise(make_cs(64, v_ego_mph=33, events=[(BT.accelCruise, False)]), enabled=True, is_metric=False)
+  h_mem.update_v_cruise(make_cs(64, v_ego_mph=33), enabled=True, is_metric=False)
+  assert to_mph(h_mem) == 35, f"SET+ after brake with 75 mph memory expected 35, got {to_mph(h_mem)}"
+
+  # 16. Cruise Main OFF (available=False) clears RES memory -> fresh RES uses PCM 42 mph
+  h_mem.update_v_cruise(make_cs(0, available=False), enabled=False, is_metric=False)
+  h_mem.update_v_cruise(make_cs(42, v_ego_mph=42), enabled=False, is_metric=False)
+  h_mem.update_v_cruise(make_cs(42, v_ego_mph=42, events=[(BT.resumeCruise, True)]), enabled=True, is_metric=False)
+  h_mem.update_v_cruise(make_cs(42, v_ego_mph=42, events=[(BT.resumeCruise, False)]), enabled=True, is_metric=False)
+  h_mem.update_v_cruise(make_cs(42, v_ego_mph=42), enabled=True, is_metric=False)
+  assert to_mph(h_mem) == 42, f"RES after Cruise Main OFF expected PCM 42, got {to_mph(h_mem)}"
+
 
 def test_pacifica_acc_assist(env):
   mod = _load_module(

@@ -37,6 +37,7 @@ class VCruiseHelper(VCruiseHelperSP):
     self.v_cruise_kph_last = 0
     self._non_pcm_enabled_prev = False
     self._last_engage_button = None
+    self._last_non_pcm_v_cruise_kph = None
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
 
@@ -64,7 +65,8 @@ class VCruiseHelper(VCruiseHelperSP):
 
     if CS.cruiseState.available:
       if not self.CP.pcmCruise or (not self.CP_SP.pcmCruiseSpeed and _enabled):
-        # On initial ICBM engagement via SET (not RES), seed from live vEgo (avoiding stale DAS_4 speed)
+        # On initial ICBM engagement: RES restores last true openpilot set speed (immune to EV Ramp / SCC-V
+        # cluster dips clobbering Chrysler's PCM memory), while SET seeds from live vEgo (immune to stale DAS_4).
         if (
           not self.CP_SP.pcmCruiseSpeed
           and _enabled
@@ -75,7 +77,10 @@ class VCruiseHelper(VCruiseHelperSP):
             and self.custom_acc_enabled
             and int(np.clip(self.short_increment, 1, 10)) == 5
           )
-          if self._last_engage_button in (ButtonType.setCruise, ButtonType.accelCruise, ButtonType.decelCruise):
+          if self._last_engage_button == ButtonType.resumeCruise:
+            if self._last_non_pcm_v_cruise_kph is not None:
+              self.v_cruise_kph = self._last_non_pcm_v_cruise_kph
+          elif self._last_engage_button in (ButtonType.setCruise, ButtonType.accelCruise, ButtonType.decelCruise):
             if step_5_engage:
               self.v_cruise_kph = self._snap_mph_up_5(CS.vEgo * CV.MS_TO_KPH)
             else:
@@ -94,6 +99,8 @@ class VCruiseHelper(VCruiseHelperSP):
         # if stock cruise is completely disabled, then we can use our own set speed logic
         self._update_v_cruise_non_pcm(CS, _enabled, is_metric)
         self.update_speed_limit_assist_v_cruise_non_pcm()
+        if self.v_cruise_kph not in (V_CRUISE_UNSET, -1) and self.v_cruise_kph > 0:
+          self._last_non_pcm_v_cruise_kph = self.v_cruise_kph
         self.v_cruise_cluster_kph = self.v_cruise_kph
       else:
         self._non_pcm_enabled_prev = False
@@ -108,6 +115,7 @@ class VCruiseHelper(VCruiseHelperSP):
     else:
       self._non_pcm_enabled_prev = False
       self._last_engage_button = None
+      self._last_non_pcm_v_cruise_kph = None
       self.v_cruise_kph = V_CRUISE_UNSET
       self.v_cruise_cluster_kph = V_CRUISE_UNSET
 
