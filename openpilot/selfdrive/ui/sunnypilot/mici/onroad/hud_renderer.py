@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import json
+import math
 import time
 import raylib_nb as rl
 
@@ -31,6 +32,7 @@ SL_SIGN_WIDTH = 50.0
 SL_SIGN_HEIGHT = 56.0
 SL_SIGN_LABEL_SIZE = 11
 SL_SIGN_NUM_SIZE = 28
+SL_CHANGE_FLASH_S = 4.0
 
 
 class HudRendererSP(HudRenderer):
@@ -45,6 +47,9 @@ class HudRendererSP(HudRenderer):
     self._hybrid_pill_right_x: float = 0.0
 
     self._sl_mph: int = 0
+    self._sl_prev_mph: int = 0
+    self._sl_initialized: bool = False
+    self._sl_change_t: float = -99.0
     self._sl_valid: bool = False
     self._sl_overspeed: bool = False
     self._sl_sla_active: bool = False
@@ -87,6 +92,12 @@ class HudRendererSP(HudRenderer):
         has_limit = bool(resolver.speedLimitValid or resolver.speedLimitLastValid)
         raw_limit = resolver.speedLimit if resolver.speedLimitValid else resolver.speedLimitLast
         self._sl_mph = int(round(raw_limit * speed_conv)) if (has_limit and raw_limit > 0) else 0
+        if not self._sl_initialized:
+          self._sl_prev_mph = self._sl_mph
+          self._sl_initialized = True
+        elif self._sl_mph != self._sl_prev_mph:
+          self._sl_prev_mph = self._sl_mph
+          self._sl_change_t = rl.get_time()
         self._sl_valid = bool(resolver.speedLimitValid and resolver.speedLimit > 0)
         limit_final = resolver.speedLimitFinalLast * speed_conv
         warn_on = ui_state.speed_limit_mode is not None and ui_state.speed_limit_mode >= SpeedLimitMode.warning
@@ -157,9 +168,6 @@ class HudRendererSP(HudRenderer):
   def _draw_speed_limit_sign(self, rect: rl.Rectangle) -> None:
     if not self._can_draw_top_icons:
       return
-    has_val = self._sl_mph > 0
-    if not has_val and (ui_state.speed_limit_mode is None or ui_state.speed_limit_mode == SpeedLimitMode.off):
-      return
     if rect.width < 220:
       return
 
@@ -174,19 +182,34 @@ class HudRendererSP(HudRenderer):
         return
       sign_x = alt_x
 
-    bg_color = rl.Color(250, 250, 252, 238) if has_val else rl.Color(250, 250, 252, 150)
-    if self._sl_is_personal:
-      border_color = rl.Color(37, 99, 235, 255)
-      lbl_color = rl.Color(37, 99, 235, 255)
-      lbl_txt = "MY"
-    elif self._sl_sla_active:
-      border_color = rl.Color(22, 163, 74, 255)
-      lbl_color = rl.Color(51, 65, 85, 255)
-      lbl_txt = "LIMIT"
+    has_val = self._sl_mph > 0
+    elapsed = rl.get_time() - self._sl_change_t
+    is_changed = 0.0 <= elapsed < SL_CHANGE_FLASH_S
+    pulse = 0.5 + 0.5 * math.sin(elapsed * 8.0) if is_changed else 0.0
+
+    if is_changed:
+      halo_rect = rl.Rectangle(sign_x - 4.0, sign_y - 4.0, sign_w + 8.0, sign_h + 8.0)
+      rl.draw_rectangle_rounded(halo_rect, 0.25, 6, rl.Color(245, 158, 11, int(90 + 130 * pulse)))
+      bg_color = rl.Color(255, 248, 214, 250)
+      border_color = rl.Color(245, 158, 11, 255)
+      lbl_color = rl.Color(180, 83, 9, 255)
+      lbl_txt = "MY" if self._sl_is_personal else "NEW"
+      border_w = 3.5
     else:
-      border_color = rl.Color(24, 24, 28, 235)
-      lbl_color = rl.Color(51, 65, 85, 255)
-      lbl_txt = "LIMIT"
+      bg_color = rl.Color(250, 250, 252, 238) if has_val else rl.Color(250, 250, 252, 165)
+      border_w = 2.0
+      if self._sl_is_personal:
+        border_color = rl.Color(37, 99, 235, 255)
+        lbl_color = rl.Color(37, 99, 235, 255)
+        lbl_txt = "MY"
+      elif self._sl_sla_active:
+        border_color = rl.Color(22, 163, 74, 255)
+        lbl_color = rl.Color(51, 65, 85, 255)
+        lbl_txt = "LIMIT"
+      else:
+        border_color = rl.Color(24, 24, 28, 235)
+        lbl_color = rl.Color(51, 65, 85, 255)
+        lbl_txt = "LIMIT"
 
     if self._sl_overspeed and has_val:
       num_color = rl.Color(220, 38, 38, 255)
@@ -197,7 +220,7 @@ class HudRendererSP(HudRenderer):
 
     sign_rect = rl.Rectangle(sign_x, sign_y, sign_w, sign_h)
     rl.draw_rectangle_rounded(sign_rect, 0.22, 6, bg_color)
-    rl.draw_rectangle_rounded_lines_ex(sign_rect, 0.22, 6, 2.0, border_color)
+    rl.draw_rectangle_rounded_lines_ex(sign_rect, 0.22, 6, border_w, border_color)
 
     lbl_sz = measure_text_cached(self._font_bold, lbl_txt, SL_SIGN_LABEL_SIZE)
     lbl_x = sign_x + (sign_w - lbl_sz.x) / 2.0

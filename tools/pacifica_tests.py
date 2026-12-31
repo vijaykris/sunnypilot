@@ -1536,7 +1536,8 @@ def test_pacifica_companion_and_personal_signs():
     assert mici_hud.isascii(), "mici hud_renderer.py must remain pure ASCII"
     assert "_draw_speed_limit_sign" in mici_hud and "SL_SIGN_WIDTH" in mici_hud
     assert mici_hud.isascii(), "mici hud_renderer.py must remain pure ASCII"
-    assert "not has_val and (ui_state.speed_limit_mode is None or ui_state.speed_limit_mode == SpeedLimitMode.off)" in mici_hud
+    assert "SpeedLimitMode.off" not in mici_hud, "Speed limit sign should always show (-- placeholder when unknown)"
+    assert "SL_CHANGE_FLASH_S" in mici_hud and "_sl_change_t" in mici_hud and '"NEW"' in mici_hud
 
     try:
       st_e.start_webrtc("v=0", "road")
