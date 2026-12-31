@@ -30,8 +30,7 @@ HYBRID_PILL_STALE_S = 1.5
 
 SL_SIGN_WIDTH = 50.0
 SL_SIGN_HEIGHT = 56.0
-SL_SIGN_LABEL_SIZE = 11
-SL_SIGN_NUM_SIZE = 28
+SL_SIGN_NUM_SIZE = 38
 SL_CHANGE_FLASH_S = 4.0
 
 
@@ -192,24 +191,16 @@ class HudRendererSP(HudRenderer):
       rl.draw_rectangle_rounded(halo_rect, 0.25, 6, rl.Color(245, 158, 11, int(90 + 130 * pulse)))
       bg_color = rl.Color(255, 248, 214, 250)
       border_color = rl.Color(245, 158, 11, 255)
-      lbl_color = rl.Color(180, 83, 9, 255)
-      lbl_txt = "MY" if self._sl_is_personal else "NEW"
       border_w = 3.5
     else:
       bg_color = rl.Color(250, 250, 252, 238) if has_val else rl.Color(250, 250, 252, 165)
       border_w = 2.0
       if self._sl_is_personal:
         border_color = rl.Color(37, 99, 235, 255)
-        lbl_color = rl.Color(37, 99, 235, 255)
-        lbl_txt = "MY"
       elif self._sl_sla_active:
         border_color = rl.Color(22, 163, 74, 255)
-        lbl_color = rl.Color(51, 65, 85, 255)
-        lbl_txt = "LIMIT"
       else:
         border_color = rl.Color(24, 24, 28, 235)
-        lbl_color = rl.Color(51, 65, 85, 255)
-        lbl_txt = "LIMIT"
 
     if self._sl_overspeed and has_val:
       num_color = rl.Color(220, 38, 38, 255)
@@ -222,16 +213,21 @@ class HudRendererSP(HudRenderer):
     rl.draw_rectangle_rounded(sign_rect, 0.22, 6, bg_color)
     rl.draw_rectangle_rounded_lines_ex(sign_rect, 0.22, 6, border_w, border_color)
 
-    lbl_sz = measure_text_cached(self._font_bold, lbl_txt, SL_SIGN_LABEL_SIZE)
-    lbl_x = sign_x + (sign_w - lbl_sz.x) / 2.0
-    lbl_y = sign_y + 7.0
-    rl.draw_text_ex(self._font_bold, lbl_txt, rl.Vector2(lbl_x, lbl_y), SL_SIGN_LABEL_SIZE, 0, lbl_color)
+    if self._sl_is_personal:
+      rl.draw_rectangle_rounded(
+        rl.Rectangle(sign_x + 7.0, sign_y + 4.0, sign_w - 14.0, 4.0),
+        1.0, 4, rl.Color(37, 99, 235, 255),
+      )
 
     num_txt = str(self._sl_mph) if has_val else "--"
-    num_sz = measure_text_cached(self._font_bold, num_txt, SL_SIGN_NUM_SIZE)
+    font_sz = SL_SIGN_NUM_SIZE if has_val else 30
+    num_sz = measure_text_cached(self._font_bold, num_txt, font_sz)
+    while font_sz > 22 and num_sz.x > (sign_w - 6.0):
+      font_sz -= 2
+      num_sz = measure_text_cached(self._font_bold, num_txt, font_sz)
     num_x = sign_x + (sign_w - num_sz.x) / 2.0
-    num_y = sign_y + 21.0
-    rl.draw_text_ex(self._font_bold, num_txt, rl.Vector2(num_x, num_y), SL_SIGN_NUM_SIZE, 0, num_color)
+    num_y = sign_y + (sign_h - num_sz.y) / 2.0 + (2.0 if self._sl_is_personal else 0.5)
+    rl.draw_text_ex(self._font_bold, num_txt, rl.Vector2(num_x, num_y), font_sz, 0, num_color)
 
   def _render(self, rect: rl.Rectangle) -> None:
     super()._render(rect)
