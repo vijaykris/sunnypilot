@@ -2333,6 +2333,104 @@ def test_software_updater():
   assert "triggerSwUpdate()" in comp_src and "/api/update" in comp_src and "start_background_loop" in comp_src
 
 
+def test_roadtrip_bridge():
+  import json
+  import tempfile
+  import threading
+  import urllib.error
+  import urllib.request
+  from http.server import BaseHTTPRequestHandler, HTTPServer
+
+  comp = _load_module(
+    "openpilot.sunnypilot.selfdrive.controls.lib.pacifica_companion",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py",
+  )
+
+  with tempfile.TemporaryDirectory() as td:
+    td_p = Path(td)
+    # 1. Unconfigured bridge returns configured=False and never leaks secrets
+    unconf = comp.RoadTripBridge(config_path=td_p / "missing.json")
+    assert unconf.is_configured() is False
+    st0 = unconf.status()
+    assert st0["configured"] is False and "token" not in st0 and "hub_url" not in st0
+
+    # 2. Configured bridge posts JSON + Bearer token to stub hub and parses landmark
+    got = []
+    class _HubHandler(BaseHTTPRequestHandler):
+      def log_message(self, *args): pass
+      def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        got.append((self.path, self.headers.get("Authorization"), json.loads(self.rfile.read(n).decode("utf-8"))))
+        body = json.dumps({"ok": True, "alerted": True, "landmark": {"title": "Maple Hall", "dist_mi": 2.6, "side": "ahead"}}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    hub = HTTPServer(("127.0.0.1", 0), _HubHandler)
+    hub_port = hub.server_address[1]
+    th_h = threading.Thread(target=hub.serve_forever, daemon=True)
+    th_h.start()
+    try:
+      cfg_p = td_p / "hub.json"
+      secret_tok = "tok_test_123"
+      cfg_p.write_text(json.dumps({
+        "hub_url": f"http://127.0.0.1:{hub_port}",
+        "token": secret_tok,
+        "mode": "roadtrip",
+      }), encoding="utf-8")
+      rt = comp.RoadTripBridge(config_path=cfg_p)
+      assert rt.is_configured() is True
+      st1 = rt.send_ping({
+        "gps_ok": True, "lat": 37.82, "lon": -79.40, "heading_deg": 45.0,
+        "v_ego_mph": 68.0, "road_name": "I-81 N", "gear": "D", "ev_soc_pct": 12,
+      })
+      assert len(got) == 1
+      assert got[0][0] == "/api/car/ping"
+      assert got[0][1] == f"Bearer {secret_tok}"
+      assert got[0][2]["road_name"] == "I-81 N"
+      assert st1["last_landmark"]["title"] == "Maple Hall"
+      assert "token" not in st1 and secret_tok not in json.dumps(st1)
+
+      # 3. HTTP guards on /api/roadtrip
+      stop_ev = threading.Event()
+      cstate = comp.CompanionState(
+        sign_map_path=td_p / "signs.json",
+        ev_ramp_path=td_p / "ev_ramp",
+        hybrid_hud_path=td_p / "hud",
+        roadtrip=rt,
+        stop_event=stop_ev,
+      )
+      srv = comp.CompanionHTTPServer(("127.0.0.1", 0), comp.make_handler(cstate))
+      cport = srv.server_address[1]
+      th_c = threading.Thread(target=srv.serve_forever, daemon=True)
+      th_c.start()
+      try:
+        def post(headers, data=b'{"mode":"always"}'):
+          req = urllib.request.Request(f"http://127.0.0.1:{cport}/api/roadtrip", method="POST", headers=headers, data=data)
+          try:
+            with urllib.request.urlopen(req) as resp:
+              return resp.status, json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as e:
+            return e.code, {}
+
+        assert post({"Content-Type": "application/json", "Origin": "https://evil.example"})[0] == 403
+        assert post({"Content-Type": "text/plain"}, b"mode=always")[0] == 415
+        code, body = post({"Content-Type": "application/json"}, b'{"mode":"always"}')
+        assert code == 200 and body["mode"] == "always"
+      finally:
+        stop_ev.set()
+        srv.shutdown()
+        srv.server_close()
+    finally:
+      hub.shutdown()
+      hub.server_close()
+
+  comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")
+  assert "setRoadtripMode(" in comp_src and "/api/roadtrip" in comp_src and "Muse Road Trip" in comp_src
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -2348,6 +2446,7 @@ def main():
     lambda _env: test_standstill_auto_resume(),
     lambda _env: test_pacifica_companion_and_personal_signs(),
     lambda _env: test_software_updater(),
+    lambda _env: test_roadtrip_bridge(),
     lambda _env: test_ondevice_chassis_health_fft(),
   ]
   for fn in tests:

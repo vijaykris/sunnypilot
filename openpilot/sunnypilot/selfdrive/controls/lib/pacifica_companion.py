@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
+import urllib.request
 from urllib.parse import parse_qs, unquote_plus, urlparse
 
 from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import (
@@ -894,6 +895,19 @@ body.view-split #arEtaPill.open { display:inline-flex; }
           <button id="swUpdBtn" class="btn" onclick="triggerSwUpdate()">Update Now</button>
         </div>
         <div id="swUpdStat" style="font-size:12px;color:var(--mut);margin-top:6px">Auto-updates safely in Park every 2 min.</div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="margin-bottom:8px">
+          <div class="title" style="margin:0">Muse Road Trip</div>
+          <button id="rtSpotBtn" class="btn-ghost" onclick="triggerRoadtripNow()">Spot Ahead</button>
+        </div>
+        <div style="display:flex;gap:6px;margin-bottom:8px">
+          <button id="rtOff" class="btn-ghost" style="flex:1" onclick="setRoadtripMode('off')">Off</button>
+          <button id="rtRoadtrip" class="btn-ghost" style="flex:1" onclick="setRoadtripMode('roadtrip')">Road Trip</button>
+          <button id="rtAlways" class="btn-ghost" style="flex:1" onclick="setRoadtripMode('always')">Always</button>
+        </div>
+        <div id="rtStat" style="font-size:12px;color:var(--mut)">Not paired to Home Hub yet.</div>
       </div>
     </div>
 </div>
@@ -1783,7 +1797,72 @@ function toggleDashMore() {
   const open = panel.classList.toggle('open');
   btn.classList.toggle('open', open);
   btn.innerHTML = open ? 'Less &#9652;' : 'More &#9662;';
-  if (open) refreshSwUpdate();
+  if (open) { refreshSwUpdate(); refreshRoadtripStatus(); }
+}
+
+function renderRoadtrip(rt) {
+  const stat = document.getElementById('rtStat');
+  const spotBtn = document.getElementById('rtSpotBtn');
+  if (!stat || !rt) return;
+  const map = { off: 'rtOff', roadtrip: 'rtRoadtrip', always: 'rtAlways' };
+  for (const [m, id] of Object.entries(map)) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const active = rt.mode === m;
+    el.style.borderColor = active ? 'var(--acc,#38bdf8)' : '';
+    el.style.color = active ? 'var(--fg,#fff)' : '';
+    el.style.fontWeight = active ? '600' : '';
+  }
+  if (spotBtn) spotBtn.disabled = !rt.configured;
+  if (!rt.configured) {
+    stat.textContent = 'Not paired to Home Hub yet.';
+  } else if (rt.last_error) {
+    stat.textContent = `Hub unreachable: ${rt.last_error}`;
+  } else if (rt.last_landmark && rt.last_landmark.title) {
+    const lm = rt.last_landmark;
+    stat.textContent = `Last: ${lm.title} (${lm.dist_mi} mi ${lm.side || 'ahead'})`;
+  } else {
+    stat.textContent = `Ready (${rt.mode}) · Watching ahead for landmarks.`;
+  }
+}
+
+async function refreshRoadtripStatus() {
+  try {
+    const r = await fetch('/api/roadtrip', { cache: 'no-store' });
+    if (r.ok) renderRoadtrip(await r.json());
+  } catch (e) {}
+}
+
+async function setRoadtripMode(mode) {
+  try {
+    const r = await fetch('/api/roadtrip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    });
+    if (r.ok) renderRoadtrip(await r.json());
+  } catch (e) {}
+}
+
+async function triggerRoadtripNow() {
+  const btn = document.getElementById('rtSpotBtn');
+  const stat = document.getElementById('rtStat');
+  if (btn) { btn.disabled = true; btn.textContent = 'Scanning...'; }
+  try {
+    const r = await fetch('/api/roadtrip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'discover_now' }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) renderRoadtrip(j);
+    else if (stat) stat.textContent = j.error || 'Could not scan ahead';
+  } catch (e) {
+    if (stat) stat.textContent = 'Connection error';
+  } finally {
+    if (btn) btn.textContent = 'Spot Ahead';
+    refreshRoadtripStatus();
+  }
 }
 
 let swUpdTimer = null;
@@ -3228,6 +3307,190 @@ class SoftwareUpdateManager:
     return th
 
 
+RIO_HUB_CONFIG_PATH = Path("/data/pacifica_rio_hub.json")
+ROADTRIP_MODES = ("off", "roadtrip", "always")
+
+
+def _rt_haversine_mi(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+  r_mi = 3958.7613
+  p1, p2 = math.radians(lat1), math.radians(lat2)
+  dp = math.radians(lat2 - lat1)
+  dl = math.radians(lon2 - lon1)
+  a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+  return 2.0 * r_mi * math.asin(min(1.0, math.sqrt(a)))
+
+
+class RoadTripBridge:
+  """Forwards compact GPS+heading pings to the owner's Home Hub over Tailscale.
+
+  Reads optional credentials from `config_path` (never logged or returned in
+  status APIs). Zero network activity when unconfigured or mode == 'off'.
+  """
+
+  def __init__(self, config_path: Path = RIO_HUB_CONFIG_PATH) -> None:
+    self.config_path = Path(config_path)
+    self._lock = threading.Lock()
+    self._hub_url = ""
+    self._token = ""
+    self._proxy = ""
+    self._mode = "roadtrip"
+    self._last_ping_ts = 0.0
+    self._last_ping_lat: float | None = None
+    self._last_ping_lon: float | None = None
+    self._last_gear = ""
+    self._last_landmark: dict[str, Any] | None = None
+    self._last_error = ""
+    self._load_config()
+
+  def _load_config(self) -> None:
+    if not self.config_path.is_file():
+      return
+    try:
+      data = json.loads(self.config_path.read_text(encoding="utf-8"))
+      if not isinstance(data, dict):
+        return
+      self._hub_url = str(data.get("hub_url") or "").strip().rstrip("/")
+      self._token = str(data.get("token") or "").strip()
+      self._proxy = str(data.get("proxy") or "").strip()
+      mode = str(data.get("mode") or "roadtrip").strip().lower()
+      if mode in ROADTRIP_MODES:
+        self._mode = mode
+    except Exception:
+      pass
+
+  def is_configured(self) -> bool:
+    with self._lock:
+      return bool(self._hub_url and self._token)
+
+  def status(self) -> dict[str, Any]:
+    with self._lock:
+      return {
+        "configured": bool(self._hub_url and self._token),
+        "mode": self._mode,
+        "last_ping_ts": self._last_ping_ts,
+        "last_landmark": dict(self._last_landmark) if self._last_landmark else None,
+        "last_error": self._last_error,
+      }
+
+  def set_mode(self, mode: str) -> dict[str, Any]:
+    m = str(mode or "").strip().lower()
+    if m not in ROADTRIP_MODES:
+      raise ValueError("invalid mode")
+    with self._lock:
+      self._mode = m
+      hub_url, token, proxy = self._hub_url, self._token, self._proxy
+    if self.config_path.is_file():
+      try:
+        tmp = self.config_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({
+          "hub_url": hub_url, "token": token, "proxy": proxy, "mode": m,
+        }, indent=2) + "\n", encoding="utf-8")
+        try:
+          os.chmod(tmp, 0o600)
+        except Exception:
+          pass
+        tmp.replace(self.config_path)
+      except Exception:
+        pass
+    return self.status()
+
+  def send_ping(self, snap: dict[str, Any], force: bool = False) -> dict[str, Any]:
+    with self._lock:
+      hub_url, token, proxy, mode = self._hub_url, self._token, self._proxy, self._mode
+    if not hub_url or not token:
+      return self.status()
+    if not force and mode == "off":
+      return self.status()
+    if not snap.get("gps_ok"):
+      with self._lock:
+        self._last_error = "no GPS fix"
+      return self.status()
+    payload = {
+      "lat": round(float(snap.get("lat") or 0.0), 6),
+      "lon": round(float(snap.get("lon") or 0.0), 6),
+      "heading_deg": round(float(snap.get("heading_deg") or 0.0), 1),
+      "v_ego_mph": round(float(snap.get("v_ego_mph") or 0.0), 1),
+      "road_name": str(snap.get("road_name") or "")[:80],
+      "gear": str(snap.get("gear") or "").upper(),
+      "ev_soc_pct": snap.get("ev_soc_pct"),
+      "mode": mode,
+      "force": bool(force),
+    }
+    req = urllib.request.Request(
+      f"{hub_url}/api/car/ping",
+      data=json.dumps(payload).encode("utf-8"),
+      headers={
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+      },
+      method="POST",
+    )
+    opener = urllib.request.build_opener(
+      urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    ) if proxy else urllib.request.build_opener()
+    try:
+      with opener.open(req, timeout=5.0) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+      now_ts = time.time()
+      with self._lock:
+        self._last_ping_ts = now_ts
+        self._last_ping_lat = payload["lat"]
+        self._last_ping_lon = payload["lon"]
+        self._last_gear = payload["gear"]
+        self._last_error = ""
+        if isinstance(res, dict) and isinstance(res.get("landmark"), dict):
+          lm = res["landmark"]
+          self._last_landmark = {
+            "title": str(lm.get("title") or "")[:80],
+            "dist_mi": lm.get("dist_mi"),
+            "side": str(lm.get("side") or "ahead"),
+          }
+    except Exception as exc:
+      with self._lock:
+        self._last_error = type(exc).__name__
+    return self.status()
+
+  def start_background_loop(
+    self,
+    stop_event: threading.Event,
+    get_snap_fn: Callable[[], dict[str, Any]],
+  ) -> threading.Thread:
+    def _loop() -> None:
+      while not stop_event.is_set():
+        stop_event.wait(15.0)
+        if stop_event.is_set():
+          break
+        with self._lock:
+          configured = bool(self._hub_url and self._token)
+          mode = self._mode
+          last_ts = self._last_ping_ts
+          last_lat = self._last_ping_lat
+          last_lon = self._last_ping_lon
+          last_gear = self._last_gear
+        if not configured or mode == "off":
+          continue
+        try:
+          snap = get_snap_fn()
+        except Exception:
+          continue
+        if not snap.get("gps_ok"):
+          continue
+        now_ts = time.time()
+        gear = str(snap.get("gear") or "").upper()
+        spd = float(snap.get("v_ego_mph") or 0.0)
+        parked_transition = (gear == "P" and last_gear != "P")
+        moved_enough = False
+        if last_lat is not None and last_lon is not None:
+          moved_enough = _rt_haversine_mi(float(snap["lat"]), float(snap["lon"]), last_lat, last_lon) >= 0.8
+        moving_due = spd >= 15.0 and ((now_ts - last_ts) >= 45.0 or moved_enough)
+        if parked_transition or moving_due:
+          self.send_ping(snap, force=False)
+
+    th = threading.Thread(target=_loop, name="pacifica-roadtrip", daemon=True)
+    th.start()
+    return th
+
+
 class CompanionState:
   def __init__(
     self,
@@ -3242,6 +3505,7 @@ class CompanionState:
     webrtc_stop_fn: Callable[[], None] | None = None,
     bookmark_fn: Callable[[dict[str, Any]], None] | None = None,
     updater: SoftwareUpdateManager | None = None,
+    roadtrip: RoadTripBridge | None = None,
     stop_event: threading.Event | None = None,
   ) -> None:
     self.sign_map_path = sign_map_path
@@ -3264,6 +3528,7 @@ class CompanionState:
     self.trip = TripTracker()
     self.timeline = SpeedTimeline()
     self.updater = updater if updater is not None else SoftwareUpdateManager(is_parked_fn=self.is_safely_parked)
+    self.roadtrip = roadtrip if roadtrip is not None else RoadTripBridge()
     self._nav_dest: dict[str, Any] | None = None
     self._live_maneuver: dict[str, Any] | None = None
     self._live_maneuver_t: float = 0.0
@@ -3694,6 +3959,8 @@ def make_handler(state: CompanionState):
         self._send_json(state.get_nav_dest())
       elif path == "/api/update":
         self._send_json(state.updater.status())
+      elif path == "/api/roadtrip":
+        self._send_json(state.roadtrip.status())
       elif path == "/api/shortcut":
         live_now = state.get_live(_touch=False)
         tr = live_now.get("trip") or {}
@@ -3765,7 +4032,7 @@ def make_handler(state: CompanionState):
       if path != "/api/webrtc/stop" and self._is_cross_site_request():
         self._send_json({"error": "cross-site request blocked"}, 403)
         return
-      if path in ("/api/signs", "/api/toggles", "/api/nav/destination", "/api/nav/maneuver", "/api/webrtc/start", "/api/update"):
+      if path in ("/api/signs", "/api/toggles", "/api/nav/destination", "/api/nav/maneuver", "/api/webrtc/start", "/api/update", "/api/roadtrip"):
         ctype = (self.headers.get("Content-Type") or "").lower()
         if not ctype.startswith("application/json"):
           self._send_json({"error": "application/json required"}, 415)
@@ -3863,6 +4130,23 @@ def make_handler(state: CompanionState):
           return
         st = state.updater.start_async_update(manual=True)
         self._send_json({"started": True, **st}, 202)
+      elif path == "/api/roadtrip":
+        if "mode" in body:
+          try:
+            st = state.roadtrip.set_mode(str(body["mode"]))
+          except ValueError as e:
+            self._send_json({"error": str(e)}, 400)
+            return
+          self._send_json(st)
+          return
+        if body.get("action") == "discover_now":
+          if not state.roadtrip.is_configured():
+            self._send_json({"error": "Not paired to Home Hub yet"}, 409)
+            return
+          st = state.roadtrip.send_ping(state.get_live(_touch=False), force=True)
+          self._send_json(st)
+          return
+        self._send_json(state.roadtrip.status())
       else:
         self._send_json({"error": "not found"}, 404)
 
@@ -4301,6 +4585,7 @@ def main() -> None:
     poller = _telemetry_poller
     if (Path("/data/openpilot") / ".git").exists():
       state.updater.start_background_loop(stop_event)
+    state.roadtrip.start_background_loop(stop_event, lambda: state.get_live(_touch=False))
 
   t = threading.Thread(target=poller, args=(state, stop_event), name="pacifica-companion-sm", daemon=True)
   t.start()
