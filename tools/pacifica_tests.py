@@ -488,43 +488,11 @@ def test_highway_only_sla(env):
 
 def test_curve_pre_saturation_logic():
   src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text()
-  assert "self.pre_sat_frames = 0" in src
+  assert "pre_sat_frames" not in src and "pre_saturated" not in src, "Custom early pre_saturated trigger should be removed"
+  assert "if undershooting and turning and lac.saturated:" in src, "Stock steerSaturated check must remain intact"
   assert "desired_lateral_accel = self.sm['modelV2'].action.desiredCurvature * (clipped_speed**2)" in src
   assert "desired_lateral_accel = controlstate.desiredCurvature" not in src, "Should use unclipped modelV2.action.desiredCurvature (commaai/openpilot#34651)"
   assert "same_dir_actual" in src, "Missing directional undershoot check for S-curves"
-
-  # Mirror exact math from selfdrived.py and check edge cases
-  DT_CTRL = 0.01
-
-  def sim(frames):
-    pre_sat_frames = 0
-    fired = []
-    for v_ego, a_des, a_act, torque, active, steer_pressed in frames:
-      if active and not steer_pressed:
-        same_dir = a_act * (1.0 if a_des >= 0.0 else -1.0)
-        ratio = abs(a_des) / (1e-3 + max(same_dir, 0.0))
-        cond = v_ego > 10.0 and abs(torque) >= 0.92 and abs(a_des) >= 0.90 and ratio > 1.15
-        pre_sat_frames = min(pre_sat_frames + 1, int(1.0 / DT_CTRL)) if cond else max(0, pre_sat_frames - 2)
-        fired.append(pre_sat_frames >= int(0.5 / DT_CTRL))
-      else:
-        pre_sat_frames = 0
-        fired.append(False)
-    return fired
-
-  # Straight road / mild bend -> never fires
-  assert not any(sim([(25.0, 0.4, 0.3, 0.95, True, False)] * 100))
-  # Transient 0.35 s spike -> never fires
-  assert not any(sim([(22.0, 1.2, 0.9, 0.96, True, False)] * 35))
-  # Sustained 0.55 s saturated curve -> fires at frame 50 (0.50 s)
-  out = sim([(22.0, 1.2, 0.95, 0.95, True, False)] * 55)
-  assert not any(out[:49]) and out[49]
-  # Opposite-sign S-curve (turning wrong way at 95% torque) -> fires!
-  out_s = sim([(22.0, 1.1, -1.1, 0.95, True, False)] * 55)
-  assert out_s[49], "Opposite-sign S-curve failed to trigger undershoot"
-  # Driver holding wheel -> suppressed
-  assert not any(sim([(22.0, 1.2, 0.9, 0.96, True, True)] * 80))
-  # Low speed (< 10 m/s) -> suppressed
-  assert not any(sim([(8.0, 1.2, 0.9, 0.96, True, False)] * 80))
 
 
 def test_exceptional_only_alerts():
@@ -550,8 +518,24 @@ def test_exceptional_only_alerts():
     b = block(ev_sp_src, k)
     assert "AlertSize.none" in b and "AudibleAlert.none" in b, f"{k} not silenced"
 
-  # Exceptional & safety alerts must remain intact
-  assert "AudibleAlert.promptRepeat" in block(ev_src, "EventName.steerSaturated")
+  # Exceptional & safety alerts must remain intact (steerSaturated softened to single prompt chime in default + mici)
+  def all_blocks(src: str, key: str) -> list[str]:
+    out = []
+    pos = 0
+    needle = f"{key}: {{"
+    while True:
+      idx = src.find(needle, pos)
+      if idx == -1:
+        break
+      end = src.find("\n    },", idx) if src[max(0, idx - 4):idx] == "    " else src.find("\n  },", idx)
+      out.append(src[idx:end if end != -1 else len(src)])
+      pos = idx + len(needle)
+    return out
+
+  sat_blocks = all_blocks(ev_src, "EventName.steerSaturated")
+  assert len(sat_blocks) == 2, f"Expected default + mici steerSaturated blocks, got {len(sat_blocks)}"
+  for b in sat_blocks:
+    assert "AudibleAlert.prompt," in b and "AudibleAlert.promptRepeat" not in b, f"steerSaturated not softened: {b}"
   assert "AudibleAlert.prompt" in block(ev_src, "EventName.laneChangeBlocked")
   assert "AudibleAlert.warningSoft" in block(ev_src, "EventName.fcw")
   assert "AlertSize.small" in block(ev_src, "EventName.driverDistracted1")
