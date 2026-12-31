@@ -18,6 +18,8 @@ import math
 import os
 import re
 import signal
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -884,6 +886,14 @@ body.view-split #arEtaPill.open { display:inline-flex; }
           <button class="btn-ghost" onclick="refreshSigns()">Refresh</button>
         </div>
         <div id="signList" style="color:var(--mut);font-size:13px">No custom signs yet.</div>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <div class="title" style="margin:0">Software</div>
+          <button id="swUpdBtn" class="btn" onclick="triggerSwUpdate()">Update Now</button>
+        </div>
+        <div id="swUpdStat" style="font-size:12px;color:var(--mut);margin-top:6px">Auto-updates safely in Park every 2 min.</div>
       </div>
     </div>
 </div>
@@ -1773,6 +1783,53 @@ function toggleDashMore() {
   const open = panel.classList.toggle('open');
   btn.classList.toggle('open', open);
   btn.innerHTML = open ? 'Less &#9652;' : 'More &#9662;';
+  if (open) refreshSwUpdate();
+}
+
+let swUpdTimer = null;
+function renderSwUpdate(u) {
+  const stat = document.getElementById('swUpdStat');
+  const btn = document.getElementById('swUpdBtn');
+  if (!stat || !btn || !u) return;
+  const busy = u.state === 'checking' || u.state === 'updating' || u.state === 'rebooting';
+  btn.disabled = busy || u.parked === false;
+  btn.textContent = u.state === 'rebooting' ? 'Rebooting...' : (busy ? 'Updating...' : 'Update Now');
+  const sha = u.commit ? ` (${u.commit})` : '';
+  if (u.message) stat.textContent = u.message;
+  else if (u.parked === false) stat.textContent = `Shift to Park to update${sha}.`;
+  else stat.textContent = `Ready${sha} · Auto-updates in Park every 2 min.`;
+  if (busy && !swUpdTimer) {
+    swUpdTimer = setInterval(refreshSwUpdate, 1500);
+  } else if (!busy && swUpdTimer) {
+    clearInterval(swUpdTimer);
+    swUpdTimer = null;
+  }
+}
+
+async function refreshSwUpdate() {
+  try {
+    const r = await fetch('/api/update', { cache: 'no-store' });
+    if (r.ok) renderSwUpdate(await r.json());
+  } catch (e) {}
+}
+
+async function triggerSwUpdate() {
+  const stat = document.getElementById('swUpdStat');
+  const btn = document.getElementById('swUpdBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking...'; }
+  try {
+    const r = await fetch('/api/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok && stat) stat.textContent = j.error || 'Could not start update';
+    else renderSwUpdate(j);
+  } catch (e) {
+    if (stat) stat.textContent = 'Connection error';
+  }
+  refreshSwUpdate();
 }
 
 function _activeTagInfo() {
@@ -2894,6 +2951,245 @@ class SpeedTimeline:
     return out
 
 
+def _default_run_cmd(cmd: list[str], timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+  return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _default_reboot_fn() -> None:
+  def _delayed_reboot() -> None:
+    time.sleep(1.0)
+    try:
+      subprocess.Popen(["sudo", "reboot"])
+    except Exception:
+      pass
+  threading.Thread(target=_delayed_reboot, name="pacifica-reboot", daemon=True).start()
+
+
+class SoftwareUpdateManager:
+  """Zero-touch parked auto-updater + 1-tap manual update trigger.
+
+  Checks `git ls-remote` (~2 KB, safe on metered hotspot) every `poll_interval_s`
+  while the vehicle is continuously parked/offroad for `park_hold_s`.
+  Before rebooting, verifies `prebuilt` exists and changed `.py` files pass `py_compile`,
+  rolling back cleanly with `git reset --hard <old_sha>` on any error.
+  """
+
+  def __init__(
+    self,
+    *,
+    repo_dir: Path = Path("/data/openpilot"),
+    branch: str = "pacifica-mici",
+    remote: str = "origin",
+    is_parked_fn: Callable[[], bool] | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    reboot_fn: Callable[[], None] | None = None,
+    poll_interval_s: float = 120.0,
+    park_hold_s: float = 15.0,
+    python_bin: str = "/usr/local/venv/bin/python",
+  ) -> None:
+    self.repo_dir = Path(repo_dir)
+    self.branch = branch
+    self.remote = remote
+    self._is_parked_fn = is_parked_fn if is_parked_fn is not None else (lambda: False)
+    self._run_cmd = run_cmd if run_cmd is not None else _default_run_cmd
+    self._reboot_fn = reboot_fn if reboot_fn is not None else _default_reboot_fn
+    self.poll_interval_s = float(poll_interval_s)
+    self.park_hold_s = float(park_hold_s)
+    self.python_bin = python_bin
+    self._lock = threading.Lock()
+    self._update_lock = threading.Lock()
+    init_commit = ""
+    if run_cmd is None and (self.repo_dir / ".git").exists():
+      try:
+        r = self._run_cmd(["git", "-C", str(self.repo_dir), "rev-parse", "--short", "HEAD"], timeout=5)
+        if r.returncode == 0:
+          init_commit = (r.stdout or "").strip()[:10]
+      except Exception:
+        pass
+    self._status: dict[str, Any] = {
+      "state": "idle",
+      "commit": init_commit,
+      "remote_commit": "",
+      "message": f"Ready ({init_commit}) - auto-updates in Park" if init_commit else "Auto-updates in Park every 2 min.",
+      "last_check_ts": 0.0,
+      "error": "",
+    }
+
+  def is_parked(self) -> bool:
+    try:
+      return bool(self._is_parked_fn())
+    except Exception:
+      return False
+
+  def status(self) -> dict[str, Any]:
+    with self._lock:
+      out = dict(self._status)
+    out["parked"] = self.is_parked()
+    return out
+
+  def _set_status(self, **kwargs: Any) -> None:
+    with self._lock:
+      self._status.update(kwargs)
+
+  def _rollback(self, old_sha: str) -> None:
+    try:
+      self._run_cmd(["git", "-C", str(self.repo_dir), "reset", "--hard", old_sha], timeout=15)
+    except Exception:
+      pass
+
+  def check_and_update(self, manual: bool = False) -> dict[str, Any]:
+    if not self._update_lock.acquire(blocking=False):
+      return self.status()
+    old_sha = ""
+    merged = False
+    try:
+      if not self.is_parked():
+        self._set_status(error="Shift to PARK first")
+        return self.status()
+
+      self._set_status(state="checking", error="", message="Checking GitHub...")
+      rev = self._run_cmd(["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], timeout=10)
+      if rev.returncode != 0:
+        self._set_status(state="error", error="git rev-parse failed", message="Could not read local commit")
+        return self.status()
+      old_sha = (rev.stdout or "").strip()
+      self._set_status(commit=old_sha[:7])
+
+      ls = self._run_cmd(
+        ["git", "-C", str(self.repo_dir), "ls-remote", "--heads", self.remote, self.branch],
+        timeout=15,
+      )
+      now_ts = time.time()
+      if ls.returncode != 0:
+        self._set_status(state="error", error="check failed", message="Could not reach GitHub", last_check_ts=now_ts)
+        return self.status()
+      parts = (ls.stdout or "").strip().split()
+      remote_sha = parts[0] if parts else ""
+      if len(remote_sha) != 40:
+        self._set_status(state="error", error="bad remote ref", message="Invalid branch response", last_check_ts=now_ts)
+        return self.status()
+      if remote_sha == old_sha:
+        self._set_status(
+          state="up_to_date",
+          remote_commit=remote_sha[:7],
+          message=f"Up to date ({old_sha[:7]})",
+          last_check_ts=now_ts,
+        )
+        return self.status()
+
+      self._set_status(
+        state="updating",
+        remote_commit=remote_sha[:7],
+        message=f"Downloading {remote_sha[:7]}...",
+        last_check_ts=now_ts,
+      )
+      fetch = self._run_cmd(
+        ["git", "-C", str(self.repo_dir), "fetch", self.remote, self.branch],
+        timeout=45,
+      )
+      if fetch.returncode != 0:
+        self._set_status(state="error", error="fetch failed", message="Download failed")
+        return self.status()
+
+      merge = self._run_cmd(
+        ["git", "-C", str(self.repo_dir), "merge", "--ff-only", "FETCH_HEAD"],
+        timeout=20,
+      )
+      if merge.returncode != 0:
+        self._set_status(state="error", error="merge failed", message="Fast-forward failed")
+        return self.status()
+      merged = True
+
+      if not (self.repo_dir / "prebuilt").is_file():
+        self._rollback(old_sha)
+        merged = False
+        self._set_status(state="error", error="prebuilt missing", message="prebuilt missing - rolled back")
+        return self.status()
+
+      diff = self._run_cmd(
+        ["git", "-C", str(self.repo_dir), "diff", "--name-only", f"{old_sha}..HEAD", "--", "*.py"],
+        timeout=15,
+      )
+      if diff.returncode == 0:
+        changed_py = []
+        for line in (diff.stdout or "").splitlines():
+          rel = line.strip()
+          if rel.endswith(".py"):
+            fp = self.repo_dir / rel
+            if fp.is_file():
+              changed_py.append(str(fp))
+        if changed_py:
+          py_bin = self.python_bin if Path(self.python_bin).is_file() else sys.executable
+          chk = self._run_cmd([py_bin, "-m", "py_compile", *changed_py], timeout=30)
+          if chk.returncode != 0:
+            self._rollback(old_sha)
+            merged = False
+            self._set_status(state="error", error="compile check failed", message="Compile check failed - rolled back")
+            return self.status()
+
+      if self.is_parked():
+        self._set_status(
+          state="rebooting",
+          commit=remote_sha[:7],
+          message=f"Updated to {remote_sha[:7]} - rebooting...",
+        )
+        self._reboot_fn()
+      else:
+        self._set_status(
+          state="pending_reboot",
+          commit=remote_sha[:7],
+          message=f"Updated to {remote_sha[:7]} - applies next boot",
+        )
+      return self.status()
+    except Exception as e:
+      if merged and old_sha:
+        self._rollback(old_sha)
+      self._set_status(state="error", error=str(e)[:120], message="Update error")
+      return self.status()
+    finally:
+      self._update_lock.release()
+
+  def start_async_update(self, manual: bool = True) -> dict[str, Any]:
+    if not self.is_parked():
+      self._set_status(error="Shift to PARK first")
+      return self.status()
+    if self._update_lock.locked():
+      return self.status()
+    self._set_status(state="checking", error="", message="Checking GitHub...")
+    threading.Thread(
+      target=self.check_and_update,
+      kwargs={"manual": manual},
+      name="pacifica-sw-update",
+      daemon=True,
+    ).start()
+    return self.status()
+
+  def start_background_loop(self, stop_event: threading.Event) -> threading.Thread:
+    def _loop() -> None:
+      parked_since: float | None = None
+      while not stop_event.is_set():
+        now = time.monotonic()
+        if self.is_parked():
+          if parked_since is None:
+            parked_since = now
+          st = self.status()
+          elapsed_park = now - parked_since
+          since_check = time.time() - float(st.get("last_check_ts") or 0.0)
+          if (
+            elapsed_park >= self.park_hold_s
+            and since_check >= self.poll_interval_s
+            and st.get("state") not in ("pending_reboot", "rebooting", "checking", "updating")
+          ):
+            self.check_and_update(manual=False)
+        else:
+          parked_since = None
+        stop_event.wait(2.0)
+
+    th = threading.Thread(target=_loop, name="pacifica-auto-updater", daemon=True)
+    th.start()
+    return th
+
+
 class CompanionState:
   def __init__(
     self,
@@ -2907,6 +3203,7 @@ class CompanionState:
     webrtc_start_fn: Callable[[str, str], dict[str, Any]] | None = None,
     webrtc_stop_fn: Callable[[], None] | None = None,
     bookmark_fn: Callable[[dict[str, Any]], None] | None = None,
+    updater: SoftwareUpdateManager | None = None,
     stop_event: threading.Event | None = None,
   ) -> None:
     self.sign_map_path = sign_map_path
@@ -2923,10 +3220,12 @@ class CompanionState:
     self._wake_event = threading.Event()
     self._last_live_req_t: float = 0.0
     self._last_scene_req_t: float = 0.0
+    self._last_carstate_ts: float = 0.0
     self._file_cache: dict[str, tuple[float | None, Any]] = {}
     self._bookmark_pm: Any = None
     self.trip = TripTracker()
     self.timeline = SpeedTimeline()
+    self.updater = updater if updater is not None else SoftwareUpdateManager(is_parked_fn=self.is_safely_parked)
     self._nav_dest: dict[str, Any] | None = None
     self._live_maneuver: dict[str, Any] | None = None
     self._live_maneuver_t: float = 0.0
@@ -3183,9 +3482,28 @@ class CompanionState:
       self._live_maneuver = None
       self._live_maneuver_t = 0.0
 
+  def is_safely_parked(self) -> bool:
+    try:
+      from openpilot.common.params import Params
+      if not Params().get_bool("IsOnroad"):
+        return True
+    except Exception:
+      pass
+    with self._lock:
+      cs_ts = self._last_carstate_ts
+      snap = dict(self._snapshot)
+    if cs_ts <= 0.0 or (time.monotonic() - cs_ts) > 3.0:
+      return False
+    gear = str(snap.get("gear") or "").upper()
+    v_mph = float(snap.get("v_ego_mph") or 0.0)
+    engaged = bool(snap.get("engaged"))
+    return gear == "P" and v_mph < 0.5 and not engaged
+
   def update_snapshot(self, patch: dict[str, Any], scene_patch: dict[str, Any] | None = None) -> None:
     with self._lock:
       self._snapshot.update(patch)
+      if "gear" in patch:
+        self._last_carstate_ts = time.monotonic()
       snap_copy = dict(self._snapshot)
       if scene_patch is not None:
         self._scene.update(scene_patch)
@@ -3336,6 +3654,8 @@ def make_handler(state: CompanionState):
         self._send_json(state.trip.summary())
       elif path == "/api/nav":
         self._send_json(state.get_nav_dest())
+      elif path == "/api/update":
+        self._send_json(state.updater.status())
       elif path == "/api/shortcut":
         live_now = state.get_live(_touch=False)
         tr = live_now.get("trip") or {}
@@ -3407,7 +3727,7 @@ def make_handler(state: CompanionState):
       if path != "/api/webrtc/stop" and self._is_cross_site_request():
         self._send_json({"error": "cross-site request blocked"}, 403)
         return
-      if path in ("/api/signs", "/api/toggles", "/api/nav/destination", "/api/nav/maneuver", "/api/webrtc/start"):
+      if path in ("/api/signs", "/api/toggles", "/api/nav/destination", "/api/nav/maneuver", "/api/webrtc/start", "/api/update"):
         ctype = (self.headers.get("Content-Type") or "").lower()
         if not ctype.startswith("application/json"):
           self._send_json({"error": "application/json required"}, 415)
@@ -3497,6 +3817,14 @@ def make_handler(state: CompanionState):
       elif path == "/api/webrtc/stop":
         state.stop_webrtc()
         self._send_json({"ok": True})
+      elif path == "/api/update":
+        if not state.updater.is_parked():
+          st = state.updater.status()
+          st["error"] = "Shift to PARK first"
+          self._send_json(st, 409)
+          return
+        st = state.updater.start_async_update(manual=True)
+        self._send_json({"started": True, **st}, 202)
       else:
         self._send_json({"error": "not found"}, 404)
 
@@ -3931,6 +4259,8 @@ def main() -> None:
       pass
     state = CompanionState(stop_event=stop_event)
     poller = _telemetry_poller
+    if (Path("/data/openpilot") / ".git").exists():
+      state.updater.start_background_loop(stop_event)
 
   t = threading.Thread(target=poller, args=(state, stop_event), name="pacifica-companion-sm", daemon=True)
   t.start()

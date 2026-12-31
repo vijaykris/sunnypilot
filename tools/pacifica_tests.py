@@ -2136,6 +2136,161 @@ def test_standstill_auto_resume():
   assert "self.standstill_auto_resume.update(" in ctrl_src
 
 
+def test_software_updater():
+  import json
+  import subprocess
+  import tempfile
+  import threading
+  import urllib.error
+  import urllib.request
+
+  comp = _load_module(
+    "openpilot.sunnypilot.selfdrive.controls.lib.pacifica_companion",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py",
+  )
+
+  OLD_SHA = "1" * 40
+  NEW_SHA = "2" * 40
+
+  def mk_res(rc=0, out="", err=""):
+    return subprocess.CompletedProcess([], rc, out, err)
+
+  with tempfile.TemporaryDirectory() as td:
+    repo = Path(td)
+    (repo / "prebuilt").write_text("ok")
+    (repo / "a.py").write_text("x = 1\n")
+
+    # 1. Refuses update when NOT parked (zero git/reboot calls)
+    calls_1 = []
+    reboots_1 = []
+    u1 = comp.SoftwareUpdateManager(
+      repo_dir=repo, is_parked_fn=lambda: False,
+      run_cmd=lambda cmd, timeout=15: (calls_1.append(cmd), mk_res())[1],
+      reboot_fn=lambda: reboots_1.append(1),
+    )
+    st1 = u1.check_and_update(manual=True)
+    assert st1["error"] == "Shift to PARK first" and not calls_1 and not reboots_1
+
+    # 2. Up-to-date skips fetch/merge/reboot
+    calls_2 = []
+    reboots_2 = []
+    def run_uptodate(cmd, timeout=15):
+      calls_2.append(cmd)
+      if "rev-parse" in cmd: return mk_res(0, OLD_SHA + "\n")
+      if "ls-remote" in cmd: return mk_res(0, f"{OLD_SHA}\trefs/heads/pacifica-mici\n")
+      return mk_res(0, "")
+    u2 = comp.SoftwareUpdateManager(
+      repo_dir=repo, is_parked_fn=lambda: True, run_cmd=run_uptodate, reboot_fn=lambda: reboots_2.append(1),
+    )
+    st2 = u2.check_and_update(manual=True)
+    assert st2["state"] == "up_to_date" and not reboots_2
+    assert not any("fetch" in c or "merge" in c for c in calls_2)
+
+    # 3. New commit while parked -> fetch -> merge -> prebuilt + py_compile -> reboot
+    calls_3 = []
+    reboots_3 = []
+    def run_new(cmd, timeout=15):
+      calls_3.append(cmd)
+      if "rev-parse" in cmd: return mk_res(0, OLD_SHA + "\n")
+      if "ls-remote" in cmd: return mk_res(0, f"{NEW_SHA}\trefs/heads/pacifica-mici\n")
+      if "diff" in cmd: return mk_res(0, "a.py\n")
+      return mk_res(0, "")
+    u3 = comp.SoftwareUpdateManager(
+      repo_dir=repo, is_parked_fn=lambda: True, run_cmd=run_new, reboot_fn=lambda: reboots_3.append(1),
+    )
+    st3 = u3.check_and_update(manual=True)
+    assert st3["state"] == "rebooting" and st3["commit"] == NEW_SHA[:7] and len(reboots_3) == 1
+    assert any("fetch" in c for c in calls_3) and any("merge" in c for c in calls_3) and any("py_compile" in c for c in calls_3)
+
+    # 4. Failed py_compile -> rollback with git reset --hard old_sha, NO reboot
+    calls_4 = []
+    reboots_4 = []
+    def run_bad_compile(cmd, timeout=15):
+      calls_4.append(cmd)
+      if "rev-parse" in cmd: return mk_res(0, OLD_SHA + "\n")
+      if "ls-remote" in cmd: return mk_res(0, f"{NEW_SHA}\trefs/heads/pacifica-mici\n")
+      if "diff" in cmd: return mk_res(0, "a.py\n")
+      if "py_compile" in cmd: return mk_res(1, "", "SyntaxError")
+      return mk_res(0, "")
+    u4 = comp.SoftwareUpdateManager(
+      repo_dir=repo, is_parked_fn=lambda: True, run_cmd=run_bad_compile, reboot_fn=lambda: reboots_4.append(1),
+    )
+    st4 = u4.check_and_update(manual=True)
+    assert st4["state"] == "error" and "rolled back" in st4["message"] and not reboots_4
+    assert any("reset" in c and "--hard" in c and OLD_SHA in c for c in calls_4)
+
+    # 4b. Missing prebuilt -> rollback, NO reboot
+    repo_nopb = Path(td) / "nopb"
+    repo_nopb.mkdir()
+    calls_4b = []
+    reboots_4b = []
+    def run_nopb(cmd, timeout=15):
+      calls_4b.append(cmd)
+      if "rev-parse" in cmd: return mk_res(0, OLD_SHA + "\n")
+      if "ls-remote" in cmd: return mk_res(0, f"{NEW_SHA}\trefs/heads/pacifica-mici\n")
+      return mk_res(0, "")
+    u4b = comp.SoftwareUpdateManager(
+      repo_dir=repo_nopb, is_parked_fn=lambda: True, run_cmd=run_nopb, reboot_fn=lambda: reboots_4b.append(1),
+    )
+    st4b = u4b.check_and_update(manual=True)
+    assert st4b["state"] == "error" and "prebuilt missing" in st4b["message"] and not reboots_4b
+    assert any("reset" in c and OLD_SHA in c for c in calls_4b)
+
+    # 5. Shift out of PARK mid-fetch -> completes merge, sets pending_reboot, NO reboot
+    parked_flag = [True]
+    reboots_5 = []
+    def run_shift_drive(cmd, timeout=15):
+      if "rev-parse" in cmd: return mk_res(0, OLD_SHA + "\n")
+      if "ls-remote" in cmd: return mk_res(0, f"{NEW_SHA}\trefs/heads/pacifica-mici\n")
+      if "fetch" in cmd:
+        parked_flag[0] = False
+        return mk_res(0, "")
+      if "diff" in cmd: return mk_res(0, "a.py\n")
+      return mk_res(0, "")
+    u5 = comp.SoftwareUpdateManager(
+      repo_dir=repo, is_parked_fn=lambda: parked_flag[0], run_cmd=run_shift_drive, reboot_fn=lambda: reboots_5.append(1),
+    )
+    st5 = u5.check_and_update(manual=True)
+    assert st5["state"] == "pending_reboot" and st5["commit"] == NEW_SHA[:7] and not reboots_5
+
+    # 6. HTTP guard tests: 409 when not parked, 403 on cross-site Origin, 415 on non-JSON
+    stop_ev = threading.Event()
+    state = comp.CompanionState(
+      sign_map_path=repo / "signs.json",
+      ev_ramp_path=repo / "ev_ramp",
+      hybrid_hud_path=repo / "hud",
+      updater=u1,
+      stop_event=stop_ev,
+    )
+    srv = comp.CompanionHTTPServer(("127.0.0.1", 0), comp.make_handler(state))
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+      got_get = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/update").read().decode("utf-8"))
+      assert got_get["parked"] is False
+
+      def post(headers, data=b"{}"):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/update", method="POST", headers=headers, data=data)
+        try:
+          with urllib.request.urlopen(req) as resp:
+            return resp.status
+        except urllib.error.HTTPError as e:
+          return e.code
+
+      assert post({"Content-Type": "application/json"}) == 409
+      assert post({"Content-Type": "application/json", "Origin": "https://evil.example"}) == 403
+      assert post({"Content-Type": "text/plain"}, b"x=1") == 415
+    finally:
+      stop_ev.set()
+      srv.shutdown()
+      srv.server_close()
+
+  # Verify UI button & endpoint wiring
+  comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")
+  assert "triggerSwUpdate()" in comp_src and "/api/update" in comp_src and "start_background_loop" in comp_src
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -2150,6 +2305,7 @@ def main():
     test_pacifica_acc_assist,
     lambda _env: test_standstill_auto_resume(),
     lambda _env: test_pacifica_companion_and_personal_signs(),
+    lambda _env: test_software_updater(),
     lambda _env: test_ondevice_chassis_health_fft(),
   ]
   for fn in tests:
