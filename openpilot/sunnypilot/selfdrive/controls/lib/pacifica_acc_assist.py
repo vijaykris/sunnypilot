@@ -254,6 +254,7 @@ class PacificaAccAssist:
     climb_mps: float = 0.0,
     hv_power_kw: float | None = None,
     engine_rpm: int = 0,
+    ev_soc_pct: int | None = None,
     lead_vlead: float = 0.0,
     lead_vrel: float = 0.0,
     lead_yrel: float = 0.0,
@@ -412,7 +413,12 @@ class PacificaAccAssist:
     self._ev_pulldown_cd_s = max(0.0, self._ev_pulldown_cd_s - self.dt)
 
     ev_cap: int | None = None
-    if self.ev_ramp_mode == EV_RAMP_MODE_ON and self._enabled_s >= ENGAGE_SETTLE_S and v_target_mph > EV_RAMP_FLOOR_MPH:
+    ev_ramp_allowed = (
+      self.ev_ramp_mode == EV_RAMP_MODE_ON
+      and (ev_soc_pct is None or ev_soc_pct > 2)
+      and engine_rpm < 400
+    )
+    if ev_ramp_allowed and self._enabled_s >= ENGAGE_SETTLE_S and v_target_mph > EV_RAMP_FLOOR_MPH:
       # Speed-aware base lead: +12 mph below 30 mph, linearly tapering to +5 mph by 45+ mph
       t_spd = min(1.0, max(0.0, (v_ego_mph - 30.0) / 15.0))
       base_lead = EV_RAMP_LOW_SPEED_LEAD_MPH - t_spd * (EV_RAMP_LOW_SPEED_LEAD_MPH - EV_RAMP_HIGH_SPEED_LEAD_MPH)

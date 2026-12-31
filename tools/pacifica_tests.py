@@ -1137,6 +1137,21 @@ def test_pacifica_acc_assist(env):
     for _ in range(30):
       assert a_off.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55)).cluster_speed_cap_mph is None
 
+    # Auto-sleep EV Ramp at 0% EV SOC (hybrid road-trip mode) or when V6 is already running (>= 400 RPM)
+    mod.write_ev_ramp_mode(mod.EV_RAMP_MODE_ON, path=mp)
+    a_soc = mod.PacificaAccAssist(dt=0.01, mode_path=mp)
+    for _ in range(30):
+      r_zero = a_soc.update_step(**base_kw(v_ego=30.0 * MPH_TO_MS, v_target_mph=65, v_cluster_mph=65, ev_soc_pct=0, engine_rpm=0))
+    assert r_zero.cluster_speed_cap_mph is None and r_zero.popup_target_mph is None, f"Expected auto-sleep at 0% SOC, got {r_zero}"
+    r_ev = a_soc.update_step(**base_kw(v_ego=30.0 * MPH_TO_MS, v_target_mph=65, v_cluster_mph=65, ev_soc_pct=50, engine_rpm=0))
+    assert r_ev.cluster_speed_cap_mph is not None and r_ev.reason == "ev_ramp", f"Expected EV Ramp at 50% SOC, got {r_ev}"
+    r_v6 = a_soc.update_step(**base_kw(v_ego=30.0 * MPH_TO_MS, v_target_mph=65, v_cluster_mph=65, ev_soc_pct=50, engine_rpm=1800))
+    assert r_v6.cluster_speed_cap_mph is None and r_v6.popup_target_mph is None, f"Expected auto-sleep with V6 running, got {r_v6}"
+
+    # Verify noisy EV Ramp permanent banner is removed from selfdrived.py
+    sd_txt = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text()
+    assert "pacificaEvRamp/permanent" not in sd_txt, "Noisy EV Ramp permanent banner should be removed"
+
   # 2. Lead-Vanished Anti-Surge: follow slow 30 mph lead (target 50) -> lead vanishes with slow road ahead
   a2 = mod.PacificaAccAssist(dt=0.01)
   vx_hold, px_hold = mk_model(30.0 * MPH_TO_MS, 30.0 * MPH_TO_MS, 28.0 * MPH_TO_MS, 25.0 * MPH_TO_MS, 100.0)
@@ -1314,8 +1329,8 @@ def test_pacifica_acc_assist(env):
   sw_src = (REPO_ROOT / "openpilot/selfdrive/ui/mici/layouts/settings/software.py").read_text()
   assert "self.pacifica_acc_assist = PacificaAccAssist()" in sd_src
   assert "speed_cap_mph=speed_cap_mph" in sd_src
-  assert "pacificaEvRamp/permanent" in sd_src
-  assert "Priority as AlertPriority" in sd_src and "AlertPriority.LOW" in sd_src
+  assert "pacificaEvRamp/permanent" not in sd_src
+  assert "Priority as AlertPriority" in sd_src
   assert "0 < CS.vCruise < 250" in sd_src
   assert "speed_cap_mph: int | None = None" in icbm_src
   assert 'BigMultiToggle' in drv_src and '"ev ramp mode"' in drv_src and '"hybrid hud"' in drv_src
@@ -1520,6 +1535,8 @@ def test_pacifica_companion_and_personal_signs():
     mici_hud = (REPO_ROOT / "openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py").read_text(encoding="utf-8")
     assert mici_hud.isascii(), "mici hud_renderer.py must remain pure ASCII"
     assert "_draw_speed_limit_sign" in mici_hud and "SL_SIGN_WIDTH" in mici_hud
+    assert mici_hud.isascii(), "mici hud_renderer.py must remain pure ASCII"
+    assert "not has_val and (ui_state.speed_limit_mode is None or ui_state.speed_limit_mode == SpeedLimitMode.off)" in mici_hud
 
     try:
       st_e.start_webrtc("v=0", "road")

@@ -157,7 +157,8 @@ class HudRendererSP(HudRenderer):
   def _draw_speed_limit_sign(self, rect: rl.Rectangle) -> None:
     if not self._can_draw_top_icons:
       return
-    if ui_state.speed_limit_mode is None or ui_state.speed_limit_mode == SpeedLimitMode.off:
+    has_val = self._sl_mph > 0
+    if not has_val and (ui_state.speed_limit_mode is None or ui_state.speed_limit_mode == SpeedLimitMode.off):
       return
     if rect.width < 220:
       return
@@ -173,7 +174,6 @@ class HudRendererSP(HudRenderer):
         return
       sign_x = alt_x
 
-    has_val = self._sl_mph > 0
     bg_color = rl.Color(250, 250, 252, 238) if has_val else rl.Color(250, 250, 252, 150)
     if self._sl_is_personal:
       border_color = rl.Color(37, 99, 235, 255)

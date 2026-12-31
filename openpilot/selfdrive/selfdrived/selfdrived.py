@@ -665,6 +665,7 @@ class SelfdriveD:
         climb_mps=climb_mps,
         hv_power_kw=hv_kw,
         engine_rpm=self._can_engine_rpm,
+        ev_soc_pct=self._can_ev_soc_pct if (hv_kw is not None and self._can_ev_soc_pct is not None) else None,
         lead_vlead=float(lead.vLead) if lead is not None else 0.0,
         lead_vrel=float(lead.vRel) if lead is not None else 0.0,
         lead_yrel=float(lead.yRel) if lead is not None else 0.0,
@@ -757,27 +758,6 @@ class SelfdriveD:
 
     alerts = self.events.create_alerts(self.state_machine.current_alert_types, callback_args)
     alerts_sp = self.events_sp.create_alerts(self.state_machine.current_alert_types, callback_args)
-    if self._ev_ramp_popup_target_mph is not None:
-      kw = int(round(self._ev_ramp_power_kw))
-      if self._can_engine_rpm >= 400:
-        ev_sub = "EV Ramp V6"
-      elif kw > 0:
-        ev_sub = f"EV Ramp {kw} kW"
-      else:
-        ev_sub = "EV Ramp"
-      ev_alert = Alert(
-        f"Target: {self._ev_ramp_popup_target_mph} mph",
-        ev_sub,
-        AlertStatus.normal,
-        AlertSize.small,
-        AlertPriority.LOW,
-        VisualAlert.none,
-        AudibleAlert.none,
-        1.5,
-      )
-      ev_alert.alert_type = "pacificaEvRamp/permanent"
-      ev_alert.event_type = ET.PERMANENT
-      alerts_sp.append(ev_alert)
 
     self.AM.add_many(self.sm.frame, alerts + alerts_sp)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
