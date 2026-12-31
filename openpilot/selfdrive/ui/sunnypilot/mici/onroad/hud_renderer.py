@@ -28,9 +28,9 @@ HYBRID_PILL_FONT_SIZE = 22
 HYBRID_PILL_TOP_Y = 10
 HYBRID_PILL_STALE_S = 1.5
 
-SL_SIGN_WIDTH = 50.0
-SL_SIGN_HEIGHT = 56.0
-SL_SIGN_NUM_SIZE = 38
+SL_SIGN_WIDTH = 60.0
+SL_SIGN_HEIGHT = 66.0
+SL_SIGN_NUM_SIZE = 44
 SL_CHANGE_FLASH_S = 4.0
 
 
@@ -165,21 +165,10 @@ class HudRendererSP(HudRenderer):
       )
 
   def _draw_speed_limit_sign(self, rect: rl.Rectangle) -> None:
-    if not self._can_draw_top_icons:
-      return
-    if rect.width < 220:
-      return
-
-    sign_w = SL_SIGN_WIDTH
+    sign_w = min(SL_SIGN_WIDTH, max(44.0, rect.width - 12.0))
     sign_h = SL_SIGN_HEIGHT
-    sign_y = rect.y + HYBRID_PILL_TOP_Y
-    sign_x = rect.x + rect.width - 46.0 - sign_w
-
-    if self._hybrid_pill_right_x > 0.0 and sign_x < self._hybrid_pill_right_x + 6.0:
-      alt_x = rect.x + rect.width - 10.0 - sign_w
-      if alt_x < self._hybrid_pill_right_x + 4.0:
-        return
-      sign_x = alt_x
+    sign_x = rect.x + (rect.width - sign_w) / 2.0
+    sign_y = rect.y + (rect.height - sign_h) / 2.0
 
     has_val = self._sl_mph > 0
     elapsed = rl.get_time() - self._sl_change_t
@@ -187,7 +176,7 @@ class HudRendererSP(HudRenderer):
     pulse = 0.5 + 0.5 * math.sin(elapsed * 8.0) if is_changed else 0.0
 
     if is_changed:
-      halo_rect = rl.Rectangle(sign_x - 4.0, sign_y - 4.0, sign_w + 8.0, sign_h + 8.0)
+      halo_rect = rl.Rectangle(sign_x - 3.5, sign_y - 3.5, sign_w + 7.0, sign_h + 7.0)
       rl.draw_rectangle_rounded(halo_rect, 0.25, 6, rl.Color(245, 158, 11, int(90 + 130 * pulse)))
       bg_color = rl.Color(255, 248, 214, 250)
       border_color = rl.Color(245, 158, 11, 255)
@@ -220,7 +209,7 @@ class HudRendererSP(HudRenderer):
       )
 
     num_txt = str(self._sl_mph) if has_val else "--"
-    font_sz = SL_SIGN_NUM_SIZE if has_val else 30
+    font_sz = SL_SIGN_NUM_SIZE if has_val else 34
     num_sz = measure_text_cached(self._font_bold, num_txt, font_sz)
     while font_sz > 22 and num_sz.x > (sign_w - 6.0):
       font_sz -= 2
@@ -229,8 +218,14 @@ class HudRendererSP(HudRenderer):
     num_y = sign_y + (sign_h - num_sz.y) / 2.0 + (2.0 if self._sl_is_personal else 0.5)
     rl.draw_text_ex(self._font_bold, num_txt, rl.Vector2(num_x, num_y), font_sz, 0, num_color)
 
+  def render_left_center(self, rect: rl.Rectangle, should_draw: bool) -> bool:
+    if ui_state.has_longitudinal_control:
+      return False
+    if should_draw and ui_state.started:
+      self._draw_speed_limit_sign(rect)
+    return True
+
   def _render(self, rect: rl.Rectangle) -> None:
     super()._render(rect)
     self.blind_spot_indicators.render(rect)
     self._draw_hybrid_hud_pill(rect)
-    self._draw_speed_limit_sign(rect)

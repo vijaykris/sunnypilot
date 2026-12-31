@@ -1537,7 +1537,12 @@ def test_pacifica_companion_and_personal_signs():
     assert "_draw_speed_limit_sign" in mici_hud and "SL_SIGN_WIDTH" in mici_hud
     assert mici_hud.isascii(), "mici hud_renderer.py must remain pure ASCII"
     assert "SpeedLimitMode.off" not in mici_hud, "Speed limit sign should always show (-- placeholder when unknown)"
-    assert "SL_CHANGE_FLASH_S" in mici_hud and "_sl_change_t" in mici_hud and "SL_SIGN_NUM_SIZE = 38" in mici_hud
+    assert "SL_CHANGE_FLASH_S" in mici_hud and "_sl_change_t" in mici_hud and "SL_SIGN_NUM_SIZE = 44" in mici_hud
+    assert "render_left_center" in mici_hud
+    aug_src = (REPO_ROOT / "openpilot/selfdrive/ui/mici/onroad/augmented_road_view.py").read_text(encoding="utf-8")
+    assert "render_left_center" in aug_src
+    tbar_src = (REPO_ROOT / "openpilot/selfdrive/ui/mici/onroad/torque_bar.py").read_text(encoding="utf-8")
+    assert "TORQUE_SHOW_THRESHOLD = 0.95" in tbar_src and "TORQUE_HIDE_THRESHOLD = 0.80" in tbar_src and "_saturated" in tbar_src
 
     try:
       st_e.start_webrtc("v=0", "road")

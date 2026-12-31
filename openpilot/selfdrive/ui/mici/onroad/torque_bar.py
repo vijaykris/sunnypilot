@@ -146,6 +146,8 @@ def arc_bar_pts(r_mid: float, thickness: float,
 
 
 DEFAULT_MAX_LAT_ACCEL = 3.0  # m/s^2
+TORQUE_SHOW_THRESHOLD = 0.95
+TORQUE_HIDE_THRESHOLD = 0.80
 
 
 class TorqueBar(Widget):
@@ -157,6 +159,7 @@ class TorqueBar(Widget):
     self._torque_line_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._status = StatusFade(0.1)
     self._hidden = False
+    self._saturated: bool = False
 
   def set_hidden(self, hidden: bool):
     self._hidden = hidden
@@ -183,7 +186,13 @@ class TorqueBar(Widget):
       torque = (lateral_acceleration + accel_diff) / max_lateral_acceleration if car_control.latActive else 0.0
     else:
       torque = -ui_state.sm['carOutput'].actuatorsOutput.torque
-    self._torque_filter.update(float(np.clip(np.nan_to_num(torque), -1, 1)))
+    clipped = float(np.clip(np.nan_to_num(torque), -1, 1))
+    abs_raw = abs(clipped)
+    if abs_raw >= TORQUE_SHOW_THRESHOLD:
+      self._saturated = True
+    elif abs_raw < TORQUE_HIDE_THRESHOLD:
+      self._saturated = False
+    self._torque_filter.update(clipped)
 
   def _render(self, rect: rl.Rectangle) -> None:
     # adjust y pos with torque
@@ -192,8 +201,11 @@ class TorqueBar(Widget):
 
     # animate alpha and angle span
     # sunnypilot: MADS lateral-only shows like engaged, longitudinal-only hides the bar like disengaged
-    line_alpha = self._torque_line_alpha_filter.update(not self._hidden) * \
+    show_bar = (not self._hidden) and (self._always or self._saturated)
+    line_alpha = self._torque_line_alpha_filter.update(show_bar) * \
                  (1 - self._status.weight(UIStatus.DISENGAGED) - self._status.weight(UIStatus.LONG_ONLY))
+    if line_alpha < 1e-3:
+      return
     engaged = self._status.weight(UIStatus.ENGAGED) + self._status.weight(UIStatus.LAT_ONLY)
 
     # dimmer while not engaged
