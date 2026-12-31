@@ -2236,6 +2236,43 @@ def test_software_updater():
     assert st4b["state"] == "error" and "prebuilt missing" in st4b["message"] and not reboots_4b
     assert any("reset" in c and OLD_SHA in c for c in calls_4b)
 
+    # 4c. Compiled/build file changed -> rollback with git reset --hard old_sha, NO reboot
+    calls_4c = []
+    reboots_4c = []
+    def run_compiled_diff(cmd, timeout=15):
+      calls_4c.append(cmd)
+      if "rev-parse" in cmd: return mk_res(0, OLD_SHA + "\n")
+      if "ls-remote" in cmd: return mk_res(0, f"{NEW_SHA}\trefs/heads/pacifica-mici\n")
+      if "diff" in cmd: return mk_res(0, "openpilot/selfdrive/car/chrysler.h\n")
+      return mk_res(0, "")
+    u4c = comp.SoftwareUpdateManager(
+      repo_dir=repo, is_parked_fn=lambda: True, run_cmd=run_compiled_diff, reboot_fn=lambda: reboots_4c.append(1),
+    )
+    st4c = u4c.check_and_update(manual=True)
+    assert st4c["state"] == "error" and not reboots_4c
+    assert any("reset" in c and "--hard" in c and OLD_SHA in c for c in calls_4c)
+
+    assert comp.SoftwareUpdateManager().park_hold_s == 45.0
+    orig_params_mod = sys.modules.get("openpilot.common.params")
+    class _OnroadParams:
+      def get_bool(self, k): return k == "IsOnroad"
+      def get(self, k, return_default=False): return None
+      def put_bool(self, k, v): pass
+    sys.modules["openpilot.common.params"] = types.SimpleNamespace(Params=_OnroadParams)
+    try:
+      st_park = comp.CompanionState(
+        sign_map_path=repo / "signs_p.json",
+        ev_ramp_path=repo / "ev_ramp_p",
+        hybrid_hud_path=repo / "hud_p",
+      )
+      st_park.update_snapshot({"gear": "P", "v_ego_mph": 0.0, "engaged": False})
+      assert st_park.is_safely_parked() is True
+      st_park.update_snapshot({"gear": "P", "v_ego_mph": 0.0, "engaged": True})
+      assert st_park.is_safely_parked() is False
+    finally:
+      if orig_params_mod is not None:
+        sys.modules["openpilot.common.params"] = orig_params_mod
+
     # 5. Shift out of PARK mid-fetch -> completes merge, sets pending_reboot, NO reboot
     parked_flag = [True]
     reboots_5 = []

@@ -2959,6 +2959,10 @@ def _default_reboot_fn() -> None:
   def _delayed_reboot() -> None:
     time.sleep(1.0)
     try:
+      os.sync()
+    except Exception:
+      pass
+    try:
       subprocess.Popen(["sudo", "reboot"])
     except Exception:
       pass
@@ -2984,7 +2988,7 @@ class SoftwareUpdateManager:
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     reboot_fn: Callable[[], None] | None = None,
     poll_interval_s: float = 120.0,
-    park_hold_s: float = 15.0,
+    park_hold_s: float = 45.0,
     python_bin: str = "/usr/local/venv/bin/python",
   ) -> None:
     self.repo_dir = Path(repo_dir)
@@ -3047,6 +3051,17 @@ class SoftwareUpdateManager:
         self._set_status(error="Shift to PARK first")
         return self.status()
 
+      try:
+        from openpilot.common.params import Params
+        ust = Params().get("UpdaterState")
+        if isinstance(ust, (bytes, str)):
+          ust_s = ust.decode("utf-8", errors="ignore").strip().lower() if isinstance(ust, bytes) else ust.strip().lower()
+          if ust_s and ust_s != "idle":
+            self._set_status(state="idle", message="System updater busy")
+            return self.status()
+      except Exception:
+        pass
+
       self._set_status(state="checking", error="", message="Checking GitHub...")
       rev = self._run_cmd(["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], timeout=10)
       if rev.returncode != 0:
@@ -3084,7 +3099,7 @@ class SoftwareUpdateManager:
         last_check_ts=now_ts,
       )
       fetch = self._run_cmd(
-        ["git", "-C", str(self.repo_dir), "fetch", self.remote, self.branch],
+        ["git", "-C", str(self.repo_dir), "fetch", self.remote, f"{self.branch}:refs/remotes/{self.remote}/{self.branch}"],
         timeout=45,
       )
       if fetch.returncode != 0:
@@ -3107,13 +3122,22 @@ class SoftwareUpdateManager:
         return self.status()
 
       diff = self._run_cmd(
-        ["git", "-C", str(self.repo_dir), "diff", "--name-only", f"{old_sha}..HEAD", "--", "*.py"],
+        ["git", "-C", str(self.repo_dir), "diff", "--name-only", f"{old_sha}..HEAD"],
         timeout=15,
       )
       if diff.returncode == 0:
+        _COMPILED_EXTS = (".cc", ".cpp", ".c", ".h", ".hpp", ".capnp")
+        _BUILD_NAMES = ("SConscript", "SConstruct")
         changed_py = []
         for line in (diff.stdout or "").splitlines():
           rel = line.strip()
+          if not rel:
+            continue
+          if rel.endswith(_COMPILED_EXTS) or Path(rel).name in _BUILD_NAMES:
+            self._rollback(old_sha)
+            merged = False
+            self._set_status(state="error", error="compiled file changed", message="Non-Python change - rolled back")
+            return self.status()
           if rel.endswith(".py"):
             fp = self.repo_dir / rel
             if fp.is_file():
@@ -3126,6 +3150,20 @@ class SoftwareUpdateManager:
             merged = False
             self._set_status(state="error", error="compile check failed", message="Compile check failed - rolled back")
             return self.status()
+
+      try:
+        (self.repo_dir / ".overlay_init").unlink(missing_ok=True)
+      except Exception:
+        pass
+      try:
+        from openpilot.common.params import Params
+        Params().put_bool("UpdateAvailable", False)
+      except Exception:
+        pass
+      try:
+        os.sync()
+      except Exception:
+        pass
 
       if self.is_parked():
         self._set_status(
@@ -3492,7 +3530,7 @@ class CompanionState:
     with self._lock:
       cs_ts = self._last_carstate_ts
       snap = dict(self._snapshot)
-    if cs_ts <= 0.0 or (time.monotonic() - cs_ts) > 3.0:
+    if cs_ts <= 0.0 or (time.monotonic() - cs_ts) > 6.0:
       return False
     gear = str(snap.get("gear") or "").upper()
     v_mph = float(snap.get("v_ego_mph") or 0.0)
@@ -3904,11 +3942,13 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
       try:
         sm.update(0)
         idle_patch: dict[str, Any] = {}
-        if sm.recv_frame["carState"] > 0:
+        if sm.updated["carState"]:
           cs = sm["carState"]
           idle_patch["v_ego_mph"] = round(float(cs.vEgo) * CV.MS_TO_MPH, 1)
           idle_patch["v_cruise_mph"] = round(float(cs.vCruise) * CV.KPH_TO_MPH) if 0 < cs.vCruise < 250 else 0
           idle_patch["gear"] = _gear_label(cs.gearShifter)
+        if sm.updated["selfdriveState"]:
+          idle_patch["engaged"] = bool(sm["selfdriveState"].enabled)
         if sm.recv_frame["longitudinalPlanSP"] > 0:
           res = sm["longitudinalPlanSP"].speedLimit.resolver
           rv = bool(res.speedLimitValid or res.speedLimitLastValid)
@@ -3944,7 +3984,7 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
     scene_patch: dict[str, Any] = {}
     v_ego_ms = 0.0
     try:
-      if sm.updated["carState"] or sm.recv_frame["carState"] > 0:
+      if sm.updated["carState"]:
         cs = sm["carState"]
         v_ego_ms = float(cs.vEgo)
         patch["v_ego_mph"] = round(v_ego_ms * CV.MS_TO_MPH, 1)
