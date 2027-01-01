@@ -2911,7 +2911,10 @@ def test_tomtom_route_speed_limits():
   c_mtn = m_map.lookup_upcoming_curve(p_180[0], p_180[1], 0.0, v_55, v_cruise_ms=v_55)
   assert c_mtn is not None, "expected mountain curve slowdown"
   assert 20.0 <= c_mtn[0] * MS_TO_MPH <= 27.0, f"unexpected curve mph: {c_mtn[0] * MS_TO_MPH}"
-  # Mid-curve hysteresis: once slowed right down to target v_curve inside the curve, cap stays latched (zero yo-yo!)
+  # Mid-curve hysteresis: slowing early 45 m BEFORE curve entry AND inside curve stays latched (zero yo-yo!)
+  p_pre_45 = _xy_to_ll(0.0, 355.0)
+  c_pre = m_map.lookup_upcoming_curve(p_pre_45[0], p_pre_45[1], 0.0, c_mtn[0], v_cruise_ms=v_55)
+  assert c_pre is not None and abs(c_pre[0] - c_mtn[0]) < 1.0
   p_in_curve = _xy_to_ll(10.0, 415.0)
   c_mid = m_map.lookup_upcoming_curve(p_in_curve[0], p_in_curve[1], 30.0, c_mtn[0], v_cruise_ms=v_55)
   assert c_mid is not None and abs(c_mid[0] - c_mtn[0]) < 1.0
@@ -3180,6 +3183,20 @@ def test_audit_fixes_regressions(env):
     o_abort = cd_drop.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=62, raw_limit_mph=55.0, target_mph=60)
     assert o_abort.state == "idle" and cd_drop.suppressed_target_mph is None
 
+    # 2e. Unsynced vCruise with physical dash at target suppresses target (never loops back to 3-2-1!)
+    cd_unsync = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd_unsync.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
+    now[0] += 0.6
+    assert cd_unsync.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=70, raw_limit_mph=55.0, target_mph=60).state == "counting"
+    now[0] += 3.1
+    assert cd_unsync.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=70, raw_limit_mph=55.0, target_mph=60).state == "applying"
+    now[0] += 1.2
+    assert cd_unsync.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=60, raw_limit_mph=55.0, target_mph=60).state == "applying"
+    now[0] += 0.6
+    o_uns = cd_unsync.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=60, raw_limit_mph=55.0, target_mph=60)
+    assert o_uns.state == "idle" and cd_unsync.suppressed_target_mph == 60
+    assert lp_src.count("SpeedLimitResolver()") == 1
+
     # True stall during applying exits cleanly & suppresses same target without double countdown or quiet-mode strike
     cd3 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
     cd3.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
@@ -3439,6 +3456,42 @@ def test_pacifica_auto_distance():
   assert "sendButton != SendButtonState.none" in ad_block and "icbm_active" in ad_block
   assert "self.last_button_frame =" not in ad_block
   assert "_last_tx_btn_counter" in cc_src and "_ad_pulse_active" in cc_src
+  # Auto-Distance updates _last_tx_btn_counter BEFORE checking btn_offset is not None; resume respects it too
+  assert ad_block.index("self._last_tx_btn_counter = CS.button_counter") < ad_block.index("if btn_offset is not None:")
+  assert "CC.cruiseControl.resume and CS.button_counter != self._last_tx_btn_counter" in cc_src
+  # BLE ANCS fragmented packet waits for all 4 requested attributes
+  ancs_mod = _load_module(
+    "pacifica_ancs_r2_test",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_ancs_bridge.py",
+  )
+  partial_pkt = struct.pack("<BI", 0, 99) + struct.pack("<BH", 0, 14) + b"com.apple.Maps" + struct.pack("<BH", 1, 4) + b"Turn"
+  assert ancs_mod.parse_ancs_data_source_packet(partial_pkt) is None
+  full_pkt = partial_pkt + struct.pack("<BH", 2, 5) + b"0.2mi" + struct.pack("<BH", 3, 7) + b"Main St"
+  parsed_ancs = ancs_mod.parse_ancs_data_source_packet(full_pkt)
+  assert parsed_ancs is not None and parsed_ancs["message"] == "Main St"
+  # Queue Pre-Slow releases cleanly when traffic pulls away (no 20 mph ratchet trap)
+  acc_mod = _load_module(
+    "pacifica_acc_r2_test",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_acc_assist.py",
+  )
+  acc_q = acc_mod.PacificaAccAssist(dt=0.01, poll_disk=False)
+  acc_q.ev_ramp_mode = "off"
+  for _ in range(45):
+    o_q = acc_q.update_step(
+      enabled=True, is_metric=False, v_ego=45.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=45,
+      gas_pressed=False, brake_pressed=False, standstill=False, left_blinker=False, right_blinker=False,
+      steer_angle_deg=0.0, lead_present=True, lead_drel=60.0, model_v_x=None, model_x=None,
+      lead_vlead=0.0, lead_vrel=-20.0, lead_yrel=0.1, lead_prob=0.95,
+    )
+  assert o_q.reason == "queue_slow" and o_q.cluster_speed_cap_mph is not None
+  # Lead accelerates smoothly to 25 mph (11.2 m/s), closing stopped (lead_vrel = 0.0) -> releases immediately!
+  o_rel = acc_q.update_step(
+    enabled=True, is_metric=False, v_ego=20.0 * MPH_TO_MS, v_target_mph=45, v_cluster_mph=20,
+    gas_pressed=False, brake_pressed=False, standstill=False, left_blinker=False, right_blinker=False,
+    steer_angle_deg=0.0, lead_present=True, lead_drel=35.0, model_v_x=None, model_x=None,
+    lead_vlead=11.2, lead_vrel=0.0, lead_yrel=0.1, lead_prob=0.95,
+  )
+  assert o_rel.reason != "queue_slow" and o_rel.cluster_speed_cap_mph is None
   icbm_src = (REPO_ROOT / "opendbc_repo/opendbc/sunnypilot/car/chrysler/icbm.py").read_text(encoding="utf-8")
   assert "_icbm_last_btn_counter" in icbm_src and "self.last_button_frame = last_button_frame" not in icbm_src
   # Zero synchronous /data reads on 100 Hz loops

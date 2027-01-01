@@ -57,14 +57,19 @@ def build_get_notification_attrs_cmd(uid: int) -> bytes:
   )
 
 
+_REQUIRED_ANCS_ATTRS = frozenset({ATTR_APP_IDENTIFIER, ATTR_TITLE, ATTR_MESSAGE})
+
+
 def parse_ancs_data_source_packet(buf: bytes) -> dict[str, Any] | None:
-  """Decode an ANCS GetNotificationAttributes response packet into a clean dict."""
+  """Decode an ANCS GetNotificationAttributes response once the trailing message attr arrives."""
   if len(buf) < 5 or buf[0] != CMD_GET_NOTIFICATION_ATTRIBUTES:
     return None
   uid = struct.unpack_from("<I", buf, 1)[0]
   idx = 5
   attrs: dict[int, str] = {}
-  while idx + 3 <= len(buf):
+  while idx < len(buf):
+    if idx + 3 > len(buf):
+      return None
     attr_id = buf[idx]
     length = struct.unpack_from("<H", buf, idx + 1)[0]
     idx += 3
@@ -73,6 +78,8 @@ def parse_ancs_data_source_packet(buf: bytes) -> dict[str, Any] | None:
     raw_val = buf[idx:idx + length]
     idx += length
     attrs[attr_id] = raw_val.decode("utf-8", errors="replace").strip()
+  if not _REQUIRED_ANCS_ATTRS.issubset(attrs):
+    return None
   return {
     "uid": uid,
     "app_id": attrs.get(ATTR_APP_IDENTIFIER, ""),
@@ -111,7 +118,17 @@ def _post_maneuver(companion_url: str, payload: dict[str, Any]) -> None:
 async def run_bridge(device_addr: str, companion_url: str = "http://127.0.0.1:8088") -> None:
   from bleak import BleakClient  # type: ignore[import-not-found]
 
+  loop = asyncio.get_running_loop()
   pending_buf = bytearray()
+  req_lock = asyncio.Lock()
+  resp_done = asyncio.Event()
+  resp_done.set()
+
+  def _post_bg(payload: dict[str, Any]) -> None:
+    try:
+      _post_maneuver(companion_url, payload)
+    except Exception:
+      pass
 
   async with BleakClient(device_addr) as client:
     def on_data_source(_sender: Any, data: bytearray) -> None:
@@ -120,28 +137,34 @@ async def run_bridge(device_addr: str, companion_url: str = "http://127.0.0.1:80
       if parsed is None:
         if len(pending_buf) > 2048:
           pending_buf.clear()
+          resp_done.set()
         return
       pending_buf.clear()
+      resp_done.set()
       if parsed["app_id"] in ALLOWED_NAV_APPS:
-        try:
-          _post_maneuver(companion_url, {
-            "app_id": parsed["app_id"],
-            "title": parsed["title"],
-            "subtitle": parsed["subtitle"],
-            "message": parsed["message"],
-            "source": "ancs",
-          })
-        except Exception:
-          pass
+        loop.run_in_executor(None, _post_bg, {
+          "app_id": parsed["app_id"],
+          "title": parsed["title"],
+          "subtitle": parsed["subtitle"],
+          "message": parsed["message"],
+          "source": "ancs",
+        })
 
     async def on_notification_source(_sender: Any, data: bytearray) -> None:
       if len(data) < 8:
         return
       event_id, _flags, category_id, _cat_count, uid = struct.unpack_from("<BBBBI", data, 0)
       if event_id in (0, 1) and category_id in NAV_CATEGORIES:
-        pending_buf.clear()
-        cmd = build_get_notification_attrs_cmd(uid)
-        await client.write_gatt_char(ANCS_CONTROL_POINT_UUID, cmd, response=True)
+        async with req_lock:
+          pending_buf.clear()
+          resp_done.clear()
+          cmd = build_get_notification_attrs_cmd(uid)
+          await client.write_gatt_char(ANCS_CONTROL_POINT_UUID, cmd, response=True)
+          try:
+            await asyncio.wait_for(resp_done.wait(), timeout=2.0)
+          except asyncio.TimeoutError:
+            pending_buf.clear()
+            resp_done.set()
 
     await client.start_notify(ANCS_DATA_SOURCE_UUID, on_data_source)
     await client.start_notify(ANCS_NOTIFICATION_SOURCE_UUID, on_notification_source)

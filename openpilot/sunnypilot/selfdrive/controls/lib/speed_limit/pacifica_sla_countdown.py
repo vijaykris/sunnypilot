@@ -323,15 +323,22 @@ class HighwaySpeedCountdown:
       max_s = APPLY_MAX_UP_S if self.applying_target_mph > self.applying_from_mph else APPLY_MAX_DOWN_S
       exact_match = (dash_mph == self.applying_target_mph)
       close_settled = (
-        self._dash_close_since_t >= 0.0
+        self._vcruise_synced
+        and self._dash_close_since_t >= 0.0
         and (now - self._dash_close_since_t) >= 0.5
-        and (self._vcruise_synced or exact_match)
+      )
+      unsynced_settled = (
+        not self._vcruise_synced
+        and exact_match
+        and (now - self.applying_start_t) > SYNC_SLA_MAX_S
+        and self._dash_close_since_t >= 0.0
+        and (now - self._dash_close_since_t) >= 0.5
       )
       reached = (exact_match and self._vcruise_synced) or close_settled
       target_dropped = is_highway and target_mph > 0 and target_mph < self.applying_target_mph
       stalled = (now - self.applying_last_progress_t) >= APPLY_STALL_S
       timed_out = (now - self.applying_start_t) >= max_s
-      done = reached or not is_highway or target_dropped or stalled or timed_out
+      done = reached or unsynced_settled or not is_highway or target_dropped or stalled or timed_out
       canceled = (
         btn_canceled
         or screen_canceled
@@ -342,7 +349,7 @@ class HighwaySpeedCountdown:
         self._record_cancel(now, self.applying_target_mph)
         return CountdownOutput(state="idle", target_v_ms=None, suppress_sla=True)
       if done:
-        if is_highway and not reached and not target_dropped and (stalled or timed_out):
+        if is_highway and not reached and not target_dropped and (stalled or timed_out or unsynced_settled):
           # Suppress same target without adding to cancel_timestamps (no double-countdown loop)
           self.suppressed_target_mph = int(self.applying_target_mph)
         self.state = "idle"

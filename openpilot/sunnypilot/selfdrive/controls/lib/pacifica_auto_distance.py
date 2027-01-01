@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import threading
 import time
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -105,16 +106,27 @@ class PacificaAutoDistance:
   def __init__(self, dt: float = DEFAULT_DT_CTRL, mode_path: Path = AUTO_DISTANCE_MODE_PATH, bg_poll: bool = True) -> None:
     self.dt = float(dt)
     self._mode_path = Path(mode_path)
+    self._stop_event = threading.Event()
     self.mode = read_auto_distance_mode(self._mode_path)
     self.reset()
     if bg_poll:
-      t = threading.Thread(target=self._poll_mode_loop, name="pacifica_auto_distance_mode", daemon=True)
+      ref = weakref.ref(self)
+      stop_ev = self._stop_event
+      mode_p = self._mode_path
+
+      def _poll_loop() -> None:
+        while not stop_ev.wait(1.0):
+          inst = ref()
+          if inst is None:
+            return
+          inst.mode = read_auto_distance_mode(mode_p)
+          del inst
+
+      t = threading.Thread(target=_poll_loop, name="pacifica_auto_distance_mode", daemon=True)
       t.start()
 
-  def _poll_mode_loop(self) -> None:
-    while True:
-      time.sleep(1.0)
-      self.mode = read_auto_distance_mode(self._mode_path)
+  def close(self) -> None:
+    self._stop_event.set()
 
   def refresh_mode(self) -> None:
     self.mode = read_auto_distance_mode(self._mode_path)

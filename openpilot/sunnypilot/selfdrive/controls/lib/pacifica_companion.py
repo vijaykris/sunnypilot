@@ -3659,6 +3659,11 @@ class RoadTripBridge:
   def _load_config(self) -> None:
     try:
       if not self.config_path.is_file():
+        with self._lock:
+          self._hub_url = ""
+          self._token = ""
+          self._proxy = ""
+          self._config_mtime_ns = -1
         return
       mtime_ns = self.config_path.stat().st_mtime_ns
       if mtime_ns == self._config_mtime_ns:

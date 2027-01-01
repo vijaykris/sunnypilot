@@ -10,6 +10,7 @@ Overrides ONLY apply when:
 import json
 import math
 import re
+import time
 from pathlib import Path
 
 from openpilot.common.constants import CV
@@ -18,7 +19,8 @@ MAX_MATCH_DIST_M = 220.0
 MAX_PERSONAL_CROSS_TRACK_M = 22.0
 MAX_PERSONAL_BACK_M = 35.0
 PERSONAL_SIGN_MAP_PATH = Path("/data/pacifica_sign_map.json")
-_PERSONAL_CACHE: dict[str, tuple[float, list[dict]]] = {}
+PERSONAL_STAT_INTERVAL_S = 2.0
+_PERSONAL_CACHE: dict[str, tuple[float, float | None, list[dict]]] = {}
 _ROAD_NOISE_TOKENS = frozenset({
   "rd", "road", "st", "street", "dr", "drive", "blvd", "boulevard",
   "ave", "avenue", "pkwy", "parkway", "ln", "lane", "ct", "court",
@@ -45,20 +47,24 @@ def _extract_digits(name: str) -> set[str]:
 
 def _load_personal_sign_map(path: Path = PERSONAL_SIGN_MAP_PATH) -> list[dict]:
   key = str(path)
+  now = time.monotonic()
+  cached = _PERSONAL_CACHE.get(key)
+  if path == PERSONAL_SIGN_MAP_PATH and cached is not None and (now - cached[0]) < PERSONAL_STAT_INTERVAL_S:
+    return cached[2]
   try:
     mtime = path.stat().st_mtime
   except OSError:
-    _PERSONAL_CACHE.pop(key, None)
+    _PERSONAL_CACHE[key] = (now, None, [])
     return []
-  cached = _PERSONAL_CACHE.get(key)
-  if cached is not None and cached[0] == mtime:
-    return cached[1]
+  if cached is not None and cached[1] == mtime:
+    _PERSONAL_CACHE[key] = (now, mtime, cached[2])
+    return cached[2]
   try:
     data = json.loads(path.read_text(encoding="utf-8"))
     rows = [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
   except Exception:
     rows = []
-  _PERSONAL_CACHE[key] = (mtime, rows)
+  _PERSONAL_CACHE[key] = (now, mtime, rows)
   return rows
 
 

@@ -60,8 +60,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         btn_sent_this_frame = True
         can_sends.append(chryslercan.create_cruise_buttons(self.packer, CS.cruise_btns, CS.button_counter + 1, das_bus, cancel=True))
 
-      # ACC resume from standstill
-      elif CC.cruiseControl.resume:
+      # ACC resume from standstill (respect shared CAN counter guard to avoid duplicate TX)
+      elif CC.cruiseControl.resume and CS.button_counter != self._last_tx_btn_counter:
         self.last_button_frame = self.frame
         self._last_tx_btn_counter = CS.button_counter
         btn_sent_this_frame = True
@@ -137,10 +137,11 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         self._ad_btn_frame = 0
       self._ad_pulse_active = want_ad
       if want_ad and not btn_sent_this_frame and CS.button_counter != self._last_tx_btn_counter:
+        # Record counter unconditionally so the None slot actually consumes a full 20 ms CAN tick
+        self._last_tx_btn_counter = CS.button_counter
         btn_offset = [1, 1, 0, None][self._ad_btn_frame % 4]
         self._ad_btn_frame += 1
         if btn_offset is not None:
-          self._last_tx_btn_counter = CS.button_counter
           btn_sent_this_frame = True
           can_sends.append(chryslercan.create_cruise_buttons(
             self.packer, CS.cruise_btns, CS.button_counter + btn_offset, 0,

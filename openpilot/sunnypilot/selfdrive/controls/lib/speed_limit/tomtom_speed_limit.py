@@ -469,12 +469,14 @@ class TomTomRouteSpeedMap:
             break
       if blocked_by_exit:
         continue
-      glide_v = max(float(v_ego_ms), v_curve)
+      glide_v = max(v_ref_ms, v_curve)
       glide_t = max(0.0, (v_curve - glide_v) / CURVE_DECEL_ACC)
       glide_d = min(
         CURVE_MAX_LOOKAHEAD_M,
         glide_v * glide_t + 0.5 * CURVE_DECEL_ACC * glide_t ** 2 + v_curve * CURVE_LEAD_TIME_S,
       )
+      if curve_latched and seg_start <= self._active_curve_end_m:
+        glide_d = max(glide_d, min(CURVE_MAX_LOOKAHEAD_M, self._active_curve_end_m - car_m))
       if dist_m <= glide_d:
         if best_v is None or v_curve < best_v:
           best_v = v_curve
