@@ -1849,7 +1849,12 @@ function updateAlertBanner(bannerId, d) {
   const isParked = String(d.gear || 'P').toUpperCase() === 'P' || (!d.engaged && Number(d.v_ego_mph || 0) < 1.0);
   const aiTl = latestVisionDets.find(v => v.label === 'traffic light' && v.color && v.color !== 'unknown');
   let txt = '', cls = '';
-  if (!isParked && (d.should_stop || reason === 'red_light_stop')) { txt = 'STOPPING AHEAD'; cls = 'stop'; }
+  const isStopReason = (
+    reason === 'red_light_stop'
+    || reason === 'red_light_coast'
+    || reason === 'lead_vanished_stop'
+  );
+  if (!isParked && (d.should_stop || isStopReason)) { txt = 'STOPPING AHEAD'; cls = 'stop'; }
   else if (!isParked && reason === 'queue_slow') { txt = 'QUEUE SLOWING'; cls = 'amber'; }
   else if (d.green_light_alert) { txt = 'GREEN LIGHT'; cls = 'go'; }
   else if (d.lead_depart_alert) { txt = 'LEAD MOVING'; cls = 'go'; }
@@ -3080,7 +3085,16 @@ document.addEventListener('visibilitychange', () => {
 
 updateSoundButtons();
 updateArCamButtonLabel();
-if (soundEnabled) ensureAudioChimes();
+if (soundEnabled) {
+  ensureAudioChimes();
+  const unlockOnGesture = () => {
+    if (audioChimes && soundEnabled) audioChimes.unlock();
+    window.removeEventListener('pointerdown', unlockOnGesture);
+    window.removeEventListener('keydown', unlockOnGesture);
+  };
+  window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+  window.addEventListener('keydown', unlockOnGesture, { passive: true });
+}
 setView(currentView);
 refreshSigns();
 if (rvDemoNav) {
@@ -3241,7 +3255,7 @@ class SpeedTimeline:
     if abs(lat) < 1.0 and abs(lon) < 1.0:
       return
 
-    t_now = time.time() if now_epoch is None else float(now_epoch)
+    t_now = time.monotonic() if now_epoch is None else float(now_epoch)
     road = str(snap.get("road_name") or "").strip()
     v_ego = round(float(snap.get("v_ego_mph") or 0.0), 1)
     v_cruise = int(round(float(snap.get("v_cruise_mph") or 0)))
@@ -3313,7 +3327,7 @@ class SpeedTimeline:
     cur_trip_miles: float = 0.0,
     now_epoch: float | None = None,
   ) -> list[dict[str, Any]]:
-    t_now = time.time() if now_epoch is None else float(now_epoch)
+    t_now = time.monotonic() if now_epoch is None else float(now_epoch)
     with self._lock:
       snap_rows = [dict(r) for r in reversed(self._rows)]
     out: list[dict[str, Any]] = []

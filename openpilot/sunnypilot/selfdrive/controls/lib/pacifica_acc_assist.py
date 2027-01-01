@@ -403,17 +403,21 @@ class PacificaAccAssist:
     # ------------------------------------------------------------------
     # Feature 1: Power-Aware EV Smooth Ramp (live CAN 0x2BD HV kW, physics+GPS fallback)
     # ------------------------------------------------------------------
-    if hv_power_kw is not None:
-      raw_kw = max(0.0, float(hv_power_kw))
+    hv_valid = hv_power_kw is not None and math.isfinite(float(hv_power_kw))
+    if hv_valid:
+      raw_kw = min(250.0, max(0.0, float(hv_power_kw)))
       soft_kw = EV_HV_SOFT_KW
       hard_kw = EV_HV_HARD_KW
       kw_tau = EV_CAN_KW_TAU_S
     else:
-      raw_kw = self.estimate_ev_power_kw(v_ego, a_ego, climb_mps=climb_mps)
+      est_kw = self.estimate_ev_power_kw(v_ego, a_ego, climb_mps=climb_mps)
+      raw_kw = min(250.0, max(0.0, float(est_kw))) if math.isfinite(est_kw) else 0.0
       soft_kw = EV_POWER_SOFT_KW
       hard_kw = EV_POWER_HARD_KW
       kw_tau = EV_EST_KW_TAU_S
     alpha = min(1.0, self.dt / kw_tau)
+    if not math.isfinite(self._ev_power_kw_filt):
+      self._ev_power_kw_filt = 0.0
     self._ev_power_kw_filt = (1.0 - alpha) * self._ev_power_kw_filt + alpha * raw_kw
     self._ev_pulldown_cd_s = max(0.0, self._ev_pulldown_cd_s - self.dt)
 

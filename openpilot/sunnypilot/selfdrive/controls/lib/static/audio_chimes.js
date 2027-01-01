@@ -91,11 +91,18 @@ export class AudioChimes {
 
   processTelemetry(d) {
     if (!d) return;
+    const isParked = String(d.gear || 'P').toUpperCase() === 'P' || (!d.engaged && Number(d.v_ego_mph || 0) < 1.0);
     const bsBlink = Boolean((d.left_blinker && d.left_blindspot) || (d.right_blinker && d.right_blindspot));
     const go = Boolean(d.green_light_alert || d.lead_depart_alert);
     const v6 = Number(d.engine_rpm || 0) >= 400;
     const reason = String(d.assist_reason || '');
-    const stop = Boolean(d.should_stop || reason === 'red_light_stop' || reason === 'queue_slow');
+    const isStopReason = (
+      reason === 'red_light_stop'
+      || reason === 'red_light_coast'
+      || reason === 'lead_vanished_stop'
+      || reason === 'queue_slow'
+    );
+    const stop = !isParked && Boolean(d.should_stop || isStopReason);
 
     if (bsBlink && !this._prev.bsBlink) this.play('blindspot');
     if (go && !this._prev.go) this.play('go');

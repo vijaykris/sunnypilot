@@ -77,6 +77,8 @@ def lookup_personal_sign_entry(
   path: Path = PERSONAL_SIGN_MAP_PATH,
   max_dist_m: float = MAX_MATCH_DIST_M,
 ) -> dict | None:
+  if not (math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+    return None
   rows = _load_personal_sign_map(path)
   if not rows:
     return None
@@ -213,6 +215,10 @@ def apply_vdot_speed_limit_override(
 
   Also supports filling missing/untagged segments (osm_speed_limit_ms == 0).
   """
+  if not math.isfinite(osm_speed_limit_ms):
+    osm_speed_limit_ms = 0.0
+  if not (math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+    return osm_speed_limit_ms
   if osm_speed_limit_ms < 0.0 or (abs(lat) < 1.0 and abs(lon) < 1.0):
     return osm_speed_limit_ms
   osm_mph = osm_speed_limit_ms * CV.MS_TO_MPH

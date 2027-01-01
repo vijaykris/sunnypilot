@@ -195,7 +195,11 @@ export function classifyTrafficLightColor(ctx, box, cw, ch) {
 function makeDemoDetections(sceneData, demoSignMph = 0) {
   const d = sceneData || {};
   const isStop = Boolean(
-    d.should_stop || d.assist_reason === 'red_light_stop' || d.assist_reason === 'queue_slow'
+    d.should_stop
+    || d.assist_reason === 'red_light_stop'
+    || d.assist_reason === 'red_light_coast'
+    || d.assist_reason === 'lead_vanished_stop'
+    || d.assist_reason === 'queue_slow'
   );
   const lightColor = isStop ? 'red' : 'green';
   const out = [
@@ -239,7 +243,8 @@ export class VisionAI {
     this.sceneData = null;
     this.status = 'idle';
     this._detector = null;
-    this._detectorFailed = false;
+    this._nextRetryAt = 0;
+    this._failCount = 0;
     this._loading = false;
     this._busy = false;
     this._timer = null;
@@ -250,6 +255,12 @@ export class VisionAI {
     this._canvas.height = CAP_H;
     this._ctx = this._canvas.getContext('2d', { willReadFrequently: true });
     this._latest = [];
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      window.addEventListener('online', () => {
+        this._nextRetryAt = 0;
+        this._failCount = 0;
+      });
+    }
   }
 
   _setStatus(s) {
@@ -283,6 +294,9 @@ export class VisionAI {
     }
     if (this._detector && this._readyStatus) {
       this._setStatus(this._readyStatus);
+    } else {
+      this._nextRetryAt = 0;
+      this._failCount = 0;
     }
     this._startLoop();
   }
@@ -337,7 +351,9 @@ export class VisionAI {
       }
     } catch (err) {
       console.warn('VisionAI load error (keeping local sign OCR active):', err);
-      this._detectorFailed = true;
+      this._failCount = Math.min(6, (this._failCount || 0) + 1);
+      const backoffMs = Math.min(300000, 15000 * (2 ** (this._failCount - 1)));
+      this._nextRetryAt = Date.now() + backoffMs;
       if (this.enabled) this._setStatus('signs-only');
     } finally {
       this._loading = false;
@@ -364,7 +380,7 @@ export class VisionAI {
       return;
     }
 
-    if (!this._detector && !this._loading && !this._detectorFailed) {
+    if (!this._detector && !this._loading && Date.now() >= this._nextRetryAt) {
       this._ensureDetector();
     }
 

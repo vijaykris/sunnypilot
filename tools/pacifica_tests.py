@@ -1869,7 +1869,7 @@ def test_pacifica_companion_and_personal_signs():
       assert "aiSign" in js_rv, "reality_view.js must gate 3D speed sign on demoMode or aiSign"
       assert "elevBlend" in js_rv, "reality_view.js must blend elevation smoothly by speed"
       assert "pathEndX" in js_ar, "ar_view.js must clamp AR path ribbon to actual model path end"
-      assert "signs-only" in vis_src and "_detectorFailed" in vis_src, "vision_ai.js must keep local sign OCR active offline"
+      assert "signs-only" in vis_src and "_nextRetryAt" in vis_src, "vision_ai.js must keep local sign OCR active offline"
 
       # 11. Zero-touch nav bridge: parse_nav_notification, /api/nav/maneuver, TTL expiry, BLE ANCS packet codec
       m_apple = comp.parse_nav_notification(message="In 500 ft, turn right onto Shore Dr", app_id="com.apple.Maps")
@@ -3974,6 +3974,58 @@ def test_round6_audit_regressions(env):
   assert "this.leadPool[primaryIdx]" in rv_js
 
 
+def test_round7_audit_regressions(env):
+  import math
+  import tempfile
+
+  # 1. NaN/Inf fuzzing on PacificaAccAssist EV-ramp EMA never poisons _ev_power_kw_filt
+  acc_mod = _load_module(
+    "pacifica_acc_assist_r7",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_acc_assist.py",
+  )
+  a = acc_mod.PacificaAccAssist(dt=0.05)
+  a.ev_ramp_mode = "on"
+  for bad_kw in (float("inf"), float("-inf"), float("nan"), 1e9):
+    a.update_step(
+      enabled=True, is_metric=False, v_ego=15.0, v_target_mph=55, v_cluster_mph=35,
+      gas_pressed=False, brake_pressed=False, standstill=False,
+      left_blinker=False, right_blinker=False, steer_angle_deg=0.0,
+      lead_present=False, lead_drel=999.0, model_v_x=None, model_x=None,
+      hv_power_kw=bad_kw, engine_rpm=0, ev_soc_pct=50,
+    )
+    assert math.isfinite(a._ev_power_kw_filt), f"EMA poisoned by {bad_kw}: {a._ev_power_kw_filt}"
+  assert a._ev_power_kw_filt <= 250.0
+
+  # 2. NaN/±Inf GPS and speed limit fuzzing on vdot_overrides never raises ValueError or returns NaN
+  vdot_ov = _load_module(
+    "vdot_overrides_r7",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/vdot_overrides.py",
+  )
+  with tempfile.TemporaryDirectory() as td:
+    p_empty = Path(td) / "none.json"
+    for bad_lat, bad_lon, bad_osm in (
+      (float("inf"), -76.2, 20.0),
+      (float("-inf"), -76.2, 20.0),
+      (float("nan"), -76.2, 20.0),
+      (36.85, float("inf"), 20.0),
+      (36.85, -76.2, float("nan")),
+      (36.85, -76.2, float("inf")),
+    ):
+      assert vdot_ov.lookup_personal_sign_entry(bad_lat, bad_lon, path=p_empty) is None
+      res = vdot_ov.apply_vdot_speed_limit_override(bad_lat, bad_lon, "I-64", bad_osm, personal_map_path=p_empty)
+      assert math.isfinite(res), f"Non-finite speed limit returned: {res}"
+
+  # 3. assist_reason stop strings + AudioChimes unlock/parked guard + VisionAI retry backoff + monotonic SpeedTimeline
+  comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")
+  chimes_js = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/static/audio_chimes.js").read_text(encoding="utf-8")
+  vis_js = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/static/vision_ai.js").read_text(encoding="utf-8")
+  for txt in (comp_src, chimes_js, vis_js):
+    assert "red_light_coast" in txt and "lead_vanished_stop" in txt
+  assert "unlockOnGesture" in comp_src and "const isParked =" in chimes_js
+  assert "_nextRetryAt" in vis_js and "_detectorFailed" not in vis_js
+  assert "t_now = time.monotonic() if now_epoch is None else float(now_epoch)" in comp_src
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -3998,6 +4050,7 @@ def main():
     test_round4_audit_regressions,
     test_round5_audit_regressions,
     test_round6_audit_regressions,
+    test_round7_audit_regressions,
   ]
   for fn in tests:
     fn(env)
