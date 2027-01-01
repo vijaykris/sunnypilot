@@ -1474,7 +1474,8 @@ def test_pacifica_companion_and_personal_signs():
         method="POST",
       )
       togs = json.loads(urllib.request.urlopen(req_tog).read().decode("utf-8"))
-      assert togs == {"ev_ramp": "off", "hybrid_hud": "off", "auto_distance": "on"}
+      assert togs["ev_ramp"] == "off" and togs["hybrid_hud"] == "off" and togs["auto_distance"] == "on"
+      assert "sla_mode" in togs and "sla_offset_mph" in togs
 
       req_rtc = urllib.request.Request(
         base + "/api/webrtc/start",
@@ -3380,6 +3381,71 @@ def test_pacifica_auto_distance():
     ad_mod.write_auto_distance_mode("off", ad_p)
     st.invalidate_cache("auto_distance")
     assert st.get_live()["auto_distance_mode"] == "off"
+
+  # 8c. SLA Mode / Offset helpers + Garage bridge + drawer UI checks
+  assert "togSlaMode" in comp_src and "togSlaOff" in comp_src and "togGarage" in comp_src
+  assert "Tap to Open" in comp_src and "Tap to Close" in comp_src
+
+  class _FakeParams:
+    def __init__(self):
+      self.data = {"SpeedLimitMode": 3, "SpeedLimitOffsetType": 1, "SpeedLimitValueOffset": 5}
+
+    def get(self, k, return_default=False):
+      return self.data.get(k)
+
+    def put(self, k, v):
+      self.data[k] = v
+
+  fp = _FakeParams()
+  assert comp_mod.read_sla_settings(params=fp) == ("assist", 5)
+  assert comp_mod.write_sla_settings(mode="warn", offset_mph=0, params=fp) == ("warn", 0)
+  assert fp.data["SpeedLimitMode"] == 2 and fp.data["SpeedLimitOffsetType"] == 0 and fp.data["SpeedLimitValueOffset"] == 0
+  assert comp_mod.write_sla_settings(mode="info", offset_mph=10, params=fp) == ("info", 10)
+  assert fp.data["SpeedLimitMode"] == 1 and fp.data["SpeedLimitOffsetType"] == 1 and fp.data["SpeedLimitValueOffset"] == 10
+
+  import json as _json
+  import threading as _threading
+  from http.server import BaseHTTPRequestHandler as _BRH, ThreadingHTTPServer as _THS
+
+  garage_calls = []
+
+  class _GarageMock(_BRH):
+    def log_message(self, *_args):
+      pass
+
+    def _send(self, obj):
+      raw = _json.dumps(obj).encode("utf-8")
+      self.send_response(200)
+      self.send_header("Content-Type", "application/json")
+      self.send_header("Content-Length", str(len(raw)))
+      self.end_headers()
+      self.wfile.write(raw)
+
+    def do_GET(self):
+      garage_calls.append(("GET", self.path, self.headers.get("Authorization")))
+      self._send({"ok": True, "state": "closed", "detail": ""})
+
+    def do_POST(self):
+      ln = int(self.headers.get("Content-Length", "0"))
+      body = _json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+      garage_calls.append(("POST", self.path, body.get("action")))
+      self._send({"ok": True, "action": "garage.open", "state": "open", "detail": ""})
+
+  srv = _THS(("127.0.0.1", 0), _GarageMock)
+  port = srv.server_address[1]
+  th = _threading.Thread(target=srv.serve_forever, daemon=True)
+  th.start()
+  try:
+    with tempfile.TemporaryDirectory() as td_g:
+      cfg_p = Path(td_g) / "rio.json"
+      cfg_p.write_text(_json.dumps({"hub_url": f"http://127.0.0.1:{port}", "token": "tok123", "proxy": "", "mode": "roadtrip"}))
+      rt = comp_mod.RoadTripBridge(config_path=cfg_p)
+      assert rt.garage_status() == {"ok": True, "state": "closed", "detail": ""}
+      assert rt.garage_action("open")["state"] == "open"
+      assert garage_calls == [("GET", "/api/car/garage", "Bearer tok123"), ("POST", "/api/car/garage", "open")]
+  finally:
+    srv.shutdown()
+    srv.server_close()
 
   # 9. Verify RSA-1024 signature, CRC32, and version tag of rebuilt panda_h7.bin.signed
   fw = (REPO_ROOT / "panda/board/obj/panda_h7.bin.signed").read_bytes()

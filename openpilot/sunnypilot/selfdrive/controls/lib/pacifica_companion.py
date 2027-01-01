@@ -47,6 +47,64 @@ from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_auto_distance import (
   read_auto_distance_mode,
   write_auto_distance_mode,
 )
+
+SLA_MODE_MAP = {0: "off", 1: "info", 2: "warn", 3: "assist"}
+SLA_MODE_REV = {"off": 0, "info": 1, "warn": 2, "assist": 3}
+SLA_OFFSET_CHOICES = (0, 5, 10)
+
+
+def _decode_int_param(raw: Any, default: int) -> int:
+  if raw is None:
+    return default
+  if isinstance(raw, (int, float)):
+    return int(raw)
+  if isinstance(raw, (bytes, bytearray)):
+    raw = raw.decode("utf-8", errors="ignore")
+  try:
+    return int(str(raw).strip())
+  except Exception:
+    return default
+
+
+def read_sla_settings(params: Any = None) -> tuple[str, int]:
+  """Read (sla_mode, offset_mph) from sunnypilot Params; safe fallback when off-device."""
+  try:
+    if params is None:
+      from openpilot.common.params import Params
+      params = Params()
+    mode_i = _decode_int_param(params.get("SpeedLimitMode", return_default=True), 3)
+    off_type = _decode_int_param(params.get("SpeedLimitOffsetType", return_default=True), 0)
+    off_val = _decode_int_param(params.get("SpeedLimitValueOffset", return_default=True), 0)
+    mode = SLA_MODE_MAP.get(mode_i, "assist")
+    offset = 0 if off_type == 0 else max(0, off_val)
+    return (mode, offset)
+  except Exception:
+    return ("assist", 5)
+
+
+def write_sla_settings(
+  *,
+  mode: str | None = None,
+  offset_mph: int | None = None,
+  params: Any = None,
+) -> tuple[str, int]:
+  """Persist SpeedLimitMode / offset to sunnypilot Params and return updated (mode, offset)."""
+  try:
+    if params is None:
+      from openpilot.common.params import Params
+      params = Params()
+    if mode is not None:
+      m_key = str(mode).strip().lower()
+      if m_key in SLA_MODE_REV:
+        params.put("SpeedLimitMode", int(SLA_MODE_REV[m_key]))
+    if offset_mph is not None:
+      off_i = int(offset_mph)
+      if off_i in SLA_OFFSET_CHOICES:
+        params.put("SpeedLimitOffsetType", 0 if off_i == 0 else 1)
+        params.put("SpeedLimitValueOffset", off_i)
+  except Exception:
+    pass
+  return read_sla_settings(params=params)
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides import (
   lookup_personal_sign_entry,
   lookup_personal_sign_mph,
@@ -922,6 +980,9 @@ body.view-split #arEtaPill.open { display:inline-flex; }
           <button id="togEv" class="ctrl-tile" onclick="toggleOpt('ev_ramp')">EV Ramp: --</button>
           <button id="togHud" class="ctrl-tile" onclick="toggleOpt('hybrid_hud')">PAD HUD: --</button>
           <button id="togAutoDist" class="ctrl-tile" onclick="toggleOpt('auto_distance')">Auto Gap: --</button>
+          <button id="togSlaMode" class="ctrl-tile" onclick="cycleSlaMode()">SLA: --</button>
+          <button id="togSlaOff" class="ctrl-tile" onclick="cycleSlaOffset()">Offset: --</button>
+          <button id="togGarage" class="ctrl-tile" onclick="tapGarage()">Garage: --</button>
           <button id="togSound" class="ctrl-tile" onclick="toggleSound()">Sound: Off</button>
           <button class="ctrl-tile" onclick="saveClip()">Save Clip</button>
         </div>
@@ -1876,7 +1937,7 @@ function toggleDashMore() {
   const open = panel.classList.toggle('open');
   btn.classList.toggle('open', open);
   btn.innerHTML = open ? 'Less &#9652;' : 'More &#9662;';
-  if (open) { refreshSwUpdate(); refreshRoadtripStatus(); }
+  if (open) { refreshSwUpdate(); refreshRoadtripStatus(); refreshGarage(); }
 }
 
 function renderRoadtrip(rt) {
@@ -2378,6 +2439,19 @@ function applyLiveData(d) {
     adB.textContent = `Auto Gap: ${d.auto_distance_mode || 'on'}`;
     adB.className = 'ctrl-tile' + ((d.auto_distance_mode || 'on') === 'on' ? ' on' : '');
   }
+  const smB = document.getElementById('togSlaMode');
+  if (smB) {
+    const sm = d.sla_mode || 'assist';
+    const smLbl = sm.charAt(0).toUpperCase() + sm.slice(1);
+    smB.textContent = `SLA: ${smLbl}`;
+    smB.className = 'ctrl-tile' + (sm === 'assist' ? ' on' : '');
+  }
+  const soB = document.getElementById('togSlaOff');
+  if (soB) {
+    const ov = Number(d.sla_offset_mph ?? 0);
+    soB.textContent = `Offset: +${ov}`;
+    soB.className = 'ctrl-tile' + (ov > 0 ? ' on' : '');
+  }
   document.getElementById('signCnt').textContent = d.signs_count;
   syncResetOverrideBtn();
   if (d.trip) updateTripUI(d.trip);
@@ -2607,6 +2681,91 @@ async function toggleOpt(key) {
   pollOnce();
   const label = key === 'ev_ramp' ? 'EV Ramp' : (key === 'auto_distance' ? 'Auto Gap' : 'Hybrid HUD');
   toast(`${label} -> ${next}`);
+}
+
+async function cycleSlaMode() {
+  const order = ['assist', 'warn', 'info'];
+  const cur = (live && live.sla_mode) || 'assist';
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  await fetch('/api/toggles', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({sla_mode: next})});
+  pollOnce();
+  toast(`SLA Mode -> ${next}`);
+}
+
+async function cycleSlaOffset() {
+  const order = [0, 5, 10];
+  const cur = Number((live && live.sla_offset_mph) ?? 0);
+  const idx = order.indexOf(cur);
+  const next = order[(idx >= 0 ? idx + 1 : 0) % order.length];
+  await fetch('/api/toggles', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({sla_offset_mph: next})});
+  pollOnce();
+  toast(`SLA Offset -> +${next} mph`);
+}
+
+let garageState = 'unknown';
+let garageConfirmAction = '';
+let garageConfirmTimer = null;
+
+function renderGarageTile() {
+  const b = document.getElementById('togGarage');
+  if (!b) return;
+  if (garageConfirmAction) {
+    b.textContent = garageConfirmAction === 'open' ? 'Tap to Open' : 'Tap to Close';
+    b.className = 'ctrl-tile on';
+    return;
+  }
+  const lbl = garageState === 'open' ? 'Open' : (garageState === 'closed' ? 'Closed' : (garageState === 'unconfigured' ? 'Off' : '--'));
+  b.textContent = `Garage: ${lbl}`;
+  b.className = 'ctrl-tile' + (garageState === 'open' ? ' on' : '');
+}
+
+async function refreshGarage() {
+  try {
+    const r = await fetch('/api/garage');
+    const d = await r.json();
+    garageState = d && d.state ? String(d.state).toLowerCase() : 'unknown';
+  } catch (e) {
+    garageState = 'unknown';
+  }
+  renderGarageTile();
+}
+
+async function tapGarage() {
+  if (garageConfirmAction) {
+    const act = garageConfirmAction;
+    garageConfirmAction = '';
+    if (garageConfirmTimer) { clearTimeout(garageConfirmTimer); garageConfirmTimer = null; }
+    renderGarageTile();
+    try {
+      const r = await fetch('/api/garage', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action: act})});
+      const d = await r.json();
+      if (d && d.ok) {
+        garageState = d.state || (act === 'open' ? 'open' : 'closed');
+        toast(`Garage -> ${garageState}`);
+      } else {
+        toast((d && (d.detail || d.error)) || 'Garage offline');
+      }
+    } catch (e) {
+      toast('Garage offline');
+    }
+    renderGarageTile();
+    return;
+  }
+  if (garageState === 'unknown' || garageState === 'unconfigured' || garageState === 'unavailable') {
+    await refreshGarage();
+    if (garageState !== 'open' && garageState !== 'closed') {
+      toast('Mac Hub offline');
+      return;
+    }
+  }
+  garageConfirmAction = garageState === 'open' ? 'close' : 'open';
+  renderGarageTile();
+  if (garageConfirmTimer) clearTimeout(garageConfirmTimer);
+  garageConfirmTimer = setTimeout(() => {
+    garageConfirmAction = '';
+    garageConfirmTimer = null;
+    renderGarageTile();
+  }, 4000);
 }
 
 async function refreshSigns() {
@@ -3555,6 +3714,34 @@ class RoadTripBridge:
         self._last_error = type(exc).__name__
     return self.status()
 
+  def _hub_request(self, method: str, endpoint: str, payload: dict[str, Any] | None = None, timeout: float = 5.0) -> dict[str, Any]:
+    with self._lock:
+      hub_url, token, proxy = self._hub_url, self._token, self._proxy
+    if not hub_url or not token:
+      return {"ok": False, "state": "unconfigured", "error": "hub not configured"}
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Authorization": f"Bearer {token}"}
+    if data is not None:
+      headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"{hub_url}{endpoint}", data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(
+      urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    ) if proxy else urllib.request.build_opener()
+    try:
+      with opener.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+      return {"ok": False, "state": "unavailable", "error": type(exc).__name__}
+
+  def garage_status(self) -> dict[str, Any]:
+    return self._hub_request("GET", "/api/car/garage", timeout=5.0)
+
+  def garage_action(self, action: str) -> dict[str, Any]:
+    act = str(action or "").strip().lower()
+    if act not in ("open", "close", "toggle"):
+      return {"ok": False, "error": "invalid action"}
+    return self._hub_request("POST", "/api/car/garage", {"action": act}, timeout=8.0)
+
   def start_background_loop(
     self,
     stop_event: threading.Event,
@@ -3627,6 +3814,8 @@ class CompanionState:
     self._bookmark_fn = bookmark_fn
     self._lock = threading.Lock()
     self._wake_event = threading.Event()
+    self._sla_cache_t = 0.0
+    self._sla_cache_val: tuple[str, int] = ("assist", 5)
     self._last_live_req_t: float = 0.0
     self._last_scene_req_t: float = 0.0
     self._last_carstate_ts: float = 0.0
@@ -3841,6 +4030,11 @@ class CompanionState:
     snap["ev_ramp_mode"] = self._read_cached("ev_ramp", self.ev_ramp_path, lambda: read_ev_ramp_mode(self.ev_ramp_path))
     snap["hybrid_hud_mode"] = self._read_cached("hybrid_hud", self.hybrid_hud_path, lambda: read_hybrid_hud_mode(self.hybrid_hud_path))
     snap["auto_distance_mode"] = self._read_cached("auto_distance", self.auto_distance_path, lambda: read_auto_distance_mode(self.auto_distance_path))
+    now_m = time.monotonic()
+    if (now_m - self._sla_cache_t) >= 2.0:
+      self._sla_cache_val = read_sla_settings()
+      self._sla_cache_t = now_m
+    snap["sla_mode"], snap["sla_offset_mph"] = self._sla_cache_val
     snap["signs_count"] = self._read_cached("signs_count", self.sign_map_path, lambda: len(load_sign_map(self.sign_map_path)))
     snap["trip"] = self.trip.summary()
     with self._lock:
@@ -4096,6 +4290,8 @@ def make_handler(state: CompanionState):
         self._send_json(state.updater.status())
       elif path == "/api/roadtrip":
         self._send_json(state.roadtrip.status())
+      elif path == "/api/garage":
+        self._send_json(state.roadtrip.garage_status())
       elif path == "/api/shortcut":
         live_now = state.get_live(_touch=False)
         tr = live_now.get("trip") or {}
@@ -4244,11 +4440,21 @@ def make_handler(state: CompanionState):
         if "auto_distance" in body and body["auto_distance"] in AUTO_DISTANCE_MODES:
           write_auto_distance_mode(body["auto_distance"], path=state.auto_distance_path)
           state.invalidate_cache("auto_distance")
+        if "sla_mode" in body or "sla_offset_mph" in body:
+          m_arg = str(body["sla_mode"]) if "sla_mode" in body else None
+          o_arg = int(body["sla_offset_mph"]) if "sla_offset_mph" in body else None
+          state._sla_cache_val = write_sla_settings(mode=m_arg, offset_mph=o_arg)
+          state._sla_cache_t = time.monotonic()
+        sla_m, sla_o = state._sla_cache_val
         self._send_json({
           "ev_ramp": state._read_cached("ev_ramp", state.ev_ramp_path, lambda: read_ev_ramp_mode(state.ev_ramp_path)),
           "hybrid_hud": state._read_cached("hybrid_hud", state.hybrid_hud_path, lambda: read_hybrid_hud_mode(state.hybrid_hud_path)),
           "auto_distance": state._read_cached("auto_distance", state.auto_distance_path, lambda: read_auto_distance_mode(state.auto_distance_path)),
+          "sla_mode": sla_m,
+          "sla_offset_mph": sla_o,
         })
+      elif path == "/api/garage":
+        self._send_json(state.roadtrip.garage_action(str(body.get("action") or "")))
       elif path == "/api/webrtc/start":
         try:
           res = state.start_webrtc(str(body.get("sdp", "")), str(body.get("camera", "road")))
