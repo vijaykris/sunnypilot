@@ -413,76 +413,78 @@ def test_highway_only_sla(env):
     st, _ = step(sla, 40, 0, has_limit_override=True, final_mph_override=60.5)
   assert st == AssistState.inactive, f"Stale limit initiated SLA: {st}"
 
-  # 2. Pressing SET on 45 mph inside road stays manual (inactive)
+  # 2. Pressing SET on < 25 mph neighborhood / bad 15.5 mph OSM road stays manual (inactive)
   sla = mod.SpeedLimitAssist(CP, CP_SP)
   for _ in range(15):
-    st, _ = step(sla, 44, 45)
+    st, _ = step(sla, 20, 15.5)
   assert st == AssistState.inactive
 
-  # 3. Inside road limit changes (35 <-> 45 <-> 0) stay manual
-  for lim in (35, 35, 45, 45, 0, 0, 45, 45):
-    st, _ = step(sla, 44, lim)
+  # 3. Sub-25 mph limit changes (15 <-> 20 <-> 0) stay manual
+  for lim in (15, 15, 20, 20, 0, 0, 15.5, 15.5):
+    st, _ = step(sla, 20, lim)
     assert st == AssistState.inactive
 
-  # 4. 1-frame 50 mph OSM blip on a 45 mph road immediately aborts preActive when back to 45
-  st, _ = step(sla, 44, 50)
+  # 4. 1-frame 25 mph OSM blip on a 15 mph road immediately aborts preActive when back to 15
+  st, _ = step(sla, 20, 25)
   assert st == AssistState.preActive and not sla._pre_active_from_active
-  st, _ = step(sla, 44, 45)
+  st, _ = step(sla, 20, 15)
   assert st == AssistState.inactive
 
-  # 5. Highway merge (45 -> 55) prompts preActive, pressing + activates
-  st, ev = step(sla, 44, 55)
+  # 5. Entering a >= 25 mph road (15 -> 45) prompts preActive, pressing + activates
+  st, ev = step(sla, 22, 45)
   assert st == AssistState.preActive and EventNameSP.speedLimitPreActive in ev
-  st, _ = step(sla, 44, 55, confirm_plus=True)
+  st, _ = step(sla, 22, 45, confirm_plus=True)
   assert st == AssistState.active
 
-  # 6. Highway-to-highway (55 -> 65 -> 55) stays active automatically
+  # 6. Highway-to-highway (55 -> 65 -> 55) stays active automatically; local 45 -> 35 enters preActive (intercepted by 3-2-1 countdown)
   sla = mod.SpeedLimitAssist(CP, CP_SP)
   for _ in range(15):
     st, _ = step(sla, 60, 55)
   assert st == AssistState.active
   st, _ = step(sla, 60, 65)
   assert st == AssistState.active
+  st, _ = step(sla, 60, 45)
+  assert st == AssistState.preActive
 
-  # 7. Active highway 55 (cruise 60) -> drops to 45 (+10% = 50 == CST): MUST prompt, NOT auto-brake
+  # 7. Active 35 mph road -> drops to bogus 15.5 mph (< 25 mph): MUST prompt, NOT auto-brake
   sla = mod.SpeedLimitAssist(CP, CP_SP)
   for _ in range(15):
-    st, _ = step(sla, 60, 55)
-  st, ev = step(sla, 60, 45)
+    st, _ = step(sla, 39, 35, final_mph_override=39.0)
+  st, ev = step(sla, 39, 15.5)
   assert st == AssistState.preActive and sla._pre_active_from_active and not sla.is_active
   assert EventNameSP.speedLimitPreActive in ev
 
   # 7a. Ignoring prompt times out cleanly to inactive
   for _ in range(105):
-    st, _ = step(sla, 60, 45)
+    st, _ = step(sla, 39, 15.5)
   assert st == AssistState.inactive and not sla._pre_active_from_active
 
-  # 7b. Pressing '-' confirms slowdown, then v_cruise update hands off to inactive on 45 mph road
+  # 7b. Pressing '-' confirms slowdown, then v_cruise update hands off to inactive on < 25 mph road
   sla = mod.SpeedLimitAssist(CP, CP_SP)
   for _ in range(15):
-    step(sla, 60, 55)
-  st, _ = step(sla, 60, 45)
+    step(sla, 39, 35, final_mph_override=39.0)
+  st, _ = step(sla, 39, 20)
   assert st == AssistState.preActive
-  st, _ = step(sla, 60, 45, confirm_minus=True)
+  st, _ = step(sla, 39, 20, confirm_minus=True)
   assert st == AssistState.active
-  st, _ = step(sla, 50, 45)
+  st, _ = step(sla, 22, 20)
   assert st == AssistState.inactive
-  st, _ = step(sla, 50, 45)
-  assert st == AssistState.inactive
-
-  # 7c. Dropping to untagged 0 mid-prompt aborts immediately; bouncing back 45 -> 55 resumes active
-  sla = mod.SpeedLimitAssist(CP, CP_SP)
-  for _ in range(15):
-    step(sla, 60, 55)
-  step(sla, 60, 45)
-  st, _ = step(sla, 60, 0)
+  st, _ = step(sla, 22, 20)
   assert st == AssistState.inactive
 
+  # 7c. Dropping to untagged 0 mid-prompt aborts immediately; bouncing back 15.5 -> 35 resumes active
   sla = mod.SpeedLimitAssist(CP, CP_SP)
   for _ in range(15):
-    step(sla, 60, 55)
-  step(sla, 60, 45)
-  st, _ = step(sla, 60, 55)
+    step(sla, 39, 35, final_mph_override=39.0)
+  step(sla, 39, 15.5)
+  st, _ = step(sla, 39, 0)
+  assert st == AssistState.inactive
+
+  sla = mod.SpeedLimitAssist(CP, CP_SP)
+  for _ in range(15):
+    step(sla, 39, 35, final_mph_override=39.0)
+  step(sla, 39, 15.5)
+  st, _ = step(sla, 39, 35, final_mph_override=39.0)
   assert st == AssistState.active
 
 
@@ -2992,9 +2994,20 @@ def test_highway_sla_countdown():
     now = [100.0]
     cd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
 
-    # Local street (< 50 mph) never triggers
-    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=45, raw_limit_mph=45.0, target_mph=50)
+    # Neighborhood / bad OSM < 25 mph (e.g., 15.5 mph) NEVER triggers 3-2-1 countdown
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=35, raw_limit_mph=15.5, target_mph=17)
     assert out.state == "idle" and not out.chime
+
+    # Local 45 -> 35 mph drop (50 -> 39 mph) DOES trigger 3-2-1 countdown after 0.5 s debounce
+    cd_loc = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    out = cd_loc.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=50, raw_limit_mph=35.0, target_mph=39)
+    assert out.state == "idle" and out.suppress_sla is True
+    now[0] += 0.6
+    out = cd_loc.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=50, raw_limit_mph=35.0, target_mph=39)
+    assert out.state == "counting" and out.chime is True and out.from_mph == 50 and out.to_mph == 39
+    now[0] += 3.1
+    out = cd_loc.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=50, raw_limit_mph=35.0, target_mph=39)
+    assert out.state == "applying" and round(out.target_v_ms * MS_TO_MPH) == 39
 
     # Fresh highway session at 70 mph -> drop 70 -> 60 starts after 0.5 s stability debounce with single chime
     cd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
@@ -4030,6 +4043,105 @@ def test_round7_audit_regressions(env):
   assert "t_now = time.monotonic() if now_epoch is None else float(now_epoch)" in comp_src
 
 
+def test_local_sla_and_engage_speed_limit_adoption(env):
+  import types
+
+  cruise_mod = _load_module(
+    "openpilot.selfdrive.car.cruise",
+    REPO_ROOT / "openpilot/selfdrive/car/cruise.py",
+  )
+  CP = types.SimpleNamespace(pcmCruise=True)
+  CP_SP = types.SimpleNamespace(pcmCruiseSpeed=False)
+  BT = env.ButtonType
+  AssistState = env.AssistState
+
+  def make_cs(v_ego_mph, set_mph=None, events=(), steer_deg=0.0, blink_l=False, blink_r=False):
+    v_set = (v_ego_mph if set_mph is None else set_mph) * MPH_TO_MS
+    return types.SimpleNamespace(
+      cruiseState=types.SimpleNamespace(available=True, speed=v_set, speedCluster=v_set, standstill=False),
+      buttonEvents=[types.SimpleNamespace(type=t, pressed=p) for t, p in events],
+      gasPressed=False,
+      vEgo=v_ego_mph * MPH_TO_MS,
+      steeringAngleDeg=steer_deg,
+      leftBlinker=blink_l,
+      rightBlinker=blink_r,
+    )
+
+  def make_lpsp(raw_mph, final_mph=None, valid=True):
+    fin = raw_mph if final_mph is None else final_mph
+    return types.SimpleNamespace(
+      speedLimit=types.SimpleNamespace(
+        resolver=types.SimpleNamespace(
+          speedLimitValid=valid,
+          speedLimitLastValid=valid,
+          speedLimit=raw_mph * MPH_TO_MS if valid else 0.0,
+          speedLimitFinal=fin * MPH_TO_MS if valid else 0.0,
+          speedLimitFinalLast=fin * MPH_TO_MS if valid else 0.0,
+        ),
+        assist=types.SimpleNamespace(state=AssistState.inactive),
+      )
+    )
+
+  def to_mph(h):
+    return round(h.v_cruise_kph * KPH_TO_MS * MS_TO_MPH)
+
+  # 1. Turning onto a 45 mph road (target 50 mph w/ +10%) at 22 mph and tapping SET -> jumps straight to 50 mph!
+  h = cruise_mod.VCruiseHelper(CP, CP_SP)
+  h.sla_assist_mode = True
+  h.update_speed_limit_assist(False, make_lpsp(45.0, 50.0, valid=True))
+  h.update_v_cruise(make_cs(22), enabled=False, is_metric=False)
+  h.update_v_cruise(make_cs(22, events=[(BT.decelCruise, True)]), enabled=True, is_metric=False)
+  h.update_v_cruise(make_cs(22, events=[(BT.decelCruise, False)]), enabled=True, is_metric=False)
+  h.update_v_cruise(make_cs(22), enabled=True, is_metric=False)
+  assert to_mph(h) == 50, f"Expected 1-tap SET on 45 mph road to adopt 50 mph, got {to_mph(h)}"
+
+  # 2. First-engage RES on 45 mph road at 20 mph -> ALSO adopts 50 mph!
+  h_res1 = cruise_mod.VCruiseHelper(CP, CP_SP)
+  h_res1.sla_assist_mode = True
+  h_res1.update_speed_limit_assist(False, make_lpsp(45.0, 50.0, valid=True))
+  h_res1.update_v_cruise(make_cs(20), enabled=False, is_metric=False)
+  h_res1.update_v_cruise(make_cs(20, events=[(BT.resumeCruise, True)]), enabled=True, is_metric=False)
+  h_res1.update_v_cruise(make_cs(20, events=[(BT.resumeCruise, False)]), enabled=True, is_metric=False)
+  h_res1.update_v_cruise(make_cs(20), enabled=True, is_metric=False)
+  assert to_mph(h_res1) == 50, f"Expected first-engage RES on 45 mph road to adopt 50 mph, got {to_mph(h_res1)}"
+
+  # 3. Same road RES preserves manual trim (42 mph), while entering a NEW road (35 mph -> 39) adopts new limit
+  h_res1.v_cruise_kph = 42.0 * MPH_TO_MS * MS_TO_KPH
+  h_res1._last_non_pcm_v_cruise_kph = 42.0 * MPH_TO_MS * MS_TO_KPH
+  h_res1.update_v_cruise(make_cs(15), enabled=False, is_metric=False)
+  h_res1.update_v_cruise(make_cs(15, events=[(BT.resumeCruise, True)]), enabled=True, is_metric=False)
+  h_res1.update_v_cruise(make_cs(15, events=[(BT.resumeCruise, False)]), enabled=True, is_metric=False)
+  h_res1.update_v_cruise(make_cs(15), enabled=True, is_metric=False)
+  assert to_mph(h_res1) == 42, f"Same-road RES must preserve manual 42 mph trim, got {to_mph(h_res1)}"
+  # Now disengage and turn onto a 35 mph road (target 39 mph) -> RES adopts 39 mph!
+  h_res1.update_speed_limit_assist(False, make_lpsp(35.0, 39.0, valid=True))
+  h_res1.update_v_cruise(make_cs(20), enabled=False, is_metric=False)
+  h_res1.update_v_cruise(make_cs(20, events=[(BT.resumeCruise, True)]), enabled=True, is_metric=False)
+  h_res1.update_v_cruise(make_cs(20, events=[(BT.resumeCruise, False)]), enabled=True, is_metric=False)
+  h_res1.update_v_cruise(make_cs(20), enabled=True, is_metric=False)
+  assert to_mph(h_res1) == 39, f"New-road RES must adopt 39 mph, got {to_mph(h_res1)}"
+
+  # 4. Mid-turn (steer > 25 deg), blinker ON, <25 mph road (15.5 mph OSM glitch), or Assist OFF -> safe fallback to 25 mph
+  for case_name, kw, raw_lim, fin_lim, assist_on in [
+    ("mid_turn", {"steer_deg": 35.0}, 45.0, 50.0, True),
+    ("blinker", {"blink_l": True}, 45.0, 50.0, True),
+    ("sub25_osm", {}, 15.5, 17.0, True),
+    ("assist_off", {}, 45.0, 50.0, False),
+  ]:
+    hx = cruise_mod.VCruiseHelper(CP, CP_SP)
+    hx.sla_assist_mode = assist_on
+    hx.update_speed_limit_assist(False, make_lpsp(raw_lim, fin_lim, valid=True))
+    hx.update_v_cruise(make_cs(22, **kw), enabled=False, is_metric=False)
+    hx.update_v_cruise(make_cs(22, events=[(BT.decelCruise, True)], **kw), enabled=True, is_metric=False)
+    hx.update_v_cruise(make_cs(22, events=[(BT.decelCruise, False)], **kw), enabled=True, is_metric=False)
+    hx.update_v_cruise(make_cs(22, **kw), enabled=True, is_metric=False)
+    assert to_mph(hx) == 25, f"{case_name} should fall back to 25 mph, got {to_mph(hx)}"
+
+  # 5. SpeedLimitResolver guards OSM < 25 mph speedLimitAhead typo on >= 30 mph roads
+  slr_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py").read_text(encoding="utf-8")
+  assert "not (speed_limit >= 29.5 * CV.MPH_TO_MS and next_speed_limit < 24.5 * CV.MPH_TO_MS)" in slr_src
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -4055,6 +4167,7 @@ def main():
     test_round5_audit_regressions,
     test_round6_audit_regressions,
     test_round7_audit_regressions,
+    test_local_sla_and_engage_speed_limit_adoption,
   ]
   for fn in tests:
     fn(env)

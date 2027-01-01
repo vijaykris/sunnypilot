@@ -40,7 +40,7 @@ SLA_COUNTDOWN_SHM_PATH = Path("/dev/shm/pacifica_sla_countdown.json")
 SLA_CANCEL_SHM_PATH = Path("/dev/shm/pacifica_sla_cancel")
 
 COUNTDOWN_DURATION_S = 3.0
-HIGHWAY_MIN_LIMIT_MPH = 49.5
+HIGHWAY_MIN_LIMIT_MPH = 24.5  # >= 25 mph (covers local 25-45 mph + highways; ignores < 25 mph / bad 15.5 mph OSM tags)
 MIN_DELTA_MPH = 3
 MIN_VALID_CLUSTER_MPH = 20
 MAX_VALID_CLUSTER_MPH = 89

@@ -57,9 +57,13 @@ class VCruiseHelperSP:
     self.enable_button_timers = dict(CRUISE_BUTTON_TIMER)
 
     # Speed Limit Assist
+    self.sla_assist_mode = (self.params.get("SpeedLimitMode", return_default=True) == 3)
     self.sla_state = SpeedLimitAssistState.disabled
     self.prev_sla_state = SpeedLimitAssistState.disabled
     self.has_speed_limit = False
+    self.live_speed_limit_valid = False
+    self.live_speed_limit_ms = 0.
+    self.live_speed_limit_final_kph = 0.
     self.speed_limit_final_last = 0.
     self.speed_limit_final_last_kph = 0.
     self.prev_speed_limit_final_last_kph = 0.
@@ -70,6 +74,7 @@ class VCruiseHelperSP:
     self.custom_acc_enabled = self.params.get_bool("CustomAccIncrementsEnabled")
     self.short_increment = self.params.get("CustomAccShortPressIncrement", return_default=True)
     self.long_increment = self.params.get("CustomAccLongPressIncrement", return_default=True)
+    self.sla_assist_mode = (self.params.get("SpeedLimitMode", return_default=True) == 3)
 
   def update_v_cruise_delta(self, long_press: bool, v_cruise_delta: float) -> tuple[bool, float]:
     if not self.custom_acc_enabled:
@@ -120,11 +125,32 @@ class VCruiseHelperSP:
     self._is_metric = bool(is_metric)
     resolver = LP_SP.speedLimit.resolver
     self.has_speed_limit = resolver.speedLimitValid or resolver.speedLimitLastValid
+    self.live_speed_limit_valid = bool(resolver.speedLimitValid and resolver.speedLimit > 0.0)
+    self.live_speed_limit_ms = float(resolver.speedLimit) if self.live_speed_limit_valid else 0.0
+    final_live = float(getattr(resolver, "speedLimitFinal", 0.0) or resolver.speedLimitFinalLast or 0.0)
+    self.live_speed_limit_final_kph = round(final_live * CV.MS_TO_KPH, 1) if (self.live_speed_limit_valid and final_live > 0.0) else 0.0
     self.speed_limit_final_last = LP_SP.speedLimit.resolver.speedLimitFinalLast
     self.speed_limit_final_last_kph = self.speed_limit_final_last * CV.MS_TO_KPH
     self.sla_state = LP_SP.speedLimit.assist.state
     self.req_plus, self.req_minus = compare_cluster_target(self.v_cruise_cluster_kph * CV.KPH_TO_MS,
                                                            self.speed_limit_final_last, is_metric)
+
+  def _engage_speed_limit_kph(self, CS: car.CarState, is_metric: bool) -> float | None:
+    """Return clipped target road speed limit (kph) for 1-tap engage adoption when SLA Assist is active."""
+    if not self.sla_assist_mode or not self.live_speed_limit_valid or self.live_speed_limit_final_kph <= 0.0:
+      return None
+    min_raw_ms = (39.5 * CV.KPH_TO_MS) if is_metric else (24.5 * CV.MPH_TO_MS)
+    max_raw_ms = (125.0 * CV.KPH_TO_MS) if is_metric else (75.5 * CV.MPH_TO_MS)
+    if not (min_raw_ms <= self.live_speed_limit_ms <= max_raw_ms):
+      return None
+    target_kph = float(np.clip(round(self.live_speed_limit_final_kph, 1), self._min_v_cruise_kph(is_metric), V_CRUISE_MAX))
+    v_ego_kph = float(getattr(CS, "vEgo", 0.0)) * CV.MS_TO_KPH
+    if target_kph > v_ego_kph + 1.0:
+      blinking = bool(getattr(CS, "leftBlinker", False) or getattr(CS, "rightBlinker", False))
+      steer_deg = abs(float(getattr(CS, "steeringAngleDeg", 0.0)))
+      if blinking or steer_deg > 25.0:
+        return None
+    return target_kph
 
   @property
   def update_speed_limit_final_last_changed(self) -> bool:

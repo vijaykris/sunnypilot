@@ -45,8 +45,8 @@ CRUISE_BUTTONS_PLUS = (ButtonType.accelCruise, ButtonType.resumeCruise)
 CRUISE_BUTTONS_MINUS = (ButtonType.decelCruise, ButtonType.setCruise)
 CRUISE_BUTTON_CONFIRM_HOLD = 0.5  # secs.
 HIGHWAY_ONLY_MIN_LIMIT_MS = {
-  True: 79.5 * CV.KPH_TO_MS,   # >= 80 km/h (0.5 km/h float32 rounding cushion)
-  False: 49.5 * CV.MPH_TO_MS,  # >= 50 mph (0.5 mph float32 rounding cushion)
+  True: 39.5 * CV.KPH_TO_MS,   # >= 40 km/h (0.5 km/h float32 rounding cushion)
+  False: 24.5 * CV.MPH_TO_MS,  # >= 25 mph (blocks parking lots, neighborhoods, and bad 15.5 mph OSM tags)
 }
 
 

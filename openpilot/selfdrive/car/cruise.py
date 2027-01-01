@@ -40,6 +40,7 @@ class VCruiseHelper(VCruiseHelperSP):
     self._last_engage_button = None
     self._last_engage_button_t = 0.0
     self._last_non_pcm_v_cruise_kph = None
+    self._last_non_pcm_road_limit_mph = None
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
 
@@ -90,15 +91,31 @@ class VCruiseHelper(VCruiseHelperSP):
             and self.custom_acc_enabled
             and int(np.clip(self.short_increment, 1, 10)) == 5
           )
+          sl_engage_kph = self._engage_speed_limit_kph(CS, is_metric)
+          cur_road_lim_mph = round(self.live_speed_limit_ms * CV.MS_TO_MPH) if self.live_speed_limit_valid else None
           if self._last_engage_button == ButtonType.resumeCruise:
-            if self._last_non_pcm_v_cruise_kph is not None:
+            new_road = (
+              cur_road_lim_mph is not None
+              and self._last_non_pcm_road_limit_mph is not None
+              and abs(cur_road_lim_mph - self._last_non_pcm_road_limit_mph) >= 5
+            )
+            if sl_engage_kph is not None and (self._last_non_pcm_v_cruise_kph is None or new_road):
+              self.v_cruise_kph = sl_engage_kph
+            elif self._last_non_pcm_v_cruise_kph is not None:
               self.v_cruise_kph = self._last_non_pcm_v_cruise_kph
           elif self._last_engage_button in (ButtonType.setCruise, ButtonType.accelCruise, ButtonType.decelCruise):
-            if step_5_engage:
+            if sl_engage_kph is not None:
+              self.v_cruise_kph = sl_engage_kph
+            elif step_5_engage:
               self.v_cruise_kph = self._snap_mph_up_5(CS.vEgo * CV.MS_TO_KPH)
             else:
               min_kph = self._min_v_cruise_kph(is_metric)
               self.v_cruise_kph = float(np.clip(round(CS.vEgo * CV.MS_TO_KPH, 1), min_kph, V_CRUISE_MAX))
+          elif (
+            self._last_engage_button != ButtonType.resumeCruise
+            and sl_engage_kph is not None
+          ):
+            self.v_cruise_kph = sl_engage_kph
           elif (
             self._last_engage_button != ButtonType.resumeCruise
             and step_5_engage
@@ -114,6 +131,8 @@ class VCruiseHelper(VCruiseHelperSP):
         self.update_speed_limit_assist_v_cruise_non_pcm()
         if self.v_cruise_kph not in (V_CRUISE_UNSET, -1) and self.v_cruise_kph > 0:
           self._last_non_pcm_v_cruise_kph = self.v_cruise_kph
+          if self.live_speed_limit_valid and self.live_speed_limit_ms >= (24.5 * CV.MPH_TO_MS):
+            self._last_non_pcm_road_limit_mph = round(self.live_speed_limit_ms * CV.MS_TO_MPH)
         self.v_cruise_cluster_kph = self.v_cruise_kph
       else:
         self._non_pcm_enabled_prev = False
@@ -129,6 +148,7 @@ class VCruiseHelper(VCruiseHelperSP):
       self._non_pcm_enabled_prev = False
       self._last_engage_button = None
       self._last_non_pcm_v_cruise_kph = None
+      self._last_non_pcm_road_limit_mph = None
       self.v_cruise_kph = V_CRUISE_UNSET
       self.v_cruise_cluster_kph = V_CRUISE_UNSET
 

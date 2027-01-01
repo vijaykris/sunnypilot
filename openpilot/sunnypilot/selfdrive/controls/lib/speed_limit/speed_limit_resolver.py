@@ -246,7 +246,16 @@ class SpeedLimitResolver:
     self._route_glide_latched_limit = 0.
 
     # FIXME-SP: this is not working as expected
-    if 0. < next_speed_limit < self.v_ego:
+    # Ignore noisy OSM speedLimitAhead when a TomTom route corridor is active, or on bogus <25 mph OSM tags (e.g. 25 km/h typo)
+    tomtom_route_active = bool(
+      self._tomtom_client is not None and getattr(self._tomtom_client, "_route_map", None) is not None
+    )
+    osm_ahead_sane = (
+      not tomtom_route_active
+      and 0. < next_speed_limit < self.v_ego
+      and not (speed_limit >= 29.5 * CV.MPH_TO_MS and next_speed_limit < 24.5 * CV.MPH_TO_MS)
+    )
+    if osm_ahead_sane:
       adapt_time = (next_speed_limit - self.v_ego) / LIMIT_ADAPT_ACC
       adapt_distance = self.v_ego * adapt_time + 0.5 * LIMIT_ADAPT_ACC * adapt_time ** 2
 
