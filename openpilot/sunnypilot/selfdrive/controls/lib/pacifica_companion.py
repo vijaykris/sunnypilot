@@ -3819,21 +3819,22 @@ class CompanionState:
   def set_nav_dest(self, dest: dict[str, Any]) -> dict[str, Any]:
     with self._lock:
       self._nav_dest = dict(dest)
-      return dict(self._nav_dest)
+      out = dict(self._nav_dest)
+    if out.get("lat") is not None and out.get("lon") is not None:
+      try:
+        from openpilot.common.params import Params
+        Params().put("NavDestination", json.dumps({
+          "latitude": float(out["lat"]),
+          "longitude": float(out["lon"]),
+          "place_name": str(out.get("name") or ""),
+        }))
+      except Exception:
+        pass
+    return out
 
   def _apply_remote_nav(self, nav: dict[str, Any]) -> None:
     dest = parse_maps_destination(nav)
     self.set_nav_dest(dest)
-    if dest.get("lat") is not None and dest.get("lon") is not None:
-      try:
-        from openpilot.common.params import Params
-        Params().put("NavDestination", json.dumps({
-          "latitude": float(dest["lat"]),
-          "longitude": float(dest["lon"]),
-          "place_name": str(dest.get("name") or ""),
-        }))
-      except Exception:
-        pass
 
   def get_nav_dest(self) -> dict[str, Any]:
     with self._lock:
@@ -3861,6 +3862,11 @@ class CompanionState:
       self._nav_dest = None
       self._live_maneuver = None
       self._live_maneuver_t = 0.0
+    try:
+      from openpilot.common.params import Params
+      Params().remove("NavDestination")
+    except Exception:
+      pass
 
   def is_safely_parked(self) -> bool:
     try:

@@ -2478,6 +2478,178 @@ def test_roadtrip_bridge():
   assert "setRoadtripMode(" in comp_src and "/api/roadtrip" in comp_src and "Muse Road Trip" in comp_src
 
 
+def test_tomtom_route_speed_limits():
+  import json
+  import tempfile
+  import time
+  tt = sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.tomtom_speed_limit"]
+  comp = sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.pacifica_companion"]
+
+  # 1. Exact US posted mph snaps
+  for kmh, expected in (
+    (40, 25.0), (48, 30.0), (56, 35.0), (64, 40.0), (72, 45.0),
+    (80, 50.0), (89, 55.0), (97, 60.0), (105, 65.0), (113, 70.0), (121, 75.0),
+  ):
+    assert tt._kmh_to_us_mph(kmh) == expected, f"kmh={kmh} got {tt._kmh_to_us_mph(kmh)}"
+  assert tt._kmh_to_us_mph(10) is None
+  assert tt._kmh_to_us_mph(160) is None
+
+  # 2. Route polyline: north from 37.00 -> 37.04 at lon -78.00 (~4.4 km)
+  #    points 0..2 (37.00..37.02) = 105 km/h (65 mph)
+  #    points 2..4 (37.02..37.04) = 72 km/h (45 mph)
+  sample_route = {
+    "routes": [{
+      "legs": [{
+        "points": [
+          {"latitude": 37.00, "longitude": -78.00},
+          {"latitude": 37.01, "longitude": -78.00},
+          {"latitude": 37.02, "longitude": -78.00},
+          {"latitude": 37.03, "longitude": -78.00},
+          {"latitude": 37.04, "longitude": -78.00},
+        ]
+      }],
+      "sections": [
+        {"startPointIndex": 0, "endPointIndex": 2, "sectionType": "SPEED_LIMIT", "maxSpeedLimitInKmh": 105},
+        {"startPointIndex": 2, "endPointIndex": 4, "sectionType": "SPEED_LIMIT", "maxSpeedLimitInKmh": 72},
+      ],
+    }]
+  }
+
+  rmap = tt.parse_tomtom_route_speed_limits(sample_route, 37.04, -78.00)
+  assert rmap is not None
+  assert rmap.lookup(37.005, -78.00, 0.0)[0] == 65.0
+  assert rmap.lookup(37.025, -78.00, 0.0)[0] == 45.0
+  # Perpendicular overpass (heading 90 deg off) rejected
+  assert rmap.lookup(37.005, -78.00, 90.0)[0] is None
+  # Opposite direction (heading 180 deg off) rejected
+  assert rmap.lookup(37.005, -78.00, 180.0)[0] is None
+  # Parallel road > 45 m east rejected (~90 m east)
+  mph_far, dist_far = rmap.lookup(37.005, -78.00 + 0.001, 0.0)
+  assert mph_far is None and dist_far > 45.0
+
+  # 3. End-to-end TomTomSpeedLimitClient lifecycle (fake clock + mocked HTTP)
+  dest_holder = [(37.04, -78.00)]
+  route_calls = [0]
+  revgeo_calls = [0]
+  fake_now = [1000.0]
+  orig_monotonic = tt.time.monotonic
+  tt.time.monotonic = lambda: fake_now[0]
+  with tempfile.TemporaryDirectory() as td:
+    key_file = Path(td) / "tt_key"
+    key_file.write_text("test-key", encoding="utf-8")
+    try:
+      client = tt.TomTomSpeedLimitClient(
+        key_path=key_file,
+        enabled=True,
+        nav_dest_fn=lambda: dest_holder[0],
+      )
+
+      def fake_route(olat, olon, dlat, dlon):
+        route_calls[0] += 1
+        return sample_route
+
+      def fake_revgeo(lat, lon, hdg):
+        revgeo_calls[0] += 1
+        return {
+          "addresses": [{
+            "position": f"{lat:.5f},{lon:.5f}",
+            "roadUse": ["LOCAL"],
+            "address": {"streetName": "Side Rd", "speedLimit": "35.00MPH"},
+          }]
+        }
+
+      client._fetch_route_once = fake_route
+      client._fetch_once = fake_revgeo
+
+      # Trigger initial route fetch
+      client.lookup_mph(lat=37.005, lon=-78.00, heading_deg=0.0, road_name="US 29", osm_mph=55.0, v_ego_ms=25.0)
+      deadline = orig_monotonic() + 1.5
+      while client._route_map is None and orig_monotonic() < deadline:
+        time.sleep(0.01)
+      assert client._route_map is not None and route_calls[0] == 1
+
+      # On-route lookups return exact 65 -> 45 with ZERO reverse-geocode calls
+      revgeo_before = revgeo_calls[0]
+      assert client.lookup_mph(lat=37.005, lon=-78.00, heading_deg=0.0, road_name="US 29", osm_mph=55.0, v_ego_ms=25.0) == 65.0
+      assert client.lookup_mph(lat=37.025, lon=-78.00, heading_deg=0.0, road_name="US 29", osm_mph=45.0, v_ego_ms=20.0) == 45.0
+      assert revgeo_calls[0] == revgeo_before
+
+      # Ramp road name rejected even while on-route
+      assert client.lookup_mph(lat=37.005, lon=-78.00, heading_deg=0.0, road_name="I 64 Exit Ramp", osm_mph=55.0, v_ego_ms=20.0) is None
+
+      # Blinker upward guard respected on-route
+      assert client.lookup_mph(lat=37.005, lon=-78.00, heading_deg=0.0, road_name="US 29", osm_mph=55.0, blinker_on=True, v_ego_ms=25.0) is None
+
+      # Slow frontage-road guard respected on-route (65 - 35 = 30 > 20 while going < 45 mph)
+      assert client.lookup_mph(lat=37.005, lon=-78.00, heading_deg=0.0, road_name="US 29", osm_mph=35.0, v_ego_ms=10.0) is None
+
+      # Off-route (> 65 m east) falls back to reverseGeocode and replans after hold + cooldown
+      client.lookup_mph(lat=37.015, lon=-77.998, heading_deg=0.0, road_name="Side Rd", osm_mph=35.0, v_ego_ms=15.0)
+      assert client._off_route_since_mono == fake_now[0]
+      fake_now[0] += 35.0
+      client.lookup_mph(lat=37.015, lon=-77.998, heading_deg=0.0, road_name="Side Rd", osm_mph=35.0, v_ego_ms=15.0)
+      deadline = orig_monotonic() + 1.5
+      while route_calls[0] < 2 and orig_monotonic() < deadline:
+        time.sleep(0.01)
+      assert route_calls[0] == 2
+      assert revgeo_calls[0] > revgeo_before
+
+      # Arriving within 150 m clears route map
+      fake_now[0] += 5.0
+      client.lookup_mph(lat=37.0395, lon=-78.00, heading_deg=0.0, road_name="US 29", osm_mph=35.0, v_ego_ms=10.0)
+      assert client._route_map is None
+
+      # Clearing NavDestination clears route map even far from destination
+      fake_now[0] += 35.0
+      client.lookup_mph(lat=37.005, lon=-78.00, heading_deg=0.0, road_name="US 29", osm_mph=55.0, v_ego_ms=25.0)
+      deadline = orig_monotonic() + 1.5
+      while client._route_map is None and orig_monotonic() < deadline:
+        time.sleep(0.01)
+      assert client._route_map is not None
+      dest_holder[0] = None
+      fake_now[0] += 5.0
+      client.lookup_mph(lat=37.005, lon=-78.00, heading_deg=0.0, road_name="US 29", osm_mph=55.0, v_ego_ms=25.0)
+      assert client._route_map is None
+    finally:
+      tt.time.monotonic = orig_monotonic
+
+  # 4. Companion set_nav_dest / clear_nav_dest sync NavDestination param
+  import openpilot.common.params as op_params
+  saved_params = {}
+  orig_params_cls = op_params.Params
+
+  class _FakeParams:
+    def put(self, k, v):
+      saved_params[k] = v
+
+    def remove(self, k):
+      saved_params.pop(k, None)
+
+    def get(self, k, return_default=False):
+      return saved_params.get(k)
+
+    def get_bool(self, k):
+      return False
+
+  op_params.Params = _FakeParams
+  try:
+    with tempfile.TemporaryDirectory() as td:
+      state = comp.CompanionState(
+        clips_path=Path(td) / "clips.json",
+        sign_map_path=Path(td) / "signs.json",
+        ev_ramp_path=Path(td) / "ev.txt",
+        hybrid_hud_path=Path(td) / "hud.txt",
+      )
+      state.set_nav_dest({"name": "Test Dest", "lat": 37.5, "lon": -78.2})
+      assert "NavDestination" in saved_params
+      parsed = json.loads(saved_params["NavDestination"])
+      assert parsed["latitude"] == 37.5 and parsed["longitude"] == -78.2 and parsed["place_name"] == "Test Dest"
+      state.clear_nav_dest()
+      assert "NavDestination" not in saved_params
+  finally:
+    op_params.Params = orig_params_cls
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -2494,6 +2666,7 @@ def main():
     lambda _env: test_pacifica_companion_and_personal_signs(),
     lambda _env: test_software_updater(),
     lambda _env: test_roadtrip_bridge(),
+    lambda _env: test_tomtom_route_speed_limits(),
     lambda _env: test_ondevice_chassis_health_fft(),
   ]
   for fn in tests:

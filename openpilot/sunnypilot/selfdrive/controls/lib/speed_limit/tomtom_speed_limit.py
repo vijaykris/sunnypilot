@@ -32,10 +32,20 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 DEFAULT_KEY_PATH = Path("/data/tomtom_api_key")
 TOMTOM_REVGEO_URL = "https://api.tomtom.com/search/2/reverseGeocode/{lat:.5f},{lon:.5f}.json"
+TOMTOM_ROUTE_URL = "https://api.tomtom.com/routing/1/calculateRoute/{lat1:.5f},{lon1:.5f}:{lat2:.5f},{lon2:.5f}/json"
+
+MAX_ROUTE_OFF_M = 45.0
+MAX_ROUTE_HEADING_DIFF_DEG = 40.0
+NAV_POLL_INTERVAL_S = 3.0
+ROUTE_REPLAN_OFF_M = 65.0
+ROUTE_REPLAN_HOLD_S = 8.0
+ROUTE_REPLAN_COOLDOWN_S = 30.0
+ROUTE_DEST_ARRIVED_M = 150.0
+ROUTE_DEST_CHANGE_M = 100.0
 
 MIN_POLL_INTERVAL_S = 12.0
 MIN_ROAD_CHANGE_POLL_S = 3.0
@@ -76,6 +86,181 @@ def _dist_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 def _heading_diff_deg(h1: float, h2: float) -> float:
   return abs((h1 - h2 + 180.0) % 360.0 - 180.0)
+
+
+def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+  p1, p2 = math.radians(lat1), math.radians(lat2)
+  dl = math.radians(lon2 - lon1)
+  y = math.sin(dl) * math.cos(p2)
+  x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+  return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def _kmh_to_us_mph(kmh: float) -> float | None:
+  try:
+    raw = float(kmh) * 0.621371
+  except Exception:
+    return None
+  if raw <= 0.0:
+    return None
+  nearest_5 = round(raw / 5.0) * 5.0
+  mph = nearest_5 if abs(raw - nearest_5) <= 1.25 else round(raw)
+  if MIN_TOMTOM_MPH <= mph <= 80:
+    return float(mph)
+  return None
+
+
+def _read_nav_destination_param() -> tuple[float, float] | None:
+  try:
+    from openpilot.common.params import Params
+    raw = Params().get("NavDestination")
+    if not raw:
+      return None
+    if isinstance(raw, bytes):
+      raw = raw.decode("utf-8")
+    obj = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(obj, dict):
+      return None
+    lat = float(obj["latitude"])
+    lon = float(obj["longitude"])
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+      return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+      return None
+    if abs(lat) < 0.1 and abs(lon) < 0.1:
+      return None
+    return (lat, lon)
+  except Exception:
+    return None
+
+
+class TomTomRouteSpeedMap:
+  """Compact route polyline with per-segment legal speed limits for fast O(1) amortized lookups."""
+
+  def __init__(
+    self,
+    segments: list[tuple[float, float, float, float, float, float | None]],
+    dest_lat: float,
+    dest_lon: float,
+  ) -> None:
+    self.segments = segments
+    self.dest_lat = dest_lat
+    self.dest_lon = dest_lon
+    self._last_idx = -1
+
+  def _scan_range(
+    self,
+    start: int,
+    end: int,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    cos_lat: float,
+  ) -> tuple[float | None, int, float, float]:
+    best_match_mph: float | None = None
+    best_match_idx = -1
+    best_match_dist = MAX_ROUTE_OFF_M + 1e-6
+    best_any_dist = float("inf")
+    px = lon * 111320.0 * cos_lat
+    py = lat * 110540.0
+    kx = 111320.0 * cos_lat
+    ky = 110540.0
+    segs = self.segments
+    for i in range(start, end):
+      lat1, lon1, lat2, lon2, seg_hdg, mph = segs[i]
+      x1, y1 = lon1 * kx, lat1 * ky
+      x2, y2 = lon2 * kx, lat2 * ky
+      dx, dy = x2 - x1, y2 - y1
+      seg_len_sq = dx * dx + dy * dy
+      if seg_len_sq <= 1e-9:
+        continue
+      t = ((px - x1) * dx + (py - y1) * dy) / seg_len_sq
+      if t < 0.0:
+        t = 0.0
+      elif t > 1.0:
+        t = 1.0
+      cx = x1 + t * dx
+      cy = y1 + t * dy
+      dist = math.hypot(px - cx, py - cy)
+      if dist < best_any_dist:
+        best_any_dist = dist
+      if (
+        mph is not None
+        and dist <= MAX_ROUTE_OFF_M
+        and dist < best_match_dist
+        and _heading_diff_deg(heading_deg, seg_hdg) <= MAX_ROUTE_HEADING_DIFF_DEG
+      ):
+        best_match_dist = dist
+        best_match_idx = i
+        best_match_mph = mph
+    return (best_match_mph, best_match_idx, best_match_dist, best_any_dist)
+
+  def lookup(self, lat: float, lon: float, heading_deg: float) -> tuple[float | None, float]:
+    n = len(self.segments)
+    if n == 0:
+      return (None, float("inf"))
+    cos_lat = math.cos(math.radians(lat))
+    if self._last_idx >= 0:
+      lo = max(0, self._last_idx - 25)
+      hi = min(n, self._last_idx + 80)
+      mph, idx, _md, any_d = self._scan_range(lo, hi, lat, lon, heading_deg, cos_lat)
+      if mph is not None:
+        self._last_idx = idx
+        return (mph, any_d)
+    mph, idx, _md, any_d = self._scan_range(0, n, lat, lon, heading_deg, cos_lat)
+    if mph is not None:
+      self._last_idx = idx
+    return (mph, any_d)
+
+
+def parse_tomtom_route_speed_limits(
+  data: dict[str, Any],
+  dest_lat: float,
+  dest_lon: float,
+) -> TomTomRouteSpeedMap | None:
+  """Parse TomTom calculateRoute JSON with sectionType=speedLimit into a TomTomRouteSpeedMap."""
+  try:
+    routes = (data or {}).get("routes") or []
+    if not routes:
+      return None
+    rt = routes[0]
+    pts: list[tuple[float, float]] = []
+    for leg in rt.get("legs") or []:
+      for p in leg.get("points") or []:
+        pts.append((float(p["latitude"]), float(p["longitude"])))
+    if len(pts) < 2:
+      return None
+    n_segs = len(pts) - 1
+    seg_mph: list[float | None] = [None] * n_segs
+    for sec in rt.get("sections") or []:
+      sec_type = str(sec.get("sectionType") or "").upper()
+      if sec_type not in ("SPEED_LIMIT", "SPEEDLIMIT"):
+        continue
+      raw_kmh = sec.get("maxSpeedLimitInKmh")
+      if raw_kmh is None:
+        raw_kmh = sec.get("speedLimitInKmh")
+      if raw_kmh is None:
+        continue
+      mph = _kmh_to_us_mph(raw_kmh)
+      if mph is None:
+        continue
+      start_idx = max(0, int(sec.get("startPointIndex") or 0))
+      end_idx = min(n_segs, int(sec.get("endPointIndex") or 0))
+      for i in range(start_idx, end_idx):
+        seg_mph[i] = mph
+
+    segments: list[tuple[float, float, float, float, float, float | None]] = []
+    for i in range(n_segs):
+      lat1, lon1 = pts[i]
+      lat2, lon2 = pts[i + 1]
+      if _dist_m(lat1, lon1, lat2, lon2) < 1.0:
+        continue
+      segments.append((lat1, lon1, lat2, lon2, _bearing_deg(lat1, lon1, lat2, lon2), seg_mph[i]))
+    if not segments:
+      return None
+    return TomTomRouteSpeedMap(segments, dest_lat, dest_lon)
+  except Exception:
+    return None
 
 
 def _extract_digits(text: str) -> set[str]:
@@ -198,11 +383,17 @@ def parse_tomtom_response(
 
 
 class TomTomSpeedLimitClient:
-  """Non-blocking background TomTom speed-limit client for nationwide hotspot lookups."""
+  """Non-blocking background TomTom speed-limit client (route-corridor primary + reverse-geocode fallback)."""
 
-  def __init__(self, key_path: Path = DEFAULT_KEY_PATH, enabled: bool = True) -> None:
+  def __init__(
+    self,
+    key_path: Path = DEFAULT_KEY_PATH,
+    enabled: bool = True,
+    nav_dest_fn: Callable[[], tuple[float, float] | None] | None = None,
+  ) -> None:
     self.key_path = key_path
     self.api_key = self._load_key() if enabled else ""
+    self._nav_dest_fn = nav_dest_fn if nav_dest_fn is not None else _read_nav_destination_param
     self._lock = threading.Lock()
     self._event = threading.Event()
     self._pending_req: tuple[float, float, float, str, float] | None = None
@@ -211,7 +402,17 @@ class TomTomSpeedLimitClient:
     self._last_poll_road = ""
     self._backoff_until_mono = 0.0
 
-    # Cached last verified response: (mono_t, lat, lon, heading, osm_road_name, raw_json)
+    # Route-corridor state (single TomTom calculateRoute fetch per active NavDestination)
+    self._route_map: TomTomRouteSpeedMap | None = None
+    self._route_dest: tuple[float, float] | None = None
+    self._pending_route_req: tuple[float, float, float, float] | None = None
+    self._last_nav_poll_mono = -999.0
+    self._cached_nav_dest: tuple[float, float] | None = None
+    self._last_route_req_mono = -999.0
+    self._route_backoff_until_mono = 0.0
+    self._off_route_since_mono = 0.0
+
+    # Cached last verified reverse-geocode response: (mono_t, lat, lon, heading, osm_road_name, raw_json)
     self._cached: tuple[float, float, float, float, str, dict[str, Any]] | None = None
 
     if self.api_key:
@@ -245,13 +446,45 @@ class TomTomSpeedLimitClient:
     with urllib.request.urlopen(req, timeout=4.0) as resp:
       return json.loads(resp.read().decode("utf-8"))
 
+  def _fetch_route_once(self, origin_lat: float, origin_lon: float, dest_lat: float, dest_lon: float) -> dict[str, Any]:
+    url = TOMTOM_ROUTE_URL.format(
+      lat1=origin_lat, lon1=origin_lon,
+      lat2=dest_lat, lon2=dest_lon,
+    ) + "?" + urllib.parse.urlencode({
+      "key": self.api_key,
+      "travelMode": "car",
+      "sectionType": "speedLimit",
+      "routeType": "fastest",
+    })
+    req = urllib.request.Request(url, headers={"User-Agent": "PacificaTomTomSpeedLimit/1.0"})
+    with urllib.request.urlopen(req, timeout=6.0) as resp:
+      return json.loads(resp.read().decode("utf-8"))
+
   def _worker(self) -> None:
     while True:
       self._event.wait(timeout=5.0)
       self._event.clear()
       with self._lock:
+        route_req = self._pending_route_req
+        self._pending_route_req = None
         req = self._pending_req
         self._pending_req = None
+
+      if route_req is not None:
+        olat, olon, dlat, dlon = route_req
+        try:
+          rdata = self._fetch_route_once(olat, olon, dlat, dlon)
+          rmap = parse_tomtom_route_speed_limits(rdata, dlat, dlon)
+          with self._lock:
+            cur_dest = self._route_dest
+            if cur_dest is not None and _dist_m(cur_dest[0], cur_dest[1], dlat, dlon) <= ROUTE_DEST_CHANGE_M:
+              self._route_map = rmap
+              self._route_backoff_until_mono = 0.0
+              self._off_route_since_mono = 0.0
+        except Exception:
+          with self._lock:
+            self._route_backoff_until_mono = time.monotonic() + 30.0
+
       if req is None:
         continue
       lat, lon, heading, road_name, _osm_mph = req
@@ -265,6 +498,46 @@ class TomTomSpeedLimitClient:
         with self._lock:
           self._backoff_until_mono = time.monotonic() + 30.0
 
+  def _maybe_update_route_state(self, now: float, lat: float, lon: float) -> tuple[TomTomRouteSpeedMap | None, tuple[float, float] | None]:
+    poll_nav = False
+    with self._lock:
+      if (now - self._last_nav_poll_mono) >= NAV_POLL_INTERVAL_S:
+        self._last_nav_poll_mono = now
+        poll_nav = True
+      dest = self._cached_nav_dest
+
+    if poll_nav:
+      try:
+        dest = self._nav_dest_fn()
+      except Exception:
+        dest = None
+      with self._lock:
+        self._cached_nav_dest = dest
+
+    with self._lock:
+      if dest is None or _dist_m(lat, lon, dest[0], dest[1]) <= ROUTE_DEST_ARRIVED_M:
+        self._route_map = None
+        self._route_dest = None
+        self._pending_route_req = None
+        self._off_route_since_mono = 0.0
+        return (None, None)
+
+      dest_changed = (
+        self._route_dest is None
+        or _dist_m(self._route_dest[0], self._route_dest[1], dest[0], dest[1]) > ROUTE_DEST_CHANGE_M
+      )
+      if dest_changed:
+        had_dest = self._route_dest is not None
+        if had_dest:
+          self._route_map = None
+          self._off_route_since_mono = 0.0
+        if now >= self._route_backoff_until_mono and ((not had_dest) or (now - self._last_route_req_mono) >= ROUTE_REPLAN_COOLDOWN_S):
+          self._last_route_req_mono = now
+          self._route_dest = dest
+          self._pending_route_req = (lat, lon, dest[0], dest[1])
+          self._event.set()
+      return (self._route_map, self._route_dest)
+
   def lookup_mph(
     self,
     *,
@@ -276,16 +549,42 @@ class TomTomSpeedLimitClient:
     blinker_on: bool = False,
     v_ego_ms: float = 0.0,
   ) -> float | None:
-    """Non-blocking lookup; triggers background poll when due and returns cached safe mph if valid."""
+    """Non-blocking lookup: route-corridor primary when NavDestination is active, reverseGeocode fallback otherwise."""
     if not self.api_key:
       return None
     road_clean = (road_name or "").strip()
     if _has_excluded_token(road_clean):
       return None
+
+    now = time.monotonic()
+    route_map, route_dest = self._maybe_update_route_state(now, lat, lon)
+    if route_map is not None:
+      route_mph, off_m = route_map.lookup(lat, lon, heading_deg)
+      if route_mph is not None:
+        with self._lock:
+          self._off_route_since_mono = 0.0
+        if blinker_on and osm_mph > 0.0 and route_mph > osm_mph:
+          return None
+        if osm_mph > 0.0 and (route_mph - osm_mph) > MAX_OVERRIDE_DELTA_MPH and (v_ego_ms * MS_TO_MPH) < 45.0:
+          return None
+        return float(route_mph)
+      if off_m > ROUTE_REPLAN_OFF_M and route_dest is not None and _dist_m(lat, lon, route_dest[0], route_dest[1]) > 300.0:
+        with self._lock:
+          if self._off_route_since_mono <= 0.0:
+            self._off_route_since_mono = now
+          elif (
+            (now - self._off_route_since_mono) >= ROUTE_REPLAN_HOLD_S
+            and now >= self._route_backoff_until_mono
+            and (now - self._last_route_req_mono) >= ROUTE_REPLAN_COOLDOWN_S
+          ):
+            self._last_route_req_mono = now
+            self._off_route_since_mono = 0.0
+            self._pending_route_req = (lat, lon, route_dest[0], route_dest[1])
+            self._event.set()
+
     if not road_clean and (v_ego_ms * MS_TO_MPH) < MIN_LOCAL_EGO_MPH:
       return None
 
-    now = time.monotonic()
     with self._lock:
       road_changed = road_clean != self._last_poll_road
       elapsed = now - self._last_poll_mono
