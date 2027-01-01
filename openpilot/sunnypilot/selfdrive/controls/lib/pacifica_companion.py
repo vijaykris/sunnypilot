@@ -4585,6 +4585,12 @@ def main() -> None:
     poller = _telemetry_poller
     if (Path("/data/openpilot") / ".git").exists():
       state.updater.start_background_loop(stop_event)
+    ts_start = Path("/data/tailscale/start_tailscale.sh")
+    if ts_start.is_file():
+      try:
+        subprocess.Popen(["bash", str(ts_start)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+      except Exception:
+        pass
     state.roadtrip.start_background_loop(stop_event, lambda: state.get_live(_touch=False))
 
   t = threading.Thread(target=poller, args=(state, stop_event), name="pacifica-companion-sm", daemon=True)
