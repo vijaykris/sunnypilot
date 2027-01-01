@@ -2650,6 +2650,116 @@ def test_tomtom_route_speed_limits():
     op_params.Params = orig_params_cls
 
 
+  # 5. Predictive speed-drop glide (lookup_upcoming_drop + client + SpeedLimitResolver)
+  # Straight north segment spacing: 0.001 deg lat ~= 110.5 m
+  # Points 0..10 (0..~1105 m) = 105 km/h (65 mph)
+  # Points 10..14 (1105..~1547 m) = 72 km/h (45 mph, ~442 m persistent)
+  drop_route = {
+    "routes": [{
+      "legs": [{
+        "points": [{"latitude": 37.00 + i * 0.001, "longitude": -78.00} for i in range(15)]
+      }],
+      "sections": [
+        {"startPointIndex": 0, "endPointIndex": 10, "sectionType": "SPEED_LIMIT", "maxSpeedLimitInKmh": 105},
+        {"startPointIndex": 10, "endPointIndex": 14, "sectionType": "SPEED_LIMIT", "maxSpeedLimitInKmh": 72},
+      ],
+    }]
+  }
+  drop_map = tt.parse_tomtom_route_speed_limits(drop_route, 37.014, -78.00)
+  assert drop_map is not None
+  # At ~855 m (37.00774), drop to 45 mph is ~250 m ahead
+  d_250 = drop_map.lookup_upcoming_drop(37.00774, -78.00, 0.0)
+  assert d_250 is not None and d_250[0] == 45.0 and 220.0 <= d_250[1] <= 280.0, f"got {d_250}"
+
+  # Small 5 mph drop (65 -> 60) ignored
+  small_drop_route = {
+    "routes": [{
+      "legs": [{
+        "points": [{"latitude": 37.00 + i * 0.001, "longitude": -78.00} for i in range(15)]
+      }],
+      "sections": [
+        {"startPointIndex": 0, "endPointIndex": 10, "sectionType": "SPEED_LIMIT", "maxSpeedLimitInKmh": 105},
+        {"startPointIndex": 10, "endPointIndex": 14, "sectionType": "SPEED_LIMIT", "maxSpeedLimitInKmh": 97},
+      ],
+    }]
+  }
+  small_map = tt.parse_tomtom_route_speed_limits(small_drop_route, 37.014, -78.00)
+  assert small_map is not None and small_map.lookup_upcoming_drop(37.00774, -78.00, 0.0) is None
+
+  # Short < 120 m glitch dip (65 -> 45 for ~60 m -> 65) ignored
+  glitch_route = {
+    "routes": [{
+      "legs": [{
+        "points": [
+          {"latitude": 37.0000, "longitude": -78.00},
+          {"latitude": 37.0090, "longitude": -78.00},
+          {"latitude": 37.00954, "longitude": -78.00},  # ~60 m dip
+          {"latitude": 37.0140, "longitude": -78.00},
+        ]
+      }],
+      "sections": [
+        {"startPointIndex": 0, "endPointIndex": 1, "sectionType": "SPEED_LIMIT", "maxSpeedLimitInKmh": 105},
+        {"startPointIndex": 1, "endPointIndex": 2, "sectionType": "SPEED_LIMIT", "maxSpeedLimitInKmh": 72},
+        {"startPointIndex": 2, "endPointIndex": 3, "sectionType": "SPEED_LIMIT", "maxSpeedLimitInKmh": 105},
+      ],
+    }]
+  }
+  glitch_map = tt.parse_tomtom_route_speed_limits(glitch_route, 37.014, -78.00)
+  assert glitch_map is not None and glitch_map.lookup_upcoming_drop(37.0070, -78.00, 0.0) is None
+
+  # Client guard checks (ramp + blinker suppressed)
+  with tempfile.TemporaryDirectory() as td:
+    kf = Path(td) / "tt_key"
+    kf.write_text("test-key", encoding="utf-8")
+    gclient = tt.TomTomSpeedLimitClient(
+      key_path=kf,
+      enabled=False,
+      nav_dest_fn=lambda: (37.014, -78.00),
+    )
+    gclient.api_key = "test-key"
+    gclient._route_map = drop_map
+    gclient._route_dest = (37.014, -78.00)
+    assert gclient.lookup_ahead_drop_mph(lat=37.00774, lon=-78.00, heading_deg=0.0, road_name="US 29", blinker_on=False)[0] == 45.0
+    assert gclient.lookup_ahead_drop_mph(lat=37.00774, lon=-78.00, heading_deg=0.0, road_name="I 64 Exit Ramp", blinker_on=False) is None
+    assert gclient.lookup_ahead_drop_mph(lat=37.00774, lon=-78.00, heading_deg=0.0, road_name="US 29", blinker_on=True) is None
+
+    # SpeedLimitResolver._process_map_data end-to-end (450 m -> stays 65; 250 m -> glides to 45)
+    slr_mod = sys.modules["speed_limit_resolver_mod"]
+    slr = slr_mod.SpeedLimitResolver()
+    slr._tomtom_client = gclient
+    slr._vdot_index = None
+    slr.v_ego = 65.0 * MPH_TO_MS
+    sl_src_map = slr_mod.SpeedLimitSource.map
+
+    class _FakeSubMaster:
+      def __init__(self, lat):
+        self._lat = lat
+
+      def __getitem__(self, k):
+        if k == slr._gps_location_service:
+          return types.SimpleNamespace(
+            latitude=self._lat, longitude=-78.00, bearingDeg=0.0,
+            unixTimestampMillis=int(time.monotonic() * 1000.0),
+          )
+        if k == "liveMapDataSP":
+          return types.SimpleNamespace(
+            speedLimit=65.0 * MPH_TO_MS, speedLimitValid=True,
+            speedLimitAhead=0.0, speedLimitAheadValid=False,
+            speedLimitAheadDistance=0.0, roadName="US 29",
+          )
+        if k == "carState":
+          return types.SimpleNamespace(leftBlinker=False, rightBlinker=False)
+        raise KeyError(k)
+
+    # ~450 m before drop (37.00593): outside -0.75 m/s^2 glide distance (~293 m) -> stays 65 mph
+    slr._process_map_data(_FakeSubMaster(37.00593))
+    assert round(slr.limit_solutions[sl_src_map] * MS_TO_MPH) == 65
+    # ~250 m before drop (37.00774): inside glide distance -> smoothly previews 45 mph
+    slr._process_map_data(_FakeSubMaster(37.00774))
+    assert round(slr.limit_solutions[sl_src_map] * MS_TO_MPH) == 45
+    assert 220.0 <= slr.distance_solutions[sl_src_map] <= 280.0
+
+
 def main():
   env = _install_stubs()
   tests = [

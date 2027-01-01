@@ -46,6 +46,9 @@ ROUTE_REPLAN_HOLD_S = 8.0
 ROUTE_REPLAN_COOLDOWN_S = 30.0
 ROUTE_DEST_ARRIVED_M = 150.0
 ROUTE_DEST_CHANGE_M = 100.0
+ROUTE_AHEAD_MAX_M = 550.0
+ROUTE_AHEAD_MIN_DROP_MPH = 10.0
+ROUTE_AHEAD_MIN_PERSIST_M = 120.0
 
 MIN_POLL_INTERVAL_S = 12.0
 MIN_ROAD_CHANGE_POLL_S = 3.0
@@ -139,7 +142,7 @@ class TomTomRouteSpeedMap:
 
   def __init__(
     self,
-    segments: list[tuple[float, float, float, float, float, float | None]],
+    segments: list[tuple[float, float, float, float, float, float | None, float, float]],
     dest_lat: float,
     dest_lon: float,
   ) -> None:
@@ -147,6 +150,8 @@ class TomTomRouteSpeedMap:
     self.dest_lat = dest_lat
     self.dest_lon = dest_lon
     self._last_idx = -1
+    self._last_t = 0.0
+    self._last_mph: float | None = None
 
   def _scan_range(
     self,
@@ -156,9 +161,10 @@ class TomTomRouteSpeedMap:
     lon: float,
     heading_deg: float,
     cos_lat: float,
-  ) -> tuple[float | None, int, float, float]:
+  ) -> tuple[float | None, int, float, float, float]:
     best_match_mph: float | None = None
     best_match_idx = -1
+    best_match_t = 0.0
     best_match_dist = MAX_ROUTE_OFF_M + 1e-6
     best_any_dist = float("inf")
     px = lon * 111320.0 * cos_lat
@@ -167,7 +173,7 @@ class TomTomRouteSpeedMap:
     ky = 110540.0
     segs = self.segments
     for i in range(start, end):
-      lat1, lon1, lat2, lon2, seg_hdg, mph = segs[i]
+      lat1, lon1, lat2, lon2, seg_hdg, mph, _cm0, _cm1 = segs[i]
       x1, y1 = lon1 * kx, lat1 * ky
       x2, y2 = lon2 * kx, lat2 * ky
       dx, dy = x2 - x1, y2 - y1
@@ -192,25 +198,78 @@ class TomTomRouteSpeedMap:
       ):
         best_match_dist = dist
         best_match_idx = i
+        best_match_t = t
         best_match_mph = mph
-    return (best_match_mph, best_match_idx, best_match_dist, best_any_dist)
+    return (best_match_mph, best_match_idx, best_match_t, best_match_dist, best_any_dist)
 
-  def lookup(self, lat: float, lon: float, heading_deg: float) -> tuple[float | None, float]:
+  def _locate(self, lat: float, lon: float, heading_deg: float) -> tuple[float | None, int, float, float]:
     n = len(self.segments)
     if n == 0:
-      return (None, float("inf"))
+      return (None, -1, 0.0, float("inf"))
     cos_lat = math.cos(math.radians(lat))
     if self._last_idx >= 0:
       lo = max(0, self._last_idx - 25)
       hi = min(n, self._last_idx + 80)
-      mph, idx, _md, any_d = self._scan_range(lo, hi, lat, lon, heading_deg, cos_lat)
+      mph, idx, t, _md, any_d = self._scan_range(lo, hi, lat, lon, heading_deg, cos_lat)
       if mph is not None:
         self._last_idx = idx
-        return (mph, any_d)
-    mph, idx, _md, any_d = self._scan_range(0, n, lat, lon, heading_deg, cos_lat)
+        self._last_t = t
+        self._last_mph = mph
+        return (mph, idx, t, any_d)
+    mph, idx, t, _md, any_d = self._scan_range(0, n, lat, lon, heading_deg, cos_lat)
     if mph is not None:
       self._last_idx = idx
+      self._last_t = t
+      self._last_mph = mph
+    return (mph, idx, t, any_d)
+
+  def lookup(self, lat: float, lon: float, heading_deg: float) -> tuple[float | None, float]:
+    mph, _idx, _t, any_d = self._locate(lat, lon, heading_deg)
     return (mph, any_d)
+
+  def lookup_upcoming_drop(
+    self,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    *,
+    max_lookahead_m: float = ROUTE_AHEAD_MAX_M,
+    min_drop_mph: float = ROUTE_AHEAD_MIN_DROP_MPH,
+    min_persist_m: float = ROUTE_AHEAD_MIN_PERSIST_M,
+  ) -> tuple[float, float] | None:
+    """Return (lower_mph, distance_m) for a qualifying persistent speed-limit drop ahead on-route."""
+    cur_mph, idx, t, _any_d = self._locate(lat, lon, heading_deg)
+    if cur_mph is None or idx < 0:
+      return None
+    segs = self.segments
+    cm0 = segs[idx][6]
+    cm1 = segs[idx][7]
+    car_m = cm0 + t * (cm1 - cm0)
+    n = len(segs)
+    for j in range(idx + 1, n):
+      seg_start = segs[j][6]
+      ahead_m = seg_start - car_m
+      if ahead_m > max_lookahead_m:
+        break
+      cand_mph = segs[j][5]
+      if cand_mph is None or cand_mph > (cur_mph - min_drop_mph):
+        continue
+      # Verify the lower speed limit persists for >= min_persist_m (ignore tiny glitches)
+      persist_m = 0.0
+      k = j
+      while k < n:
+        kmph = segs[k][5]
+        if kmph is None or kmph > cand_mph:
+          break
+        persist_m += segs[k][7] - segs[k][6]
+        if persist_m >= min_persist_m:
+          return (float(cand_mph), round(max(0.0, ahead_m), 1))
+        k += 1
+      if k >= n and persist_m > 0.0:
+        # Lower zone continues right to end of route
+        if persist_m >= min(min_persist_m, 60.0):
+          return (float(cand_mph), round(max(0.0, ahead_m), 1))
+    return None
 
 
 def parse_tomtom_route_speed_limits(
@@ -249,13 +308,16 @@ def parse_tomtom_route_speed_limits(
       for i in range(start_idx, end_idx):
         seg_mph[i] = mph
 
-    segments: list[tuple[float, float, float, float, float, float | None]] = []
+    segments: list[tuple[float, float, float, float, float, float | None, float, float]] = []
+    cum_m = 0.0
     for i in range(n_segs):
       lat1, lon1 = pts[i]
       lat2, lon2 = pts[i + 1]
-      if _dist_m(lat1, lon1, lat2, lon2) < 1.0:
+      seg_m = _dist_m(lat1, lon1, lat2, lon2)
+      if seg_m < 1.0:
         continue
-      segments.append((lat1, lon1, lat2, lon2, _bearing_deg(lat1, lon1, lat2, lon2), seg_mph[i]))
+      segments.append((lat1, lon1, lat2, lon2, _bearing_deg(lat1, lon1, lat2, lon2), seg_mph[i], cum_m, cum_m + seg_m))
+      cum_m += seg_m
     if not segments:
       return None
     return TomTomRouteSpeedMap(segments, dest_lat, dest_lon)
@@ -537,6 +599,26 @@ class TomTomSpeedLimitClient:
           self._pending_route_req = (lat, lon, dest[0], dest[1])
           self._event.set()
       return (self._route_map, self._route_dest)
+
+  def lookup_ahead_drop_mph(
+    self,
+    *,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    road_name: str,
+    blinker_on: bool = False,
+  ) -> tuple[float, float] | None:
+    """Non-blocking RAM read for an upcoming persistent speed-limit drop along the active TomTom route."""
+    if not self.api_key or blinker_on:
+      return None
+    if _has_excluded_token((road_name or "").strip()):
+      return None
+    with self._lock:
+      route_map = self._route_map
+    if route_map is None:
+      return None
+    return route_map.lookup_upcoming_drop(lat, lon, heading_deg)
 
   def lookup_mph(
     self,

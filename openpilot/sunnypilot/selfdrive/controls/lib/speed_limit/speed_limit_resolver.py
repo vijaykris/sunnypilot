@@ -22,6 +22,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.tomtom_speed_limit 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
 ALL_SOURCES = tuple(SpeedLimitSource.schema.enumerants.values())
+ROUTE_GLIDE_DECEL_ACC = -0.75  # m/s^2 smooth Pacifica Hybrid regen deceleration for upcoming route drops
+ROUTE_GLIDE_MAX_DIST_M = 550.0
 
 
 class SpeedLimitResolver:
@@ -146,22 +148,50 @@ class SpeedLimitResolver:
       blinker_on = bool(cs.leftBlinker or cs.rightBlinker)
     except Exception:
       pass
+    road_name = str(getattr(map_data, "roadName", "") or "")
+    heading_deg = float(getattr(gps_data, "bearingDeg", 0.0))
     speed_limit = apply_vdot_speed_limit_override(
       float(gps_data.latitude),
       float(gps_data.longitude),
-      str(getattr(map_data, "roadName", "") or ""),
+      road_name,
       float(speed_limit),
-      heading_deg=float(getattr(gps_data, "bearingDeg", 0.0)),
+      heading_deg=heading_deg,
       blinker_on=blinker_on,
       v_ego_ms=float(self.v_ego),
       statewide_index=self._vdot_index,
       tomtom_client=self._tomtom_client,
     )
+    route_ahead_ms = 0.
+    route_ahead_dist = 0.
+    if speed_limit > 0. and self._tomtom_client is not None and hasattr(self._tomtom_client, "lookup_ahead_drop_mph"):
+      drop = self._tomtom_client.lookup_ahead_drop_mph(
+        lat=float(gps_data.latitude),
+        lon=float(gps_data.longitude),
+        heading_deg=heading_deg,
+        road_name=road_name,
+        blinker_on=blinker_on,
+      )
+      if drop is not None:
+        route_ahead_ms = float(drop[0]) * CV.MPH_TO_MS
+        route_ahead_dist = float(drop[1])
     next_speed_limit = map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.
 
-    self._calculate_map_data_limits(sm, speed_limit, next_speed_limit)
+    self._calculate_map_data_limits(
+      sm,
+      speed_limit,
+      next_speed_limit,
+      route_ahead_limit=route_ahead_ms,
+      route_ahead_distance=route_ahead_dist,
+    )
 
-  def _calculate_map_data_limits(self, sm: messaging.SubMaster, speed_limit: float, next_speed_limit: float) -> None:
+  def _calculate_map_data_limits(
+    self,
+    sm: messaging.SubMaster,
+    speed_limit: float,
+    next_speed_limit: float,
+    route_ahead_limit: float = 0.,
+    route_ahead_distance: float = 0.,
+  ) -> None:
     gps_data = sm[self._gps_location_service]
     map_data = sm['liveMapDataSP']
 
@@ -170,6 +200,18 @@ class SpeedLimitResolver:
 
     self.limit_solutions[SpeedLimitSource.map] = speed_limit
     self.distance_solutions[SpeedLimitSource.map] = 0.
+
+    # Predictive speed-drop glide along active TomTom route (smooth regen decel)
+    if 0. < route_ahead_limit < self.v_ego and speed_limit > 0. and route_ahead_limit < speed_limit:
+      glide_time = (route_ahead_limit - self.v_ego) / ROUTE_GLIDE_DECEL_ACC
+      glide_dist = min(
+        ROUTE_GLIDE_MAX_DIST_M,
+        self.v_ego * glide_time + 0.5 * ROUTE_GLIDE_DECEL_ACC * glide_time ** 2,
+      )
+      if route_ahead_distance <= glide_dist:
+        self.limit_solutions[SpeedLimitSource.map] = route_ahead_limit
+        self.distance_solutions[SpeedLimitSource.map] = route_ahead_distance
+        return
 
     # FIXME-SP: this is not working as expected
     if 0. < next_speed_limit < self.v_ego:
