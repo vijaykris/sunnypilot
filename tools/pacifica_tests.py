@@ -1363,6 +1363,11 @@ def test_pacifica_companion_and_personal_signs():
     REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_acc_assist.py",
   )
   sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist"] = assist_mod
+  auto_dist_mod = _load_module(
+    "openpilot.sunnypilot.selfdrive.controls.lib.pacifica_auto_distance",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_auto_distance.py",
+  )
+  sys.modules["openpilot.sunnypilot.selfdrive.controls.lib.pacifica_auto_distance"] = auto_dist_mod
   comp = _load_module(
     "pacifica_companion_test",
     REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py",
@@ -1469,7 +1474,7 @@ def test_pacifica_companion_and_personal_signs():
         method="POST",
       )
       togs = json.loads(urllib.request.urlopen(req_tog).read().decode("utf-8"))
-      assert togs == {"ev_ramp": "off", "hybrid_hud": "off"}
+      assert togs == {"ev_ramp": "off", "hybrid_hud": "off", "auto_distance": "on"}
 
       req_rtc = urllib.request.Request(
         base + "/api/webrtc/start",
@@ -3352,6 +3357,29 @@ def test_pacifica_auto_distance():
   assert "ACC_DISTANCE_CONFIG_2" in cs_src and "manual_distance_pressed" in cs_src
   cc_src = (REPO_ROOT / "opendbc_repo/opendbc/car/chrysler/carcontroller.py").read_text(encoding="utf-8")
   assert "PacificaAutoDistance" in cc_src and "dist_inc=ad.dist_inc" in cc_src and "[1, 1, 0, None]" in cc_src
+
+  # 8b. Companion Auto Gap toggle tile & API endpoint check
+  comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")
+  assert "togAutoDist" in comp_src and "auto_distance_mode" in comp_src and "write_auto_distance_mode" in comp_src
+  comp_mod = _load_module(
+    "pacifica_companion_autodist_test",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py",
+  )
+  with tempfile.TemporaryDirectory() as td_c:
+    td_cp = Path(td_c)
+    ad_p = td_cp / "auto_distance_mode"
+    st = comp_mod.CompanionState(
+      sign_map_path=td_cp / "signs.json",
+      clips_path=td_cp / "clips.json",
+      ev_ramp_path=td_cp / "ev_mode",
+      hybrid_hud_path=td_cp / "hud_mode",
+      hybrid_shm_path=td_cp / "hud.json",
+      auto_distance_path=ad_p,
+    )
+    assert st.get_live()["auto_distance_mode"] == "on"
+    ad_mod.write_auto_distance_mode("off", ad_p)
+    st.invalidate_cache("auto_distance")
+    assert st.get_live()["auto_distance_mode"] == "off"
 
   # 9. Verify RSA-1024 signature, CRC32, and version tag of rebuilt panda_h7.bin.signed
   fw = (REPO_ROOT / "panda/board/obj/panda_h7.bin.signed").read_bytes()

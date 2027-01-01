@@ -41,6 +41,12 @@ from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import (
   write_ev_ramp_mode,
   write_hybrid_hud_mode,
 )
+from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_auto_distance import (
+  AUTO_DISTANCE_MODE_PATH,
+  AUTO_DISTANCE_MODES,
+  read_auto_distance_mode,
+  write_auto_distance_mode,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides import (
   lookup_personal_sign_entry,
   lookup_personal_sign_mph,
@@ -915,6 +921,7 @@ body.view-split #arEtaPill.open { display:inline-flex; }
         <div class="ctrl-grid">
           <button id="togEv" class="ctrl-tile" onclick="toggleOpt('ev_ramp')">EV Ramp: --</button>
           <button id="togHud" class="ctrl-tile" onclick="toggleOpt('hybrid_hud')">PAD HUD: --</button>
+          <button id="togAutoDist" class="ctrl-tile" onclick="toggleOpt('auto_distance')">Auto Gap: --</button>
           <button id="togSound" class="ctrl-tile" onclick="toggleSound()">Sound: Off</button>
           <button class="ctrl-tile" onclick="saveClip()">Save Clip</button>
         </div>
@@ -2366,6 +2373,11 @@ function applyLiveData(d) {
   const hudB = document.getElementById('togHud');
   hudB.textContent = `Hybrid HUD: ${d.hybrid_hud_mode}`;
   hudB.className = 'ctrl-tile' + (d.hybrid_hud_mode === 'on' ? ' on' : '');
+  const adB = document.getElementById('togAutoDist');
+  if (adB) {
+    adB.textContent = `Auto Gap: ${d.auto_distance_mode || 'on'}`;
+    adB.className = 'ctrl-tile' + ((d.auto_distance_mode || 'on') === 'on' ? ' on' : '');
+  }
   document.getElementById('signCnt').textContent = d.signs_count;
   syncResetOverrideBtn();
   if (d.trip) updateTripUI(d.trip);
@@ -2587,11 +2599,14 @@ async function tagSpeed(mph, snap = null) {
 }
 
 async function toggleOpt(key) {
-  const cur = key === 'ev_ramp' ? live.ev_ramp_mode : live.hybrid_hud_mode;
+  const cur = key === 'ev_ramp'
+    ? live.ev_ramp_mode
+    : (key === 'auto_distance' ? (live.auto_distance_mode || 'on') : live.hybrid_hud_mode);
   const next = cur === 'on' ? 'off' : 'on';
   await fetch('/api/toggles', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({[key]: next})});
   pollOnce();
-  toast(`${key === 'ev_ramp' ? 'EV Ramp' : 'Hybrid HUD'} -> ${next}`);
+  const label = key === 'ev_ramp' ? 'EV Ramp' : (key === 'auto_distance' ? 'Auto Gap' : 'Hybrid HUD');
+  toast(`${label} -> ${next}`);
 }
 
 async function refreshSigns() {
@@ -3590,6 +3605,7 @@ class CompanionState:
     ev_ramp_path: Path = EV_RAMP_MODE_PATH,
     hybrid_hud_path: Path = HYBRID_HUD_MODE_PATH,
     hybrid_shm_path: Path = HYBRID_HUD_SHM_PATH,
+    auto_distance_path: Path = AUTO_DISTANCE_MODE_PATH,
     telemetry_fn: Callable[[], dict[str, Any]] | None = None,
     webrtc_start_fn: Callable[[str, str], dict[str, Any]] | None = None,
     webrtc_stop_fn: Callable[[], None] | None = None,
@@ -3603,6 +3619,7 @@ class CompanionState:
     self.ev_ramp_path = ev_ramp_path
     self.hybrid_hud_path = hybrid_hud_path
     self.hybrid_shm_path = hybrid_shm_path
+    self.auto_distance_path = Path(auto_distance_path)
     self.stop_event = stop_event if stop_event is not None else threading.Event()
     self._telemetry_fn = telemetry_fn
     self._webrtc_start_fn = webrtc_start_fn
@@ -3823,6 +3840,7 @@ class CompanionState:
     self._resolve_snap_speed_limit(snap)
     snap["ev_ramp_mode"] = self._read_cached("ev_ramp", self.ev_ramp_path, lambda: read_ev_ramp_mode(self.ev_ramp_path))
     snap["hybrid_hud_mode"] = self._read_cached("hybrid_hud", self.hybrid_hud_path, lambda: read_hybrid_hud_mode(self.hybrid_hud_path))
+    snap["auto_distance_mode"] = self._read_cached("auto_distance", self.auto_distance_path, lambda: read_auto_distance_mode(self.auto_distance_path))
     snap["signs_count"] = self._read_cached("signs_count", self.sign_map_path, lambda: len(load_sign_map(self.sign_map_path)))
     snap["trip"] = self.trip.summary()
     with self._lock:
@@ -4223,9 +4241,13 @@ def make_handler(state: CompanionState):
         if "hybrid_hud" in body and body["hybrid_hud"] in HYBRID_HUD_MODES:
           write_hybrid_hud_mode(body["hybrid_hud"], path=state.hybrid_hud_path)
           state.invalidate_cache("hybrid_hud")
+        if "auto_distance" in body and body["auto_distance"] in AUTO_DISTANCE_MODES:
+          write_auto_distance_mode(body["auto_distance"], path=state.auto_distance_path)
+          state.invalidate_cache("auto_distance")
         self._send_json({
           "ev_ramp": state._read_cached("ev_ramp", state.ev_ramp_path, lambda: read_ev_ramp_mode(state.ev_ramp_path)),
           "hybrid_hud": state._read_cached("hybrid_hud", state.hybrid_hud_path, lambda: read_hybrid_hud_mode(state.hybrid_hud_path)),
+          "auto_distance": state._read_cached("auto_distance", state.auto_distance_path, lambda: read_auto_distance_mode(state.auto_distance_path)),
         })
       elif path == "/api/webrtc/start":
         try:
