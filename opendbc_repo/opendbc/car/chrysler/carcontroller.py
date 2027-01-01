@@ -36,6 +36,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       if (PacificaAutoDistance is not None and CP.carFingerprint not in (RAM_CARS | CUSW_CARS))
       else None
     )
+    self._ad_last_btn_counter = -1
+    self._ad_btn_frame = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, CC, CC_SP, CS)
@@ -116,12 +118,17 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         manual_distance_pressed=bool(getattr(CS, "manual_distance_pressed", False)),
         busy=busy,
       )
-      if (ad.dist_inc or ad.dist_dec) and not busy and (self.frame - self.last_button_frame) * DT_CTRL > 0.05:
-        self.last_button_frame = self.frame
-        can_sends.append(chryslercan.create_cruise_buttons(
-          self.packer, CS.cruise_btns, CS.button_counter + 1, 0,
-          dist_inc=ad.dist_inc, dist_dec=ad.dist_dec,
-        ))
+      if (ad.dist_inc or ad.dist_dec) and not busy:
+        if CS.button_counter != self._ad_last_btn_counter:
+          self._ad_last_btn_counter = CS.button_counter
+          self._ad_btn_frame += 1
+          btn_offset = [1, 1, 0, None][self._ad_btn_frame % 4]
+          if btn_offset is not None:
+            self.last_button_frame = self.frame
+            can_sends.append(chryslercan.create_cruise_buttons(
+              self.packer, CS.cruise_btns, CS.button_counter + btn_offset, 0,
+              dist_inc=ad.dist_inc, dist_dec=ad.dist_dec,
+            ))
 
     self.frame += 1
 

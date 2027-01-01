@@ -96,7 +96,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.cruiseState.standstill = cp_cruise.vl["DAS_3"]["ACC_STANDSTILL"] == 1
     ret.accFaulted = cp_cruise.vl["DAS_3"]["ACC_FAULTED"] != 0
     try:
-      self.acc_distance_bars = int(cp_cruise.vl["DAS_4"]["ACC_DISTANCE_CONFIG_1"])
+      self.acc_distance_bars = int(min(3, max(0, cp_cruise.vl["DAS_4"]["ACC_DISTANCE_CONFIG_2"])))
     except KeyError:
       self.acc_distance_bars = None
 

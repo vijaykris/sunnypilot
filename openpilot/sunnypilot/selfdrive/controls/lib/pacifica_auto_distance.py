@@ -1,19 +1,19 @@
 """True Dynamic Auto-Follow Distance Controller for 2023 Chrysler Pacifica Hybrid (1-4 dash bars).
 
-Pure Python (no capnp changes). Maps live vehicle speed to the stock Chrysler ACC
-following-distance bar setting (0 = 1 bar .. 3 = 4 bars) with 4 mph hysteresis and
-a 4 s dwell so the cluster never flickers around speed boundaries:
+Pure Python (no capnp changes). Uses jvePilot-proven speed bands and live
+DAS_4.ACC_DISTANCE_CONFIG_2 bar feedback (0 = 1 bar .. 3 = 4 bars) with a 3 mph
+hysteresis deadband and 3 s dwell so the cluster never flickers around boundaries:
 
-  - < 25 mph:   1 bar  (stop-and-go, blocks cut-ins)
-  - 25-52 mph:  2 bars (city / local roads)
-  - 52-68 mph:  3 bars (highway cruise)
-  - >= 68 mph:  4 bars (fast highway)
+  - < 15 mph:   1 bar  (stop-and-go, blocks cut-ins)
+  - 15-30 mph:  2 bars (slow city traffic)
+  - 30-65 mph:  3 bars (arterial / highway cruise)
+  - >= 65 mph:  4 bars (fast highway)
 
 Safety & driver-override guarantees:
   - Toggleable via /data/pacifica_auto_distance_mode ("on" / "off", default "on").
-  - Instant manual override: if the driver presses Distance+ or Distance- on the
-    steering wheel while ACC is engaged, hands control back for the rest of the
-    ACC session (resets cleanly on disengage/re-engage).
+  - Tap-to-pause / Hold-to-resume (matching jvePilot): a quick tap (< 0.5 s) of
+    Distance+ or Distance- pauses Auto-Follow for manual control; holding for
+    >= 0.5 s re-enables Auto-Follow immediately (also resets on ACC disengage).
   - Never collides with ICBM, cancel, resume, or gas override (`busy=True`).
   - Crisp 150 ms pulse with 0.75 s cooldown between steps (max 3 steps per target).
   - Feedback sanity lock: if live DAS_4 bar feedback fails to move toward the target
@@ -36,10 +36,11 @@ AUTO_DISTANCE_MODES = (
 MS_TO_MPH = 2.2369362920544
 DEFAULT_DT_CTRL = 0.01
 
-# Band boundaries (mph) separating bars 0|1, 1|2, 2|3
-BAND_THRESHOLDS_MPH = (25.0, 52.0, 68.0)
-HYST_HALF_MPH = 2.0  # +/-2 mph (4 mph total deadband per boundary)
-DWELL_S = 4.0
+# Band boundaries (mph) separating bars 0|1, 1|2, 2|3 (jvePilot defaults)
+BAND_THRESHOLDS_MPH = (15.0, 30.0, 65.0)
+HYST_HALF_MPH = 1.5  # +/-1.5 mph (3 mph total deadband per boundary)
+DWELL_S = 3.0
+MANUAL_HOLD_REENABLE_S = 0.5  # 50 frames at 100 Hz (jvePilot Tap-to-Pause / Hold-to-Resume)
 PULSE_DURATION_S = 0.15
 STEP_COOLDOWN_S = 0.75
 MAX_STEPS_PER_TRANSITION = 3
@@ -119,6 +120,9 @@ class PacificaAutoDistance:
     self._bars_before_pulse: int | None = None
     self._awaiting_feedback: bool = False
     self._unconfirmed_steps: int = 0
+    self._manual_hold_s: float = 0.0
+    self._prev_manual_pressed: bool = False
+    self._reenabled_on_hold: bool = False
 
   def _check_feedback(self, current_bars: int) -> None:
     if not self._awaiting_feedback or self._bars_before_pulse is None:
@@ -155,11 +159,25 @@ class PacificaAutoDistance:
       return AutoDistanceOutput()
 
     if manual_distance_pressed:
-      self.manual_override = True
       self._pulse_rem_s = 0.0
       self._pulse_dir = 0
       self._awaiting_feedback = False
-      return AutoDistanceOutput(manual_override=True)
+      self._bars_before_pulse = None
+      self._manual_hold_s += self.dt
+      if self.manual_override and self._manual_hold_s >= MANUAL_HOLD_REENABLE_S:
+        self.manual_override = False
+        self.feedback_locked = False
+        self._unconfirmed_steps = 0
+        self._reenabled_on_hold = True
+      self._prev_manual_pressed = True
+      return AutoDistanceOutput(manual_override=self.manual_override)
+
+    if self._prev_manual_pressed:
+      if not self._reenabled_on_hold and self._manual_hold_s < MANUAL_HOLD_REENABLE_S:
+        self.manual_override = True
+      self._manual_hold_s = 0.0
+      self._prev_manual_pressed = False
+      self._reenabled_on_hold = False
 
     if self.mode != AUTO_DISTANCE_MODE_ON or self.manual_override or self.feedback_locked:
       return AutoDistanceOutput(manual_override=self.manual_override)

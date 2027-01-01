@@ -3257,16 +3257,16 @@ def test_pacifica_auto_distance():
     REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_auto_distance.py",
   )
 
-  # 1. Speed bands + +/-2 mph hysteresis
-  assert ad_mod.desired_bar_for_speed(15.0) == 0
-  assert ad_mod.desired_bar_for_speed(40.0) == 1
-  assert ad_mod.desired_bar_for_speed(60.0) == 2
-  assert ad_mod.desired_bar_for_speed(72.0) == 3
-  # Hovering inside 50..54 deadband never flickers between 1 and 2
-  assert ad_mod.desired_bar_for_speed(53.0, prev_bar=1) == 1
-  assert ad_mod.desired_bar_for_speed(53.0, prev_bar=2) == 2
-  assert ad_mod.desired_bar_for_speed(54.5, prev_bar=1) == 2
-  assert ad_mod.desired_bar_for_speed(49.5, prev_bar=2) == 1
+  # 1. jvePilot speed bands (15 / 30 / 65 mph) + +/-1.5 mph hysteresis
+  assert ad_mod.desired_bar_for_speed(10.0) == 0
+  assert ad_mod.desired_bar_for_speed(22.0) == 1
+  assert ad_mod.desired_bar_for_speed(45.0) == 2
+  assert ad_mod.desired_bar_for_speed(70.0) == 3
+  # Hovering inside 28.5..31.5 deadband never flickers between 1 and 2
+  assert ad_mod.desired_bar_for_speed(31.0, prev_bar=1) == 1
+  assert ad_mod.desired_bar_for_speed(31.0, prev_bar=2) == 2
+  assert ad_mod.desired_bar_for_speed(32.0, prev_bar=1) == 2
+  assert ad_mod.desired_bar_for_speed(28.0, prev_bar=2) == 1
 
   with tempfile.TemporaryDirectory() as td:
     mp = Path(td) / "ad_mode"
@@ -3279,58 +3279,69 @@ def test_pacifica_auto_distance():
         last = ctrl.update(**kw)
       return last
 
-    # 2. Closed-loop multi-step: 0 -> 2 at 60 mph (bar 0 -> 1 -> 2)
-    out = step_n(1, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    # 2. Closed-loop multi-step: 0 -> 2 at 45 mph (bar 0 -> 1 -> 2)
+    out = step_n(1, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
     assert out.dist_inc is True and out.dist_dec is False and out.target_bars == 2
     # Finish 150 ms pulse, enter cooldown while DAS_4 updates to 1
-    out = step_n(14, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    out = step_n(14, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
     assert out.dist_inc is True
-    out = step_n(75, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=1)
+    out = step_n(75, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=1)
     assert out.dist_inc is False and out.dist_dec is False
     # Next step 1 -> 2 fires cleanly
-    out = step_n(1, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=1)
+    out = step_n(1, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=1)
     assert out.dist_inc is True and out.target_bars == 2
-    step_n(14, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=1)
-    out = step_n(80, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=2)
+    step_n(14, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=1)
+    out = step_n(80, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=2)
     assert out.dist_inc is False and out.dist_dec is False and not ctrl.feedback_locked
 
-    # 3. 4 s dwell before stepping on band change (60 -> 72 mph)
-    out = step_n(200, acc_enabled=True, v_ego_ms=72.0 * MPH_TO_MS, current_bars=2)
+    # 3. 3.0 s dwell before stepping on band change (45 -> 70 mph)
+    out = step_n(150, acc_enabled=True, v_ego_ms=70.0 * MPH_TO_MS, current_bars=2)
     assert out.dist_inc is False and out.target_bars == 2
-    out = step_n(205, acc_enabled=True, v_ego_ms=72.0 * MPH_TO_MS, current_bars=2)
+    out = step_n(155, acc_enabled=True, v_ego_ms=70.0 * MPH_TO_MS, current_bars=2)
     assert out.dist_inc is True and out.target_bars == 3
 
     # 4. Busy deferral: never fires while ICBM / cancel / resume active
     ctrl.reset()
-    out = step_n(50, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0, busy=True)
+    out = step_n(50, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, busy=True)
     assert out.dist_inc is False and out.dist_dec is False
 
-    # 5. Instant manual override, reset on ACC disengage/re-engage
+    # 5. Tap-to-Pause (< 0.5 s) and Hold-to-Resume (>= 0.5 s), plus ACC disengage reset
     ctrl.reset()
-    out = ctrl.update(acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=True)
+    # Short tap (10 frames = 0.1 s) then release -> pauses Auto-Follow
+    step_n(10, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=True)
+    out = ctrl.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=False)
     assert out.manual_override is True and out.dist_inc is False
-    out = step_n(100, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    out = step_n(100, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
     assert out.manual_override is True and out.dist_inc is False
-    ctrl.update(acc_enabled=False, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    # Hold >= 0.5 s (52 frames) while paused -> re-enables immediately without disengaging ACC
+    out = step_n(52, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=True)
+    assert out.manual_override is False
+    out = ctrl.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=False)
+    assert out.manual_override is False and out.dist_inc is True
+    # Short tap pauses again, ACC disengage resets cleanly
+    step_n(5, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=True)
+    ctrl.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=False)
+    assert ctrl.manual_override is True
+    ctrl.update(acc_enabled=False, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
     assert ctrl.manual_override is False
-    assert ctrl.update(acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0).dist_inc is True
+    assert ctrl.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0).dist_inc is True
 
     # 6. Feedback sanity lock: 2 unconfirmed pulses lock out session (zero spam!)
     ctrl.reset()
-    step_n(1, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
-    step_n(89, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)  # pulse 1 + cooldown unconfirmed
+    step_n(1, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
+    step_n(89, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)  # pulse 1 + cooldown unconfirmed
     assert not ctrl.feedback_locked
-    step_n(1, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
-    step_n(89, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)  # pulse 2 + cooldown unconfirmed
+    step_n(1, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
+    step_n(89, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)  # pulse 2 + cooldown unconfirmed
     assert ctrl.feedback_locked
-    out = step_n(100, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    out = step_n(100, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
     assert out.dist_inc is False and out.dist_dec is False
 
     # 7. Mode toggle off disables controller completely
     ad_mod.write_auto_distance_mode("off", mp)
     ctrl_off = ad_mod.PacificaAutoDistance(dt=0.01, mode_path=mp)
-    out = step_n(50, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
-    assert ctrl_off.update(acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0).dist_inc is False
+    out = step_n(50, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
+    assert ctrl_off.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0).dist_inc is False
 
   # 8. Static checks on chrysler.h, chryslercan.py, carstate.py, carcontroller.py
   ch_src = (REPO_ROOT / "opendbc_repo/opendbc/safety/modes/chrysler.h").read_text(encoding="utf-8")
@@ -3338,9 +3349,9 @@ def test_pacifica_auto_distance():
   can_src = (REPO_ROOT / "opendbc_repo/opendbc/car/chrysler/chryslercan.py").read_text(encoding="utf-8")
   assert "ACC_Distance_Inc" in can_src and "ACC_Distance_Dec" in can_src
   cs_src = (REPO_ROOT / "opendbc_repo/opendbc/car/chrysler/carstate.py").read_text(encoding="utf-8")
-  assert "ACC_DISTANCE_CONFIG_1" in cs_src and "manual_distance_pressed" in cs_src
+  assert "ACC_DISTANCE_CONFIG_2" in cs_src and "manual_distance_pressed" in cs_src
   cc_src = (REPO_ROOT / "opendbc_repo/opendbc/car/chrysler/carcontroller.py").read_text(encoding="utf-8")
-  assert "PacificaAutoDistance" in cc_src and "dist_inc=ad.dist_inc" in cc_src
+  assert "PacificaAutoDistance" in cc_src and "dist_inc=ad.dist_inc" in cc_src and "[1, 1, 0, None]" in cc_src
 
   # 9. Verify RSA-1024 signature, CRC32, and version tag of rebuilt panda_h7.bin.signed
   fw = (REPO_ROOT / "panda/board/obj/panda_h7.bin.signed").read_bytes()
