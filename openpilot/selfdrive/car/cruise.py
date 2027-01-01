@@ -178,19 +178,25 @@ class VCruiseHelper(VCruiseHelperSP):
       return
 
     pre_button_v_cruise_kph = self.v_cruise_kph
-    step_5_imperial = (
+    jve_inverted_imperial = (
       not is_metric
       and self.custom_acc_enabled
-      and int(np.clip(self.long_increment if long_press else self.short_increment, 1, 10)) == 5
+      and int(np.clip(self.short_increment, 1, 10)) == 5
     )
-    if step_5_imperial:
+    if jve_inverted_imperial:
       v_mph = round(self.v_cruise_kph * CV.KPH_TO_MS * CV.MS_TO_MPH)
-      if button_type == ButtonType.accelCruise:
-        next_mph = ((v_mph // 5) + 1) * 5
-      elif long_press:
-        next_mph = max(int(self.v_cruise_min), ((v_mph - 1) // 5) * 5)
+      if long_press:
+        # jvePilot inverted mapping: 0.5 s hold fine-tunes by exact +/-1 mph
+        if button_type == ButtonType.accelCruise:
+          next_mph = v_mph + 1
+        else:
+          next_mph = max(int(self.v_cruise_min), v_mph - 1)
       else:
-        next_mph = max(int(self.v_cruise_min), v_mph - 1)
+        # jvePilot inverted mapping: quick tap jumps to next/prev 5 mph multiple (+/-5 mph)
+        if button_type == ButtonType.accelCruise:
+          next_mph = ((v_mph // 5) + 1) * 5
+        else:
+          next_mph = max(int(self.v_cruise_min), ((v_mph - 1) // 5) * 5)
       self.v_cruise_kph = next_mph * CV.MPH_TO_KPH
     else:
       long_press, v_cruise_delta = VCruiseHelperSP.update_v_cruise_delta(self, long_press, v_cruise_delta)
@@ -212,7 +218,7 @@ class VCruiseHelper(VCruiseHelperSP):
       )
     )
     if jump_to_ego:
-      target_kph = self._snap_mph_up_5(v_ego_kph) if step_5_imperial else v_ego_kph
+      target_kph = self._snap_mph_up_5(v_ego_kph) if (jve_inverted_imperial and not long_press) else v_ego_kph
       self.v_cruise_kph = max(self.v_cruise_kph, target_kph)
 
     self.v_cruise_kph = float(np.clip(round(self.v_cruise_kph, 1), self._min_v_cruise_kph(is_metric), V_CRUISE_MAX))

@@ -872,35 +872,39 @@ def test_acc_five_mph_snap_and_increments(env):
     tap(BT.accelCruise)
     assert to_mph(h) == exp, f"+5 tap expected {exp}, got {to_mph(h)}"
 
-  # Short-press - steps by exact -1 mph (90 -> 89 -> 88), then + snaps back to 90
-  tap(BT.decelCruise)
-  assert to_mph(h) == 89, f"-1 tap expected 89, got {to_mph(h)}"
-  tap(BT.decelCruise)
-  assert to_mph(h) == 88, f"-1 tap expected 88, got {to_mph(h)}"
+  # jvePilot inverted mapping: long-press (0.5 s) steps exact +/-1 mph (90 -> 89 -> 88), quick tap + snaps back to 90
+  hold(BT.decelCruise)
+  assert to_mph(h) == 89, f"Long-press -1 expected 89, got {to_mph(h)}"
+  hold(BT.decelCruise)
+  assert to_mph(h) == 88, f"Long-press -1 expected 88, got {to_mph(h)}"
   tap(BT.accelCruise)
-  assert to_mph(h) == 90, f"+5 snap from 88 expected 90, got {to_mph(h)}"
+  assert to_mph(h) == 90, f"Short-press +5 snap from 88 expected 90, got {to_mph(h)}"
 
-  # Long-press - drops by -5 mph from 90 -> 85, and from 83 snaps down to 80
-  hold(BT.decelCruise)
-  assert to_mph(h) == 85, f"Long-press -5 from 90 expected 85, got {to_mph(h)}"
-  tap(BT.decelCruise)  # 84
-  tap(BT.decelCruise)  # 83
+  # Short-press - drops by -5 mph from 90 -> 85, and from 83 snaps down to 80
+  tap(BT.decelCruise)
+  assert to_mph(h) == 85, f"Short-press -5 from 90 expected 85, got {to_mph(h)}"
+  hold(BT.decelCruise)  # 84
+  hold(BT.decelCruise)  # 83
   assert to_mph(h) == 83
-  hold(BT.decelCruise)
-  assert to_mph(h) == 80, f"Long-press -5 from 83 expected 80, got {to_mph(h)}"
+  tap(BT.decelCruise)
+  assert to_mph(h) == 80, f"Short-press -5 from 83 expected 80, got {to_mph(h)}"
 
-  # Walk down to 20 mph floor via long-press -, verify 20 mph floor on both short & long -
+  # Walk down to 20 mph floor via short-press -, verify 20 mph floor on both short & long -
   for exp in range(75, 15, -5):
-    hold(BT.decelCruise)
-    assert to_mph(h) == exp, f"Long-press -5 expected {exp}, got {to_mph(h)}"
+    tap(BT.decelCruise)
+    assert to_mph(h) == exp, f"Short-press -5 expected {exp}, got {to_mph(h)}"
   tap(BT.decelCruise)
   assert to_mph(h) == 20, f"Short-press - floor expected 20, got {to_mph(h)}"
   hold(BT.decelCruise)
   assert to_mph(h) == 20, f"Long-press - floor expected 20, got {to_mph(h)}"
 
-  # 3. Long-press +5 (20 -> 25 -> 30)
+  # 3. Long-press +1 (20 -> 21 -> 22), then quick tap +5 snaps to 25
   hold(BT.accelCruise)
-  assert to_mph(h) == 25, f"Long-press +5 expected 25, got {to_mph(h)}"
+  assert to_mph(h) == 21, f"Long-press +1 expected 21, got {to_mph(h)}"
+  hold(BT.accelCruise)
+  assert to_mph(h) == 22, f"Long-press +1 expected 22, got {to_mph(h)}"
+  tap(BT.accelCruise)
+  assert to_mph(h) == 25, f"Short-press +5 snap from 22 expected 25, got {to_mph(h)}"
 
   # 4. Gas-pressed SET- at 52 mph rounds UP to 55 mph; at 18 mph rounds UP to 25 mph
   h.update_v_cruise(make_cs(25, v_ego_mph=52, events=[(BT.decelCruise, True)], gas=True), enabled=True, is_metric=False)
@@ -960,7 +964,7 @@ def test_acc_five_mph_snap_and_increments(env):
     h_gas.update_v_cruise(make_cs(30, v_ego_mph=52, events=[(BT.accelCruise, False)], gas=release_gas), enabled=True, is_metric=False)
     assert to_mph(h_gas) == 55, f"Gas-override SET+ (release_gas={release_gas}) expected 55, got {to_mph(h_gas)}"
 
-  # 10. No false jump on SET- when below set speed with recent gas (55 -> 54 mph at vEgo 52 mph)
+  # 10. No false jump on SET- when below set speed with recent gas (55 -> 50 mph at vEgo 52 mph)
   h_dn = cruise_mod.VCruiseHelper(CP, CP_SP)
   h_dn.update_v_cruise(make_cs(0), enabled=False, is_metric=False)
   h_dn.update_v_cruise(make_cs(55, v_ego_mph=55, events=[(BT.decelCruise, True)]), enabled=True, is_metric=False)
@@ -969,7 +973,7 @@ def test_acc_five_mph_snap_and_increments(env):
   h_dn.update_v_cruise(make_cs(55, v_ego_mph=52, gas=True), enabled=True, is_metric=False)
   h_dn.update_v_cruise(make_cs(55, v_ego_mph=52, events=[(BT.decelCruise, True)], gas=False), enabled=True, is_metric=False)
   h_dn.update_v_cruise(make_cs(55, v_ego_mph=52, events=[(BT.decelCruise, False)], gas=False), enabled=True, is_metric=False)
-  assert to_mph(h_dn) == 54, f"SET- below set speed with recent gas expected 54, got {to_mph(h_dn)}"
+  assert to_mph(h_dn) == 50, f"SET- below set speed with recent gas expected 50, got {to_mph(h_dn)}"
 
   # 11. Exact seg51 scenario: engaged at 64 mph, lifted off gas > 1.0s ago at 72.7 mph, tap SET+ -> jumps straight to 75 mph
   h_seg51 = cruise_mod.VCruiseHelper(CP, CP_SP)
@@ -994,7 +998,7 @@ def test_acc_five_mph_snap_and_increments(env):
   h_norm.update_v_cruise(make_cs(45, v_ego_mph=48, events=[(BT.accelCruise, False)], gas=False), enabled=True, is_metric=False)
   assert to_mph(h_norm) == 50, f"SET+ at 48 mph over 45 mph expected 50, got {to_mph(h_norm)}"
 
-  # 12. SET- right after lifting off gas while vEgo > vCruise (53 > 50 mph) -> drops to 49 mph, never jumps to 55
+  # 12. SET- right after lifting off gas while vEgo > vCruise (53 > 50 mph) -> drops to 45 mph, never jumps to 55
   h_lift = cruise_mod.VCruiseHelper(CP, CP_SP)
   h_lift.update_v_cruise(make_cs(0), enabled=False, is_metric=False)
   h_lift.update_v_cruise(make_cs(50, v_ego_mph=50, events=[(BT.decelCruise, True)]), enabled=True, is_metric=False)
@@ -1006,7 +1010,7 @@ def test_acc_five_mph_snap_and_increments(env):
     h_lift.update_v_cruise(make_cs(50, v_ego_mph=53, gas=False), enabled=True, is_metric=False)
   h_lift.update_v_cruise(make_cs(50, v_ego_mph=53, events=[(BT.decelCruise, True)], gas=False), enabled=True, is_metric=False)
   h_lift.update_v_cruise(make_cs(50, v_ego_mph=53, events=[(BT.decelCruise, False)], gas=False), enabled=True, is_metric=False)
-  assert to_mph(h_lift) == 49, f"SET- right after lifting off gas expected 49, got {to_mph(h_lift)}"
+  assert to_mph(h_lift) == 45, f"SET- right after lifting off gas expected 45, got {to_mph(h_lift)}"
 
   # 13. Stale DAS_4 guard works even when custom_acc_enabled=False (35 mph stale at 52 mph vEgo -> 52 mph)
   h_off_stale = cruise_mod.VCruiseHelper(CP, CP_SP)
