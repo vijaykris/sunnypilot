@@ -36,7 +36,7 @@ from typing import Any, Callable
 
 DEFAULT_KEY_PATH = Path("/data/tomtom_api_key")
 TOMTOM_REVGEO_URL = "https://api.tomtom.com/search/2/reverseGeocode/{lat:.5f},{lon:.5f}.json"
-TOMTOM_ROUTE_URL = "https://api.tomtom.com/routing/1/calculateRoute/{lat1:.5f},{lon1:.5f}:{lat2:.5f},{lon2:.5f}/json"
+TOMTOM_ROUTE_URL = "https://api.tomtom.com/routing/1/calculateRoute/{coords}/json"
 
 MAX_ROUTE_OFF_M = 45.0
 MAX_ROUTE_HEADING_DIFF_DEG = 40.0
@@ -113,7 +113,45 @@ def _kmh_to_us_mph(kmh: float) -> float | None:
   return None
 
 
-def _read_nav_destination_param() -> tuple[float, float] | None:
+def _normalize_nav_dest(raw: Any) -> tuple[float, float, tuple[tuple[float, float], ...]] | None:
+  """Normalize either (lat, lon) or (lat, lon, via_pts) into a canonical 3-tuple."""
+  if not raw or not isinstance(raw, (tuple, list)) or len(raw) < 2:
+    return None
+  try:
+    lat = float(raw[0])
+    lon = float(raw[1])
+  except Exception:
+    return None
+  if not (math.isfinite(lat) and math.isfinite(lon)):
+    return None
+  if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+    return None
+  if abs(lat) < 0.1 and abs(lon) < 0.1:
+    return None
+  via: list[tuple[float, float]] = []
+  if len(raw) >= 3 and isinstance(raw[2], (tuple, list)):
+    for wp in raw[2]:
+      if isinstance(wp, (tuple, list)) and len(wp) >= 2:
+        try:
+          wla, wlo = float(wp[0]), float(wp[1])
+          if math.isfinite(wla) and math.isfinite(wlo) and -90.0 <= wla <= 90.0 and -180.0 <= wlo <= 180.0:
+            via.append((round(wla, 6), round(wlo, 6)))
+        except Exception:
+          continue
+      elif isinstance(wp, dict):
+        try:
+          wla = float(wp.get("latitude") if "latitude" in wp else wp["lat"])
+          wlo = float(wp.get("longitude") if "longitude" in wp else wp["lon"])
+          if math.isfinite(wla) and math.isfinite(wlo) and -90.0 <= wla <= 90.0 and -180.0 <= wlo <= 180.0:
+            via.append((round(wla, 6), round(wlo, 6)))
+        except Exception:
+          continue
+      if len(via) >= 8:
+        break
+  return (lat, lon, tuple(via))
+
+
+def _read_nav_destination_param() -> tuple[float, float, tuple[tuple[float, float], ...]] | None:
   try:
     from openpilot.common.params import Params
     raw = Params().get("NavDestination")
@@ -124,15 +162,7 @@ def _read_nav_destination_param() -> tuple[float, float] | None:
     obj = json.loads(raw) if isinstance(raw, str) else raw
     if not isinstance(obj, dict):
       return None
-    lat = float(obj["latitude"])
-    lon = float(obj["longitude"])
-    if not (math.isfinite(lat) and math.isfinite(lon)):
-      return None
-    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-      return None
-    if abs(lat) < 0.1 and abs(lon) < 0.1:
-      return None
-    return (lat, lon)
+    return _normalize_nav_dest((obj["latitude"], obj["longitude"], obj.get("waypoints") or ()))
   except Exception:
     return None
 
@@ -467,9 +497,10 @@ class TomTomSpeedLimitClient:
     # Route-corridor state (single TomTom calculateRoute fetch per active NavDestination)
     self._route_map: TomTomRouteSpeedMap | None = None
     self._route_dest: tuple[float, float] | None = None
-    self._pending_route_req: tuple[float, float, float, float] | None = None
+    self._route_via: tuple[tuple[float, float], ...] = ()
+    self._pending_route_req: tuple[float, float, float, float, tuple[tuple[float, float], ...]] | None = None
     self._last_nav_poll_mono = -999.0
-    self._cached_nav_dest: tuple[float, float] | None = None
+    self._cached_nav_dest: tuple[float, float, tuple[tuple[float, float], ...]] | None = None
     self._last_route_req_mono = -999.0
     self._route_backoff_until_mono = 0.0
     self._off_route_since_mono = 0.0
@@ -508,16 +539,34 @@ class TomTomSpeedLimitClient:
     with urllib.request.urlopen(req, timeout=4.0) as resp:
       return json.loads(resp.read().decode("utf-8"))
 
-  def _fetch_route_once(self, origin_lat: float, origin_lon: float, dest_lat: float, dest_lon: float) -> dict[str, Any]:
-    url = TOMTOM_ROUTE_URL.format(
-      lat1=origin_lat, lon1=origin_lon,
-      lat2=dest_lat, lon2=dest_lon,
-    ) + "?" + urllib.parse.urlencode({
+  def _format_route_url(
+    self,
+    origin_lat: float,
+    origin_lon: float,
+    dest_lat: float,
+    dest_lon: float,
+    via_pts: tuple[tuple[float, float], ...] = (),
+  ) -> str:
+    coords = ":".join(
+      f"{la:.5f},{lo:.5f}"
+      for la, lo in ([(origin_lat, origin_lon)] + list(via_pts) + [(dest_lat, dest_lon)])
+    )
+    return TOMTOM_ROUTE_URL.format(coords=coords) + "?" + urllib.parse.urlencode({
       "key": self.api_key,
       "travelMode": "car",
       "sectionType": "speedLimit",
       "routeType": "fastest",
     })
+
+  def _fetch_route_once(
+    self,
+    origin_lat: float,
+    origin_lon: float,
+    dest_lat: float,
+    dest_lon: float,
+    via_pts: tuple[tuple[float, float], ...] = (),
+  ) -> dict[str, Any]:
+    url = self._format_route_url(origin_lat, origin_lon, dest_lat, dest_lon, via_pts)
     req = urllib.request.Request(url, headers={"User-Agent": "PacificaTomTomSpeedLimit/1.0"})
     with urllib.request.urlopen(req, timeout=6.0) as resp:
       return json.loads(resp.read().decode("utf-8"))
@@ -533,13 +582,24 @@ class TomTomSpeedLimitClient:
         self._pending_req = None
 
       if route_req is not None:
-        olat, olon, dlat, dlon = route_req
+        if len(route_req) == 5:
+          olat, olon, dlat, dlon, via_pts = route_req
+        else:
+          olat, olon, dlat, dlon = route_req[:4]
+          via_pts = ()
         try:
-          rdata = self._fetch_route_once(olat, olon, dlat, dlon)
+          if via_pts:
+            rdata = self._fetch_route_once(olat, olon, dlat, dlon, via_pts)
+          else:
+            rdata = self._fetch_route_once(olat, olon, dlat, dlon)
           rmap = parse_tomtom_route_speed_limits(rdata, dlat, dlon)
           with self._lock:
             cur_dest = self._route_dest
-            if cur_dest is not None and _dist_m(cur_dest[0], cur_dest[1], dlat, dlon) <= ROUTE_DEST_CHANGE_M:
+            if (
+              cur_dest is not None
+              and _dist_m(cur_dest[0], cur_dest[1], dlat, dlon) <= ROUTE_DEST_CHANGE_M
+              and self._route_via == via_pts
+            ):
               self._route_map = rmap
               self._route_backoff_until_mono = 0.0
               self._off_route_since_mono = 0.0
@@ -560,7 +620,12 @@ class TomTomSpeedLimitClient:
         with self._lock:
           self._backoff_until_mono = time.monotonic() + 30.0
 
-  def _maybe_update_route_state(self, now: float, lat: float, lon: float) -> tuple[TomTomRouteSpeedMap | None, tuple[float, float] | None]:
+  def _maybe_update_route_state(
+    self,
+    now: float,
+    lat: float,
+    lon: float,
+  ) -> tuple[TomTomRouteSpeedMap | None, tuple[float, float] | None, tuple[tuple[float, float], ...]]:
     poll_nav = False
     with self._lock:
       if (now - self._last_nav_poll_mono) >= NAV_POLL_INTERVAL_S:
@@ -570,7 +635,7 @@ class TomTomSpeedLimitClient:
 
     if poll_nav:
       try:
-        dest = self._nav_dest_fn()
+        dest = _normalize_nav_dest(self._nav_dest_fn())
       except Exception:
         dest = None
       with self._lock:
@@ -580,25 +645,30 @@ class TomTomSpeedLimitClient:
       if dest is None or _dist_m(lat, lon, dest[0], dest[1]) <= ROUTE_DEST_ARRIVED_M:
         self._route_map = None
         self._route_dest = None
+        self._route_via = ()
         self._pending_route_req = None
         self._off_route_since_mono = 0.0
-        return (None, None)
+        return (None, None, ())
 
+      dest_pt = (dest[0], dest[1])
+      via_pts = tuple(w for w in dest[2] if _dist_m(lat, lon, w[0], w[1]) > 250.0)
       dest_changed = (
         self._route_dest is None
-        or _dist_m(self._route_dest[0], self._route_dest[1], dest[0], dest[1]) > ROUTE_DEST_CHANGE_M
+        or _dist_m(self._route_dest[0], self._route_dest[1], dest_pt[0], dest_pt[1]) > ROUTE_DEST_CHANGE_M
       )
-      if dest_changed:
+      via_changed = (self._route_dest is not None) and (via_pts != self._route_via)
+      if dest_changed or via_changed:
         had_dest = self._route_dest is not None
         if had_dest:
           self._route_map = None
           self._off_route_since_mono = 0.0
-        if now >= self._route_backoff_until_mono and ((not had_dest) or (now - self._last_route_req_mono) >= ROUTE_REPLAN_COOLDOWN_S):
+        if now >= self._route_backoff_until_mono and ((not had_dest) or via_changed or (now - self._last_route_req_mono) >= ROUTE_REPLAN_COOLDOWN_S):
           self._last_route_req_mono = now
-          self._route_dest = dest
-          self._pending_route_req = (lat, lon, dest[0], dest[1])
+          self._route_dest = dest_pt
+          self._route_via = via_pts
+          self._pending_route_req = (lat, lon, dest_pt[0], dest_pt[1], via_pts)
           self._event.set()
-      return (self._route_map, self._route_dest)
+      return (self._route_map, self._route_dest, self._route_via)
 
   def lookup_ahead_drop_mph(
     self,
@@ -639,7 +709,7 @@ class TomTomSpeedLimitClient:
       return None
 
     now = time.monotonic()
-    route_map, route_dest = self._maybe_update_route_state(now, lat, lon)
+    route_map, route_dest, route_via = self._maybe_update_route_state(now, lat, lon)
     if route_map is not None:
       route_mph, off_m = route_map.lookup(lat, lon, heading_deg)
       if route_mph is not None:
@@ -661,7 +731,9 @@ class TomTomSpeedLimitClient:
           ):
             self._last_route_req_mono = now
             self._off_route_since_mono = 0.0
-            self._pending_route_req = (lat, lon, route_dest[0], route_dest[1])
+            remaining_via = tuple(w for w in route_via if _dist_m(lat, lon, w[0], w[1]) > 250.0)
+            self._route_via = remaining_via
+            self._pending_route_req = (lat, lon, route_dest[0], route_dest[1], remaining_via)
             self._event.set()
 
     if not road_clean and (v_ego_ms * MS_TO_MPH) < MIN_LOCAL_EGO_MPH:

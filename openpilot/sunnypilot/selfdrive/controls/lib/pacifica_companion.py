@@ -188,6 +188,29 @@ def parse_carplay_ocr(text: str) -> dict[str, Any] | None:
   }
 
 
+def _normalize_waypoints(raw: Any, max_stops: int = 8) -> list[dict[str, Any]]:
+  if not isinstance(raw, list):
+    return []
+  out: list[dict[str, Any]] = []
+  for item in raw:
+    if not isinstance(item, dict):
+      continue
+    try:
+      lat = float(item.get("lat") if "lat" in item else item["latitude"])
+      lon = float(item.get("lon") if "lon" in item else item["longitude"])
+    except Exception:
+      continue
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+      continue
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+      continue
+    name = str(item.get("name") or item.get("place_name") or "").strip()[:80]
+    out.append({"name": name, "lat": round(lat, 6), "lon": round(lon, 6)})
+    if len(out) >= max_stops:
+      break
+  return out
+
+
 def parse_maps_destination(payload: dict[str, Any]) -> dict[str, Any]:
   """Parse Apple Maps / Google Maps share links, CarPlay OCR text, direct lat/lon, or plain queries."""
   if "lat" in payload and "lon" in payload and payload["lat"] not in (None, "") and payload["lon"] not in (None, ""):
@@ -195,7 +218,11 @@ def parse_maps_destination(payload: dict[str, Any]) -> dict[str, Any]:
     if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
       raise ValueError("invalid lat/lon")
     name = str(payload.get("name") or payload.get("q") or f"{lat:.4f}, {lon:.4f}").strip()
-    return {"active": True, "lat": round(lat, 6), "lon": round(lon, 6), "name": name[:80], "query": ""}
+    out: dict[str, Any] = {"active": True, "lat": round(lat, 6), "lon": round(lon, 6), "name": name[:80], "query": ""}
+    wps = _normalize_waypoints(payload.get("waypoints"))
+    if wps:
+      out["waypoints"] = wps
+    return out
 
   if payload.get("ocr_text"):
     parsed_ocr = parse_carplay_ocr(str(payload["ocr_text"]))
@@ -3823,11 +3850,18 @@ class CompanionState:
     if out.get("lat") is not None and out.get("lon") is not None:
       try:
         from openpilot.common.params import Params
-        Params().put("NavDestination", json.dumps({
+        param_obj: dict[str, Any] = {
           "latitude": float(out["lat"]),
           "longitude": float(out["lon"]),
           "place_name": str(out.get("name") or ""),
-        }))
+        }
+        wps = _normalize_waypoints(out.get("waypoints"))
+        if wps:
+          param_obj["waypoints"] = [
+            {"latitude": w["lat"], "longitude": w["lon"], "place_name": w["name"]}
+            for w in wps
+          ]
+        Params().put("NavDestination", json.dumps(param_obj))
       except Exception:
         pass
     return out

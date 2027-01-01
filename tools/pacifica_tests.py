@@ -2759,6 +2759,90 @@ def test_tomtom_route_speed_limits():
     assert round(slr.limit_solutions[sl_src_map] * MS_TO_MPH) == 45
     assert 220.0 <= slr.distance_solutions[sl_src_map] <= 280.0
 
+  # 6. Multi-stop waypoints end-to-end (companion -> NavDestination -> TomTom URL -> waypoint update)
+  parsed_ms = comp.parse_maps_destination({
+    "name": "Summit Park",
+    "lat": 37.30,
+    "lon": -78.00,
+    "waypoints": [
+      {"name": "Midway Stop", "lat": 37.15, "lon": -78.00},
+      {"name": "Bad", "lat": 999.0, "lon": -78.00},
+    ],
+  })
+  assert len(parsed_ms.get("waypoints") or []) == 1
+  assert parsed_ms["waypoints"][0]["name"] == "Midway Stop"
+
+  import openpilot.common.params as op_params
+  ms_params = {}
+  orig_params_cls2 = op_params.Params
+
+  class _FakeParamsMS:
+    def put(self, k, v):
+      ms_params[k] = v
+
+    def remove(self, k):
+      ms_params.pop(k, None)
+
+    def get(self, k, return_default=False):
+      return ms_params.get(k)
+
+    def get_bool(self, k):
+      return False
+
+  op_params.Params = _FakeParamsMS
+  try:
+    with tempfile.TemporaryDirectory() as td:
+      st2 = comp.CompanionState(
+        clips_path=Path(td) / "clips.json",
+        sign_map_path=Path(td) / "signs.json",
+        ev_ramp_path=Path(td) / "ev.txt",
+        hybrid_hud_path=Path(td) / "hud.txt",
+      )
+      st2.set_nav_dest(parsed_ms)
+      nav_json = json.loads(ms_params["NavDestination"])
+      assert len(nav_json["waypoints"]) == 1
+      assert nav_json["waypoints"][0]["latitude"] == 37.15
+      read_back = tt._read_nav_destination_param()
+      assert read_back is not None and read_back[0] == 37.30 and read_back[2] == ((37.15, -78.00),)
+  finally:
+    op_params.Params = orig_params_cls2
+
+  # Verify multi-stop TomTom URL formatting + replan when waypoint is completed
+  with tempfile.TemporaryDirectory() as td:
+    kf2 = Path(td) / "tt_key"
+    kf2.write_text("test-key", encoding="utf-8")
+    ms_dest = [(37.30, -78.00, ((37.15, -78.00),))]
+    seen_via = []
+    ms_now = [5000.0]
+    orig_mono2 = tt.time.monotonic
+    tt.time.monotonic = lambda: ms_now[0]
+    try:
+      ms_client = tt.TomTomSpeedLimitClient(key_path=kf2, enabled=True, nav_dest_fn=lambda: ms_dest[0])
+      fmt_url = ms_client._format_route_url(37.00, -78.00, 37.30, -78.00, ((37.15, -78.00),))
+      assert "37.00000,-78.00000:37.15000,-78.00000:37.30000,-78.00000" in fmt_url
+
+      def fake_ms_route(olat, olon, dlat, dlon, via_pts=()):
+        seen_via.append(tuple(via_pts))
+        return drop_route
+
+      ms_client._fetch_route_once = fake_ms_route
+      ms_client.lookup_mph(lat=37.00, lon=-78.00, heading_deg=0.0, road_name="US 29", osm_mph=55.0, v_ego_ms=25.0)
+      dl = orig_mono2() + 1.5
+      while len(seen_via) < 1 and orig_mono2() < dl:
+        time.sleep(0.01)
+      assert seen_via == [((37.15, -78.00),)]
+
+      # Complete stop 1 -> via_pts clears -> triggers immediate route refresh
+      ms_dest[0] = (37.30, -78.00, ())
+      ms_now[0] += 5.0
+      ms_client.lookup_mph(lat=37.15, lon=-78.00, heading_deg=0.0, road_name="US 29", osm_mph=55.0, v_ego_ms=25.0)
+      dl = orig_mono2() + 1.5
+      while len(seen_via) < 2 and orig_mono2() < dl:
+        time.sleep(0.01)
+      assert seen_via[1] == ()
+    finally:
+      tt.time.monotonic = orig_mono2
+
 
 def main():
   env = _install_stubs()
