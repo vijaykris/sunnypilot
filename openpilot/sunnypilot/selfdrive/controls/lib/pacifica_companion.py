@@ -4698,6 +4698,8 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
       pass
     return {
       "hv_kw": None,
+      "engine_rpm": 0,
+      "brake_pad": False,
       "ev_ramp_active": False,
       "assist_reason": "",
     }

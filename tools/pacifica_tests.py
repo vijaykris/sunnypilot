@@ -3665,6 +3665,108 @@ def test_pacifica_auto_distance():
   assert pow(sig, rsa_e, rsa_n).to_bytes(128, "big") == (b"\x00\x01" + b"\xff" * 0x69 + b"\x00" + digest)
 
 
+def test_round4_audit_regressions(env):
+  import io
+  import time
+  import types
+
+  # 1. controlsd.py gates StandstillAutoResume on sm.valid['radarState'] and sm.valid['longitudinalPlan']
+  ctrl_src = (REPO_ROOT / "openpilot/selfdrive/controls/controlsd.py").read_text(encoding="utf-8")
+  assert "radar_valid = bool(self.sm.valid['radarState'])" in ctrl_src
+  assert "long_valid = bool(self.sm.valid['longitudinalPlan'])" in ctrl_src
+  assert "should_stop=(not long_valid) or bool(self.sm['longitudinalPlan'].shouldStop)" in ctrl_src
+  assert "lead_present=bool(radar_valid and lead.present)" in ctrl_src
+
+  # 2. cruise.py & cruise_ext.py convert v_cruise_min (20 mph -> 32.2 kph) in imperial mode & keep long-held RES alive
+  cruise_mod = _load_module(
+    "openpilot.selfdrive.car.cruise",
+    REPO_ROOT / "openpilot/selfdrive/car/cruise.py",
+  )
+  cp = types.SimpleNamespace(pcmCruise=True)
+  cp_sp = types.SimpleNamespace(pcmCruiseSpeed=False)
+  vh = cruise_mod.VCruiseHelper(cp, cp_sp)
+  vh.custom_acc_enabled = False
+  vh.get_minimum_set_speed(is_metric=False)
+  assert vh.v_cruise_min == 20 and abs(vh._min_v_cruise_kph(False) - 32.2) < 0.05
+
+  # Non-5-mph decrement below 20 mph must floor at 32.2 kph (20 mph), NOT 20.0 kph (12.4 mph)
+  Btn = cruise_mod.ButtonType
+  def _cs(v_ego=9.0, avail=True, btns=()):
+    return types.SimpleNamespace(
+      vEgo=v_ego,
+      gasPressed=False,
+      cruiseState=types.SimpleNamespace(available=avail, speed=v_ego, speedCluster=v_ego, standstill=False),
+      buttonEvents=[types.SimpleNamespace(pressed=p, type=types.SimpleNamespace(raw=t)) for t, p in btns],
+    )
+
+  # Engage via SET at 20 mph (8.94 m/s) -> v_cruise_kph = 32.2
+  vh.update_v_cruise(_cs(8.94, btns=[(Btn.setCruise, True)]), enabled=False, is_metric=False)
+  vh.update_v_cruise(_cs(8.94, btns=[(Btn.setCruise, False)]), enabled=True, is_metric=False)
+  vh.update_v_cruise(_cs(8.94), enabled=True, is_metric=False)
+  assert abs(vh.v_cruise_kph - 32.2) < 0.2, f"Expected ~32.2 kph, got {vh.v_cruise_kph}"
+  # Press DECEL -> must stay floored at 32.2 kph
+  vh.update_v_cruise(_cs(8.94, btns=[(Btn.decelCruise, True)]), enabled=True, is_metric=False)
+  vh.update_v_cruise(_cs(8.94, btns=[(Btn.decelCruise, False)]), enabled=True, is_metric=False)
+  assert abs(vh.v_cruise_kph - 32.2) < 0.05, f"Imperial non-5mph floor dropped below 20 mph: {vh.v_cruise_kph}"
+
+  # SLA applying 15 mph (24.1 kph) in imperial mode must floor at 32.2 kph (20 mph)
+  sla_enum = sys.modules["openpilot.cereal"].custom.LongitudinalPlanSP.SpeedLimit.AssistState
+  vh.sla_state = sla_enum.active
+  vh.prev_sla_state = sla_enum.disabled
+  vh.has_speed_limit = True
+  vh.speed_limit_final_last_kph = 24.1
+  vh.update_speed_limit_assist_v_cruise_non_pcm()
+  assert abs(vh.v_cruise_kph - 32.2) < 0.05, f"SLA imperial floor dropped below 20 mph: {vh.v_cruise_kph}"
+
+  # Long-held RES (> 1.5 s) before release must restore last non-PCM cruise speed instead of snapping up
+  vh2 = cruise_mod.VCruiseHelper(cp, cp_sp)
+  vh2.custom_acc_enabled = True
+  vh2.short_increment = 5
+  vh2._last_non_pcm_v_cruise_kph = 67.6  # 42 mph
+  vh2.v_cruise_kph = 51.5  # 32 mph
+  vh2.update_v_cruise(_cs(14.0, btns=[(Btn.resumeCruise, True)]), enabled=False, is_metric=False)
+  # Simulate RES held for 2.0 s before release
+  vh2._last_engage_button_t = time.monotonic() - 2.5
+  vh2.update_v_cruise(_cs(14.0), enabled=False, is_metric=False)  # timer > 0 refreshes timestamp!
+  vh2.update_v_cruise(_cs(14.0, btns=[(Btn.resumeCruise, False)]), enabled=True, is_metric=False)
+  vh2.update_v_cruise(_cs(14.0), enabled=True, is_metric=False)
+  assert abs(vh2.v_cruise_kph - 67.6) < 0.05, f"Long-held RES failed to restore 67.6 kph: {vh2.v_cruise_kph}"
+
+  # 3. _AgnosProgressTee delegates stdout attributes (__getattr__) and handles \r progress updates
+  upd_src = (REPO_ROOT / "openpilot/system/updated/updated.py").read_text(encoding="utf-8")
+  assert "def __getattr__(self, name: str):" in upd_src
+  assert '_SPLIT_RE = re.compile(r"[\\r\\n]")' in upd_src
+  class _FakeStdout(io.StringIO):
+    encoding = "utf-8"
+    def isatty(self): return False
+  class _FakeP:
+    def __init__(self): self.vals = []
+    def put(self, k, v): self.vals.append((k, v))
+  # Extract and test _AgnosProgressTee directly without importing full updated.py daemon deps
+  tee_src = upd_src.split("class _AgnosProgressTee:", 1)[1].split("\n\ndef set_consistent_flag", 1)[0]
+  ns = {"re": __import__("re"), "Params": object}
+  exec("class _AgnosProgressTee:" + tee_src, ns)
+  fp_upd = _FakeP()
+  fs = _FakeStdout()
+  tee = ns["_AgnosProgressTee"](fs, fp_upd)
+  assert tee.encoding == "utf-8" and tee.isatty() is False
+  tee.write("Installing system_a: 42%\rInstalling system_a: 85%\r")
+  assert ("UpdaterState", "agnos system_a 42%") in fp_upd.vals
+  assert ("UpdaterState", "agnos system_a 85%") in fp_upd.vals
+
+  # 4. _read_hybrid_shm_patch clears engine_rpm and brake_pad on stale SHM
+  comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")
+  shm_block = comp_src.split("def _read_hybrid_shm_patch(", 1)[1].split("calib_seen_once", 1)[0]
+  stale_tail = shm_block.split("except Exception:", 1)[1]
+  assert '"engine_rpm": 0' in stale_tail and '"brake_pad": False' in stale_tail
+
+  # 5. vision_ai.js re-checks this.enabled after awaits; nav_engine.js has lookahead recovery + fetch timeout
+  vis_js = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/static/vision_ai.js").read_text(encoding="utf-8")
+  assert vis_js.count("if (!this.enabled) return;") >= 4
+  nav_js = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/static/nav_engine.js").read_text(encoding="utf-8")
+  assert "AbortSignal.timeout" in nav_js and "_minDistToStepM" in nav_js and "maxScan" in nav_js
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -3686,6 +3788,7 @@ def main():
     test_audit_fixes_regressions,
     lambda _env: test_pacifica_auto_distance(),
     lambda _env: test_ondevice_chassis_health_fft(),
+    test_round4_audit_regressions,
   ]
   for fn in tests:
     fn(env)

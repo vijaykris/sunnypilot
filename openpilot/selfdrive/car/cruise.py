@@ -50,7 +50,7 @@ class VCruiseHelper(VCruiseHelperSP):
   def _snap_mph_up_5(self, v_kph: float) -> float:
     v_mph = round(v_kph * CV.KPH_TO_MS * CV.MS_TO_MPH)
     snapped_mph = max(25, int(self.v_cruise_min), ((v_mph + 4) // 5) * 5)
-    return float(np.clip(round(snapped_mph * CV.MPH_TO_KPH, 1), self.v_cruise_min, V_CRUISE_MAX))
+    return float(np.clip(round(snapped_mph * CV.MPH_TO_KPH, 1), self._min_v_cruise_kph(False), V_CRUISE_MAX))
 
   def update_v_cruise(self, CS, enabled, is_metric):
     self.v_cruise_kph_last = self.v_cruise_kph
@@ -58,13 +58,21 @@ class VCruiseHelper(VCruiseHelperSP):
     self.get_minimum_set_speed(is_metric)
 
     _enabled = self.update_enabled_state(CS, enabled)
-    if not _enabled:
-      for b in CS.buttonEvents:
-        if b.pressed and b.type.raw in (
-          ButtonType.resumeCruise, ButtonType.setCruise, ButtonType.decelCruise, ButtonType.accelCruise
-        ):
+    for b in CS.buttonEvents:
+      if b.type.raw in (
+        ButtonType.resumeCruise, ButtonType.setCruise, ButtonType.decelCruise, ButtonType.accelCruise
+      ):
+        if not _enabled and b.pressed:
           self._last_engage_button = b.type.raw
           self._last_engage_button_t = time.monotonic()
+        elif not b.pressed and self._last_engage_button == b.type.raw:
+          self._last_engage_button_t = time.monotonic()
+    if (
+      not _enabled
+      and self._last_engage_button is not None
+      and self.enable_button_timers.get(self._last_engage_button, 0) > 0
+    ):
+      self._last_engage_button_t = time.monotonic()
 
     if CS.cruiseState.available:
       if not self.CP.pcmCruise or (not self.CP_SP.pcmCruiseSpeed and _enabled):
@@ -89,7 +97,7 @@ class VCruiseHelper(VCruiseHelperSP):
             if step_5_engage:
               self.v_cruise_kph = self._snap_mph_up_5(CS.vEgo * CV.MS_TO_KPH)
             else:
-              min_kph = self.v_cruise_min if is_metric else round(self.v_cruise_min * CV.MPH_TO_KPH, 1)
+              min_kph = self._min_v_cruise_kph(is_metric)
               self.v_cruise_kph = float(np.clip(round(CS.vEgo * CV.MS_TO_KPH, 1), min_kph, V_CRUISE_MAX))
           elif (
             self._last_engage_button != ButtonType.resumeCruise
@@ -207,7 +215,7 @@ class VCruiseHelper(VCruiseHelperSP):
       target_kph = self._snap_mph_up_5(v_ego_kph) if step_5_imperial else v_ego_kph
       self.v_cruise_kph = max(self.v_cruise_kph, target_kph)
 
-    self.v_cruise_kph = np.clip(round(self.v_cruise_kph, 1), self.v_cruise_min, V_CRUISE_MAX)
+    self.v_cruise_kph = float(np.clip(round(self.v_cruise_kph, 1), self._min_v_cruise_kph(is_metric), V_CRUISE_MAX))
 
   def update_button_timers(self, CS, enabled):
     # increment timer for buttons still pressed

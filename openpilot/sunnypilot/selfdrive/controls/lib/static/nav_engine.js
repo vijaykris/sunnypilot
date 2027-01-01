@@ -53,19 +53,27 @@ export class NavEngine {
     this.route = null;
     this.dest = null;
     this.stepIdx = 0;
+    this._minDistToStepM = Infinity;
   }
 
   clear() {
     this.route = null;
     this.dest = null;
     this.stepIdx = 0;
+    this._minDistToStepM = Infinity;
+  }
+
+  _timeoutSignal(ms) {
+    return (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function')
+      ? AbortSignal.timeout(ms)
+      : undefined;
   }
 
   async geocode(query) {
     const q = String(query || '').trim();
     if (!q) throw new Error('Enter a destination');
     const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`;
-    const r = await fetch(url, { headers: { Accept: 'application/json' } });
+    const r = await fetch(url, { headers: { Accept: 'application/json' }, signal: this._timeoutSignal(8000) });
     if (!r.ok) throw new Error('Geocode lookup failed');
     const rows = await r.json();
     if (!Array.isArray(rows) || !rows.length) throw new Error('Place not found');
@@ -79,7 +87,7 @@ export class NavEngine {
 
   async fetchRoute(fromLat, fromLon, toLat, toLon, destName = '') {
     const url = `https://router.project-osrm.org/route/v1/driving/${fromLon},${fromLat};${toLon},${toLat}?overview=false&steps=true`;
-    const r = await fetch(url);
+    const r = await fetch(url, { signal: this._timeoutSignal(10000) });
     if (!r.ok) throw new Error('Routing unavailable');
     const data = await r.json();
     const rt = data && Array.isArray(data.routes) ? data.routes[0] : null;
@@ -109,6 +117,7 @@ export class NavEngine {
     };
     this.dest = { lat: toLat, lon: toLon, name: destName || 'Destination' };
     this.stepIdx = steps.length > 1 ? 1 : 0;
+    this._minDistToStepM = Infinity;
     return this.route;
   }
 
@@ -121,8 +130,35 @@ export class NavEngine {
       const dist = haversineM(lat, lon, st.lat, st.lon);
       if (dist <= 35.0) {
         this.stepIdx++;
+        this._minDistToStepM = Infinity;
       } else {
         break;
+      }
+    }
+
+    // Lookahead recovery if a maneuver node was passed > 35 m off-center (wide interchange / GPS jitter)
+    if (this.stepIdx < steps.length - 1) {
+      const maxScan = Math.min(steps.length - 1, this.stepIdx + 6);
+      let jumped = false;
+      for (let j = this.stepIdx + 1; j <= maxScan; j++) {
+        if (haversineM(lat, lon, steps[j].lat, steps[j].lon) <= 35.0) {
+          this.stepIdx = Math.min(steps.length - 1, j + 1);
+          this._minDistToStepM = Infinity;
+          jumped = true;
+          break;
+        }
+      }
+      if (!jumped && this.stepIdx + 1 < steps.length) {
+        const curSt = steps[this.stepIdx];
+        const nextSt = steps[this.stepIdx + 1];
+        const dCur = haversineM(lat, lon, curSt.lat, curSt.lon);
+        const dNext = haversineM(lat, lon, nextSt.lat, nextSt.lon);
+        const segLen = Math.max(40.0, haversineM(curSt.lat, curSt.lon, nextSt.lat, nextSt.lon));
+        if (dCur < this._minDistToStepM) this._minDistToStepM = dCur;
+        if (this._minDistToStepM <= 120.0 && dCur >= this._minDistToStepM + 40.0 && dNext < segLen * 0.90) {
+          this.stepIdx++;
+          this._minDistToStepM = Infinity;
+        }
       }
     }
 

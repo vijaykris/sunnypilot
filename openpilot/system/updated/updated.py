@@ -125,6 +125,8 @@ def run_with_progress(cmd: list[str], cwd: str | None, params: Params, prefix: s
 class _AgnosProgressTee:
   """Mirrors agnos.py stdout 'Installing <part>: <pct>' lines into UpdaterState."""
   _RE = re.compile(r"Installing\s+([a-zA-Z0-9_-]+):\s*(\d+)")
+  _SPLIT_RE = re.compile(r"[\r\n]")
+  _MAX_BUF = 4096
 
   def __init__(self, orig_stdout, params: Params):
     self._orig = orig_stdout
@@ -132,20 +134,27 @@ class _AgnosProgressTee:
     self._buf = ""
     self._last_state = ""
 
+  def __getattr__(self, name: str):
+    return getattr(self._orig, name)
+
   def write(self, s: str) -> int:
     n = self._orig.write(s)
     self._buf += s
-    while "\n" in self._buf:
-      line, self._buf = self._buf.split("\n", 1)
-      m = self._RE.search(line)
-      if m:
-        state = f"agnos {m.group(1)} {int(m.group(2))}%"
-        if state != self._last_state:
-          self._last_state = state
-          try:
-            self._params.put("UpdaterState", state)
-          except Exception:
-            pass
+    if "\n" in self._buf or "\r" in self._buf:
+      parts = self._SPLIT_RE.split(self._buf)
+      self._buf = parts[-1]
+      for line in parts[:-1]:
+        m = self._RE.search(line)
+        if m:
+          state = f"agnos {m.group(1)} {int(m.group(2))}%"
+          if state != self._last_state:
+            self._last_state = state
+            try:
+              self._params.put("UpdaterState", state)
+            except Exception:
+              pass
+    if len(self._buf) > self._MAX_BUF:
+      self._buf = self._buf[-self._MAX_BUF:]
     return n
 
   def flush(self) -> None:

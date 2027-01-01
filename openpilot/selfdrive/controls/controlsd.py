@@ -183,12 +183,14 @@ class Controls(ControlsExt):
     CC.cruiseControl.override = CC.enabled and not CC.longActive and (self.CP.openpilotLongitudinalControl or not self.CP_SP.pcmCruiseSpeed)
     CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
     if not self.CP.openpilotLongitudinalControl and self.CP.brand == "chrysler":
+      radar_valid = bool(self.sm.valid['radarState'])
+      long_valid = bool(self.sm.valid['longitudinalPlan'])
       lead = self.sm['radarState'].leadOne
       CC.cruiseControl.resume = self.standstill_auto_resume.update(
         enabled=bool(CC.enabled),
         cruise_standstill=bool(CS.cruiseState.standstill),
         v_ego=float(CS.vEgo),
-        should_stop=bool(self.sm['longitudinalPlan'].shouldStop),
+        should_stop=(not long_valid) or bool(self.sm['longitudinalPlan'].shouldStop),
         brake_pressed=bool(CS.brakePressed),
         gas_pressed=bool(CS.gasPressed),
         door_open=bool(CS.doorOpen),
@@ -196,7 +198,7 @@ class Controls(ControlsExt):
         left_blinker=bool(CS.leftBlinker),
         right_blinker=bool(CS.rightBlinker),
         steer_angle_deg=float(CS.steeringAngleDeg),
-        lead_present=bool(lead.present),
+        lead_present=bool(radar_valid and lead.present),
         lead_drel=float(lead.dRel),
         lead_yrel=float(lead.yRel),
         lead_vlead=float(lead.vLead),

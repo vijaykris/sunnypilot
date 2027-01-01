@@ -47,13 +47,14 @@ class VCruiseHelperSP:
     self.v_cruise_cluster_kph = V_CRUISE_UNSET
     self.params = Params()
     self.v_cruise_min = 0
+    self._is_metric = False
     self.enabled_prev = False
 
     self.custom_acc_enabled = self.params.get_bool("CustomAccIncrementsEnabled")
     self.short_increment = self.params.get("CustomAccShortPressIncrement", return_default=True)
     self.long_increment = self.params.get("CustomAccLongPressIncrement", return_default=True)
 
-    self.enable_button_timers = CRUISE_BUTTON_TIMER
+    self.enable_button_timers = dict(CRUISE_BUTTON_TIMER)
 
     # Speed Limit Assist
     self.sla_state = SpeedLimitAssistState.disabled
@@ -86,11 +87,18 @@ class VCruiseHelperSP:
     return round_to_nearest, v_cruise_delta
 
   def get_minimum_set_speed(self, is_metric: bool) -> None:
+    self._is_metric = bool(is_metric)
     if self.CP_SP.pcmCruiseSpeed:
       self.v_cruise_min = V_CRUISE_MIN
       return
 
     self.v_cruise_min = get_minimum_set_speed(is_metric)
+
+  def _min_v_cruise_kph(self, is_metric: bool | None = None) -> float:
+    metric = self._is_metric if is_metric is None else bool(is_metric)
+    if self.CP_SP.pcmCruiseSpeed:
+      return float(self.v_cruise_min)
+    return float(self.v_cruise_min) if metric else round(self.v_cruise_min * CV.MPH_TO_KPH, 1)
 
   def update_enabled_state(self, CS: car.CarState, enabled: bool) -> bool:
     # special enabled state for non pcmCruiseSpeed, unchanged for non pcmCruise
@@ -109,6 +117,7 @@ class VCruiseHelperSP:
     return enabled
 
   def update_speed_limit_assist(self, is_metric, LP_SP: custom.LongitudinalPlanSP) -> None:
+    self._is_metric = bool(is_metric)
     resolver = LP_SP.speedLimit.resolver
     self.has_speed_limit = resolver.speedLimitValid or resolver.speedLimitLastValid
     self.speed_limit_final_last = LP_SP.speedLimit.resolver.speedLimitFinalLast
@@ -133,7 +142,7 @@ class VCruiseHelperSP:
   def update_speed_limit_assist_v_cruise_non_pcm(self) -> None:
     if self.sla_state in SLA_ACTIVE_STATES and (self.prev_sla_state not in SLA_ACTIVE_STATES or
                                                 self.update_speed_limit_final_last_changed):
-      self.v_cruise_kph = np.clip(round(self.speed_limit_final_last_kph, 1), self.v_cruise_min, V_CRUISE_MAX)
+      self.v_cruise_kph = float(np.clip(round(self.speed_limit_final_last_kph, 1), self._min_v_cruise_kph(), V_CRUISE_MAX))
 
     self.prev_sla_state = self.sla_state
     self.prev_speed_limit_final_last_kph = self.speed_limit_final_last_kph

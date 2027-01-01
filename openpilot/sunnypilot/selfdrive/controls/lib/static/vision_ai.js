@@ -281,6 +281,9 @@ export class VisionAI {
       this._setStatus('idle');
       return;
     }
+    if (this._detector && this._readyStatus) {
+      this._setStatus(this._readyStatus);
+    }
     this._startLoop();
   }
 
@@ -309,6 +312,7 @@ export class VisionAI {
     this._setStatus('loading');
     try {
       const mod = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.4.0');
+      if (!this.enabled) return;
       const pipelineFn = mod.pipeline;
       if (mod.env) {
         mod.env.allowLocalModels = false;
@@ -318,18 +322,23 @@ export class VisionAI {
           device: 'webgpu',
           dtype: 'q8',
         });
-        this._setStatus('ready (WebGPU)');
+        this._readyStatus = 'ready (WebGPU)';
+        if (!this.enabled) return;
+        this._setStatus(this._readyStatus);
       } catch (gpuErr) {
+        if (!this.enabled) return;
         this._detector = await pipelineFn('object-detection', 'Xenova/yolos-tiny', {
           device: 'wasm',
           dtype: 'q8',
         });
-        this._setStatus('ready (WASM)');
+        this._readyStatus = 'ready (WASM)';
+        if (!this.enabled) return;
+        this._setStatus(this._readyStatus);
       }
     } catch (err) {
       console.warn('VisionAI load error (keeping local sign OCR active):', err);
       this._detectorFailed = true;
-      this._setStatus('signs-only');
+      if (this.enabled) this._setStatus('signs-only');
     } finally {
       this._loading = false;
     }
@@ -368,6 +377,7 @@ export class VisionAI {
           threshold: MIN_SCORE,
           percentage: true,
         });
+        if (!this.enabled) return;
         for (const item of raw || []) {
           const label = String(item.label || '').toLowerCase();
           if (!ROAD_CLASSES.has(label)) continue;
@@ -397,6 +407,7 @@ export class VisionAI {
         this._signStreak = 0;
         this._lastSignMph = 0;
       }
+      if (!this.enabled) return;
       this._latest = dets;
       this.onDetections(dets);
     } catch (e) {
