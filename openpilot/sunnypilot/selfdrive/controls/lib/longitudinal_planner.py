@@ -5,10 +5,12 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+import time
+
 from openpilot.cereal import messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
-from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
+from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
@@ -46,6 +48,8 @@ class LongitudinalPlannerSP:
     self.output_v_target = 0.
     self.output_a_target = 0.
     self.stop_hold = StopHold()
+    self._route_curve_v_target = V_CRUISE_UNSET
+    self._route_curve_active = False
 
   # LongitudinalPlanner assigns this every frame: a release shorter than the debounce keeps the stop
   @property
@@ -67,6 +71,31 @@ class LongitudinalPlannerSP:
     # Smart Cruise Control
     self.scc.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise)
 
+    # Route-locked curve ACC pre-slowdown (2-tier exit confirmed, instant gas override)
+    self._route_curve_v_target = V_CRUISE_UNSET
+    self._route_curve_active = False
+    tt_client = getattr(self.resolver, "_tomtom_client", None)
+    if long_enabled and not long_override and tt_client is not None and hasattr(tt_client, "lookup_upcoming_curve_ms"):
+      try:
+        gps_data = sm[self.resolver._gps_location_service]
+        gps_age = time.monotonic() - gps_data.unixTimestampMillis * 1e-3
+        lat = float(gps_data.latitude)
+        lon = float(gps_data.longitude)
+        if gps_age <= 10.0 and not (abs(lat) < 1.0 and abs(lon) < 1.0):
+          curve = tt_client.lookup_upcoming_curve_ms(
+            lat=lat,
+            lon=lon,
+            heading_deg=float(getattr(gps_data, "bearingDeg", 0.0)),
+            v_ego_ms=float(v_ego),
+            left_blinker=bool(CS.leftBlinker),
+            right_blinker=bool(CS.rightBlinker),
+          )
+          if curve is not None and 0. < curve[0] < v_cruise:
+            self._route_curve_v_target = float(curve[0])
+            self._route_curve_active = True
+      except Exception:
+        pass
+
     # Speed Limit Resolver
     self.resolver.update(v_ego, sm)
 
@@ -75,10 +104,11 @@ class LongitudinalPlannerSP:
     self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
                     self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)
 
+    map_v_target = min(self.scc.map.output_v_target, self._route_curve_v_target)
     targets = {
       LongitudinalPlanSource.cruise: (v_cruise, a_ego),
       LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
-      LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
+      LongitudinalPlanSource.sccMap: (map_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
     }
 
@@ -123,10 +153,10 @@ class LongitudinalPlannerSP:
     # Map Control
     sccMap = smartCruiseControl.map
     sccMap.state = self.scc.map.state
-    sccMap.vTarget = float(self.scc.map.output_v_target)
+    sccMap.vTarget = float(min(self.scc.map.output_v_target, self._route_curve_v_target))
     sccMap.aTarget = float(self.scc.map.output_a_target)
-    sccMap.enabled = self.scc.map.is_enabled
-    sccMap.active = self.scc.map.is_active
+    sccMap.enabled = bool(self.scc.map.is_enabled or self._route_curve_active)
+    sccMap.active = bool(self.scc.map.is_active or self._route_curve_active)
 
     # Speed Limit
     speedLimit = longitudinalPlanSP.speedLimit

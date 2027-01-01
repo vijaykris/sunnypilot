@@ -50,6 +50,18 @@ ROUTE_AHEAD_MAX_M = 550.0
 ROUTE_AHEAD_MIN_DROP_MPH = 10.0
 ROUTE_AHEAD_MIN_PERSIST_M = 120.0
 
+CURVE_MAX_LAT_ACCEL = 2.0
+CURVE_DECEL_ACC = -0.85
+CURVE_MIN_SPEED_MS = 20.0 * 0.44704
+CURVE_MAX_SPEED_MS = 75.0 * 0.44704
+CURVE_MIN_DROP_MS = 4.0 * 0.44704
+CURVE_MAX_LOOKAHEAD_M = 350.0
+CURVE_CHORD_HALF_M = 22.0
+CURVE_MIN_KAPPA = 0.0018
+CURVE_LEAD_TIME_S = 1.0
+EXIT_COMMIT_PAST_SPLIT_M = 20.0
+EXIT_COMMIT_HEADING_DEG = 12.0
+
 MIN_POLL_INTERVAL_S = 12.0
 MIN_ROAD_CHANGE_POLL_S = 3.0
 MIN_POLL_DIST_M = 300.0
@@ -167,18 +179,81 @@ def _read_nav_destination_param() -> tuple[float, float, tuple[tuple[float, floa
     return None
 
 
+def _signed_heading_diff_deg(from_hdg: float, to_hdg: float) -> float:
+  """Signed clockwise angle from from_hdg to to_hdg in [-180, 180) (+ is right, - is left)."""
+  return ((to_hdg - from_hdg + 540.0) % 360.0) - 180.0
+
+
+def _interpolate_seg_point(
+  segments: list[tuple[float, float, float, float, float, float | None, float, float]],
+  target_m: float,
+) -> tuple[float, float]:
+  if target_m <= segments[0][6]:
+    return (segments[0][0], segments[0][1])
+  if target_m >= segments[-1][7]:
+    return (segments[-1][2], segments[-1][3])
+  for seg in segments:
+    if seg[6] <= target_m <= seg[7]:
+      span = seg[7] - seg[6]
+      t = (target_m - seg[6]) / span if span > 1e-6 else 0.0
+      return (seg[0] + t * (seg[2] - seg[0]), seg[1] + t * (seg[3] - seg[1]))
+  return (segments[-1][2], segments[-1][3])
+
+
+def _compute_route_curve_speeds(
+  segments: list[tuple[float, float, float, float, float, float | None, float, float]],
+) -> list[float | None]:
+  """Precompute 3-point median-smoothed Menger-curvature safe speeds per segment."""
+  n = len(segments)
+  if n < 3:
+    return [None] * n
+  raw_k: list[float] = [0.0] * n
+  for i in range(n):
+    cm_mid = 0.5 * (segments[i][6] + segments[i][7])
+    p0 = _interpolate_seg_point(segments, cm_mid - CURVE_CHORD_HALF_M)
+    p1 = (0.5 * (segments[i][0] + segments[i][2]), 0.5 * (segments[i][1] + segments[i][3]))
+    p2 = _interpolate_seg_point(segments, cm_mid + CURVE_CHORD_HALF_M)
+    cos_lat = math.cos(math.radians(p1[0]))
+    kx = 111320.0 * cos_lat
+    ky = 110540.0
+    x0, y0 = (p0[1] - p1[1]) * kx, (p0[0] - p1[0]) * ky
+    x2, y2 = (p2[1] - p1[1]) * kx, (p2[0] - p1[0]) * ky
+    area2 = abs((0.0 - x0) * (y2 - y0) - (0.0 - y0) * (x2 - x0))
+    a = math.hypot(x0, y0)
+    b = math.hypot(x2, y2)
+    c = math.hypot(x2 - x0, y2 - y0)
+    denom = a * b * c
+    if denom > 1e-3 and a >= 5.0 and b >= 5.0:
+      raw_k[i] = (2.0 * area2) / denom
+
+  speeds: list[float | None] = [None] * n
+  for i in range(n):
+    k_prev = raw_k[max(0, i - 1)]
+    k_next = raw_k[min(n - 1, i + 1)]
+    k_smooth = sorted((k_prev, raw_k[i], k_next))[1]
+    if k_smooth >= CURVE_MIN_KAPPA:
+      v_ms = math.sqrt(CURVE_MAX_LAT_ACCEL / k_smooth)
+      speeds[i] = min(CURVE_MAX_SPEED_MS, max(CURVE_MIN_SPEED_MS, v_ms))
+  return speeds
+
+
 class TomTomRouteSpeedMap:
-  """Compact route polyline with per-segment legal speed limits for fast O(1) amortized lookups."""
+  """Compact route polyline with per-segment legal speed limits + curve & exit metadata."""
 
   def __init__(
     self,
     segments: list[tuple[float, float, float, float, float, float | None, float, float]],
     dest_lat: float,
     dest_lon: float,
+    curve_speeds: list[float | None] | None = None,
+    exit_zones: list[tuple[float, float, float, str, float]] | None = None,
   ) -> None:
     self.segments = segments
     self.dest_lat = dest_lat
     self.dest_lon = dest_lon
+    self.curve_speeds = curve_speeds if curve_speeds is not None else [None] * len(segments)
+    # Each exit zone: (split_m, z_start_m, z_end_m, side, pre_exit_heading_deg)
+    self.exit_zones = exit_zones if exit_zones is not None else []
     self._last_idx = -1
     self._last_t = 0.0
     self._last_mph: float | None = None
@@ -191,6 +266,7 @@ class TomTomRouteSpeedMap:
     lon: float,
     heading_deg: float,
     cos_lat: float,
+    require_mph: bool = True,
   ) -> tuple[float | None, int, float, float, float]:
     best_match_mph: float | None = None
     best_match_idx = -1
@@ -221,7 +297,7 @@ class TomTomRouteSpeedMap:
       if dist < best_any_dist:
         best_any_dist = dist
       if (
-        mph is not None
+        (mph is not None or not require_mph)
         and dist <= MAX_ROUTE_OFF_M
         and dist < best_match_dist
         and _heading_diff_deg(heading_deg, seg_hdg) <= MAX_ROUTE_HEADING_DIFF_DEG
@@ -232,7 +308,13 @@ class TomTomRouteSpeedMap:
         best_match_mph = mph
     return (best_match_mph, best_match_idx, best_match_t, best_match_dist, best_any_dist)
 
-  def _locate(self, lat: float, lon: float, heading_deg: float) -> tuple[float | None, int, float, float]:
+  def _locate(
+    self,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    require_mph: bool = True,
+  ) -> tuple[float | None, int, float, float]:
     n = len(self.segments)
     if n == 0:
       return (None, -1, 0.0, float("inf"))
@@ -240,14 +322,14 @@ class TomTomRouteSpeedMap:
     if self._last_idx >= 0:
       lo = max(0, self._last_idx - 25)
       hi = min(n, self._last_idx + 80)
-      mph, idx, t, _md, any_d = self._scan_range(lo, hi, lat, lon, heading_deg, cos_lat)
-      if mph is not None:
+      mph, idx, t, _md, any_d = self._scan_range(lo, hi, lat, lon, heading_deg, cos_lat, require_mph=require_mph)
+      if idx >= 0:
         self._last_idx = idx
         self._last_t = t
         self._last_mph = mph
         return (mph, idx, t, any_d)
-    mph, idx, t, _md, any_d = self._scan_range(0, n, lat, lon, heading_deg, cos_lat)
-    if mph is not None:
+    mph, idx, t, _md, any_d = self._scan_range(0, n, lat, lon, heading_deg, cos_lat, require_mph=require_mph)
+    if idx >= 0:
       self._last_idx = idx
       self._last_t = t
       self._last_mph = mph
@@ -301,13 +383,86 @@ class TomTomRouteSpeedMap:
           return (float(cand_mph), round(max(0.0, ahead_m), 1))
     return None
 
+  def _exit_zone_confirmed(
+    self,
+    car_m: float,
+    heading_deg: float,
+    zone: tuple[float, float, float, str, float],
+    left_blinker: bool,
+    right_blinker: bool,
+  ) -> bool:
+    split_m, _z_start, _z_end, side, pre_hdg = zone
+    if side == "left" and left_blinker:
+      return True
+    if side == "right" and right_blinker:
+      return True
+    if car_m >= split_m + EXIT_COMMIT_PAST_SPLIT_M:
+      return True
+    if car_m >= split_m - 40.0:
+      sdiff = _signed_heading_diff_deg(pre_hdg, heading_deg)
+      if (side == "right" and sdiff >= EXIT_COMMIT_HEADING_DEG) or (side == "left" and sdiff <= -EXIT_COMMIT_HEADING_DEG):
+        return True
+    return False
+
+  def lookup_upcoming_curve(
+    self,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    v_ego_ms: float,
+    *,
+    left_blinker: bool = False,
+    right_blinker: bool = False,
+  ) -> tuple[float, float] | None:
+    """Return (target_v_ms, distance_m) for a confirmed upcoming curve inside its glide window."""
+    if v_ego_ms < CURVE_MIN_SPEED_MS:
+      return None
+    _mph, idx, t, _any_d = self._locate(lat, lon, heading_deg, require_mph=False)
+    if idx < 0:
+      return None
+    segs = self.segments
+    car_m = segs[idx][6] + t * (segs[idx][7] - segs[idx][6])
+    best_v: float | None = None
+    best_d = 0.0
+    n = len(segs)
+    for j in range(idx, n):
+      seg_start = segs[j][6]
+      dist_m = max(0.0, seg_start - car_m)
+      if dist_m > CURVE_MAX_LOOKAHEAD_M:
+        break
+      v_curve = self.curve_speeds[j]
+      if v_curve is None or v_curve > (v_ego_ms - CURVE_MIN_DROP_MS):
+        continue
+      seg_mid_m = 0.5 * (segs[j][6] + segs[j][7])
+      # 2-tier confirmation: highway exit ramps never slow the main lane unless confirmed
+      blocked_by_exit = False
+      for zone in self.exit_zones:
+        if zone[1] <= seg_mid_m <= zone[2]:
+          if not self._exit_zone_confirmed(car_m, heading_deg, zone, left_blinker, right_blinker):
+            blocked_by_exit = True
+            break
+      if blocked_by_exit:
+        continue
+      glide_t = (v_curve - v_ego_ms) / CURVE_DECEL_ACC
+      glide_d = min(
+        CURVE_MAX_LOOKAHEAD_M,
+        v_ego_ms * glide_t + 0.5 * CURVE_DECEL_ACC * glide_t ** 2 + v_curve * CURVE_LEAD_TIME_S,
+      )
+      if dist_m <= glide_d:
+        if best_v is None or v_curve < best_v:
+          best_v = v_curve
+          best_d = dist_m
+    if best_v is None:
+      return None
+    return (round(best_v, 3), round(best_d, 1))
+
 
 def parse_tomtom_route_speed_limits(
   data: dict[str, Any],
   dest_lat: float,
   dest_lon: float,
 ) -> TomTomRouteSpeedMap | None:
-  """Parse TomTom calculateRoute JSON with sectionType=speedLimit into a TomTomRouteSpeedMap."""
+  """Parse TomTom calculateRoute JSON (speedLimit + motorway + coded guidance) into TomTomRouteSpeedMap."""
   try:
     routes = (data or {}).get("routes") or []
     if not routes:
@@ -321,8 +476,12 @@ def parse_tomtom_route_speed_limits(
       return None
     n_segs = len(pts) - 1
     seg_mph: list[float | None] = [None] * n_segs
+    motorway_ends: list[int] = []
     for sec in rt.get("sections") or []:
       sec_type = str(sec.get("sectionType") or "").upper()
+      if sec_type == "MOTORWAY":
+        motorway_ends.append(min(n_segs, int(sec.get("endPointIndex") or 0)))
+        continue
       if sec_type not in ("SPEED_LIMIT", "SPEEDLIMIT"):
         continue
       raw_kmh = sec.get("maxSpeedLimitInKmh")
@@ -338,9 +497,12 @@ def parse_tomtom_route_speed_limits(
       for i in range(start_idx, end_idx):
         seg_mph[i] = mph
 
+    # Map original pointIndex -> cumulative route meters while building segments
+    pt_cum_m: list[float] = [0.0] * len(pts)
     segments: list[tuple[float, float, float, float, float, float | None, float, float]] = []
     cum_m = 0.0
     for i in range(n_segs):
+      pt_cum_m[i] = cum_m
       lat1, lon1 = pts[i]
       lat2, lon2 = pts[i + 1]
       seg_m = _dist_m(lat1, lon1, lat2, lon2)
@@ -348,9 +510,63 @@ def parse_tomtom_route_speed_limits(
         continue
       segments.append((lat1, lon1, lat2, lon2, _bearing_deg(lat1, lon1, lat2, lon2), seg_mph[i], cum_m, cum_m + seg_m))
       cum_m += seg_m
+    pt_cum_m[-1] = cum_m
     if not segments:
       return None
-    return TomTomRouteSpeedMap(segments, dest_lat, dest_lon)
+
+    # Parse explicit exit instructions into exit zones
+    exit_zones: list[tuple[float, float, float, str, float]] = []
+
+    def _pre_heading_at(split_m: float) -> float:
+      pre_hdg = segments[0][4]
+      for seg in segments:
+        if seg[6] < split_m:
+          pre_hdg = seg[4]
+        else:
+          break
+      return pre_hdg
+
+    def _add_exit_zone(split_m: float, side: str) -> None:
+      if any(abs(split_m - ez[0]) <= 80.0 for ez in exit_zones):
+        return
+      exit_zones.append((split_m, split_m - 80.0, split_m + 300.0, side, _pre_heading_at(split_m)))
+
+    guidance = rt.get("guidance") or {}
+    for inst in guidance.get("instructions") or []:
+      if not isinstance(inst, dict):
+        continue
+      maneuver = str(inst.get("maneuver") or "").upper()
+      if "EXIT" not in maneuver:
+        continue
+      pidx = inst.get("pointIndex")
+      if pidx is None:
+        continue
+      try:
+        idx_i = max(0, min(len(pt_cum_m) - 1, int(pidx)))
+      except (TypeError, ValueError):
+        continue
+      side = "left" if "LEFT" in maneuver else "right"
+      _add_exit_zone(pt_cum_m[idx_i], side)
+
+    # Infer exit zones where a MOTORWAY section ends before the final 10% of the route
+    for mend in motorway_ends:
+      if mend <= 0 or mend >= len(pt_cum_m) - 1:
+        continue
+      split_m = pt_cum_m[mend]
+      if split_m >= cum_m * 0.90:
+        continue
+      pre_hdg = _pre_heading_at(split_m)
+      post_hdg = pre_hdg
+      for seg in segments:
+        if seg[6] >= split_m:
+          post_hdg = seg[4]
+          if seg[7] - split_m >= 15.0:
+            break
+      side = "left" if _signed_heading_diff_deg(pre_hdg, post_hdg) < 0.0 else "right"
+      _add_exit_zone(split_m, side)
+
+    curve_speeds = _compute_route_curve_speeds(segments)
+    return TomTomRouteSpeedMap(segments, dest_lat, dest_lon, curve_speeds=curve_speeds, exit_zones=exit_zones)
   except Exception:
     return None
 
@@ -554,9 +770,10 @@ class TomTomSpeedLimitClient:
     return TOMTOM_ROUTE_URL.format(coords=coords) + "?" + urllib.parse.urlencode({
       "key": self.api_key,
       "travelMode": "car",
-      "sectionType": "speedLimit",
+      "sectionType": ["speedLimit", "motorway"],
+      "instructionsType": "coded",
       "routeType": "fastest",
-    })
+    }, doseq=True)
 
   def _fetch_route_once(
     self,
@@ -689,6 +906,29 @@ class TomTomSpeedLimitClient:
     if route_map is None:
       return None
     return route_map.lookup_upcoming_drop(lat, lon, heading_deg)
+
+  def lookup_upcoming_curve_ms(
+    self,
+    *,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    v_ego_ms: float,
+    left_blinker: bool = False,
+    right_blinker: bool = False,
+  ) -> tuple[float, float] | None:
+    """Non-blocking RAM read for a confirmed upcoming curve speed target (m/s, dist_m)."""
+    if not self.api_key or v_ego_ms < CURVE_MIN_SPEED_MS:
+      return None
+    with self._lock:
+      route_map = self._route_map
+    if route_map is None:
+      return None
+    return route_map.lookup_upcoming_curve(
+      lat, lon, heading_deg, v_ego_ms,
+      left_blinker=left_blinker,
+      right_blinker=right_blinker,
+    )
 
   def lookup_mph(
     self,

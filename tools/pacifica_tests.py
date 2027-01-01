@@ -2843,6 +2843,92 @@ def test_tomtom_route_speed_limits():
     finally:
       tt.time.monotonic = orig_mono2
 
+  # 7. Route-Locked Curve ACC Pre-Slowdown (continuous mountain curve vs 2-tier exit ramp confirmation)
+  import math as _math
+  lat0, lon0 = 37.00000, -78.00000
+  cos_lat0 = _math.cos(_math.radians(lat0))
+
+  def _xy_to_ll(east_m, north_m):
+    return (lat0 + north_m / 110540.0, lon0 + east_m / (111320.0 * cos_lat0))
+
+  curve_pts = []
+  # Straight north 400 m (indices 0..20)
+  for i in range(21):
+    la, lo = _xy_to_ll(0.0, i * 20.0)
+    curve_pts.append({"latitude": la, "longitude": lo})
+  # Smooth 90-deg clockwise arc, R = 55 m (indices 21..30)
+  r_curve = 55.0
+  for k in range(1, 11):
+    th = _math.radians(k * 9.0)
+    la, lo = _xy_to_ll(r_curve * (1.0 - _math.cos(th)), 400.0 + r_curve * _math.sin(th))
+    curve_pts.append({"latitude": la, "longitude": lo})
+  # Straight east 200 m (indices 31..40)
+  for k in range(1, 11):
+    la, lo = _xy_to_ll(r_curve + k * 20.0, 400.0 + r_curve)
+    curve_pts.append({"latitude": la, "longitude": lo})
+
+  # 7a. Continuous mountain curve (no exit maneuver) -> slows automatically without blinker
+  mountain_json = {
+    "routes": [{
+      "legs": [{"points": curve_pts}],
+      "sections": [
+        {"startPointIndex": 0, "endPointIndex": len(curve_pts) - 1, "sectionType": "SPEED_LIMIT", "maxSpeedLimitInKmh": 89},
+      ],
+    }]
+  }
+  m_map = tt.parse_tomtom_route_speed_limits(mountain_json, curve_pts[-1]["latitude"], curve_pts[-1]["longitude"])
+  assert m_map is not None
+  p_far = _xy_to_ll(0.0, 40.0)     # 360 m before curve start -> outside lookahead
+  p_180 = _xy_to_ll(0.0, 220.0)    # 180 m before curve start -> inside glide window
+  p_after = _xy_to_ll(140.0, 455.0)  # straight east past apex -> clean restore
+  v_55 = 55.0 * MPH_TO_MS
+  assert m_map.lookup_upcoming_curve(p_far[0], p_far[1], 0.0, v_55) is None
+  c_mtn = m_map.lookup_upcoming_curve(p_180[0], p_180[1], 0.0, v_55)
+  assert c_mtn is not None, "expected mountain curve slowdown"
+  assert 20.0 <= c_mtn[0] * MS_TO_MPH <= 27.0, f"unexpected curve mph: {c_mtn[0] * MS_TO_MPH}"
+  assert m_map.lookup_upcoming_curve(p_after[0], p_after[1], 90.0, v_55) is None
+
+  # 7b. Highway exit ramp (MOTORWAY_EXIT_RIGHT at point 20) -> 2-tier confirmation required
+  exit_json = {
+    "routes": [{
+      "legs": [{"points": curve_pts}],
+      "sections": [
+        {"startPointIndex": 0, "endPointIndex": len(curve_pts) - 1, "sectionType": "SPEED_LIMIT", "maxSpeedLimitInKmh": 113},
+        {"startPointIndex": 0, "endPointIndex": 20, "sectionType": "MOTORWAY"},
+      ],
+      "guidance": {
+        "instructions": [
+          {"pointIndex": 20, "maneuver": "MOTORWAY_EXIT_RIGHT"},
+        ]
+      },
+    }]
+  }
+  e_map = tt.parse_tomtom_route_speed_limits(exit_json, curve_pts[-1]["latitude"], curve_pts[-1]["longitude"])
+  assert e_map is not None and len(e_map.exit_zones) == 1
+  p_pre = _xy_to_ll(0.0, 280.0)    # 120 m before exit split
+  th_on = _math.radians(36.0)      # ~35 m past split, physically committed to exit ramp
+  p_on_ramp = _xy_to_ll(r_curve * (1.0 - _math.cos(th_on)), 400.0 + r_curve * _math.sin(th_on))
+  v_70 = 70.0 * MPH_TO_MS
+  # No blinker in main lane -> MUST NOT slow!
+  assert e_map.lookup_upcoming_curve(p_pre[0], p_pre[1], 0.0, v_70, left_blinker=False, right_blinker=False) is None
+  # Wrong blinker (left) -> MUST NOT slow!
+  assert e_map.lookup_upcoming_curve(p_pre[0], p_pre[1], 0.0, v_70, left_blinker=True, right_blinker=False) is None
+  # Matching blinker (right) -> CONFIRMED, slows smoothly!
+  c_exit_blink = e_map.lookup_upcoming_curve(p_pre[0], p_pre[1], 0.0, v_70, left_blinker=False, right_blinker=True)
+  assert c_exit_blink is not None and 20.0 <= c_exit_blink[0] * MS_TO_MPH <= 27.0
+  # Physically committed past split (even with blinker off) -> keeps slowing smoothly!
+  c_exit_on = e_map.lookup_upcoming_curve(p_on_ramp[0], p_on_ramp[1], 36.0, v_70, left_blinker=False, right_blinker=False)
+  assert c_exit_on is not None and 20.0 <= c_exit_on[0] * MS_TO_MPH <= 27.0
+
+  # 7c. URL includes motorway section + coded guidance instructions in the same 1 call
+  with tempfile.TemporaryDirectory() as td:
+    kf3 = Path(td) / "tt_key"
+    kf3.write_text("test-key", encoding="utf-8")
+    c3 = tt.TomTomSpeedLimitClient(key_path=kf3, enabled=False)
+    c3.api_key = "test-key"
+    url3 = c3._format_route_url(37.0, -78.0, 37.1, -78.0)
+    assert "sectionType=speedLimit" in url3 and "sectionType=motorway" in url3 and "instructionsType=coded" in url3
+
 
 def main():
   env = _install_stubs()
