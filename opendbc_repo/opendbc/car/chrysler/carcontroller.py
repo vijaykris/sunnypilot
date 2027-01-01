@@ -1,5 +1,5 @@
 from opendbc.can import CANPacker
-from opendbc.car import Bus, DT_CTRL
+from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.lateral import apply_meas_steer_torque_limits
 from opendbc.car.chrysler import chryslercan
 from opendbc.car.chrysler.values import CUSW_CARS, RAM_CARS, CarControllerParams, ChryslerFlags, RAM_DT
@@ -9,6 +9,8 @@ from opendbc.sunnypilot.car.chrysler.carcontroller_ext import CarControllerExt
 from opendbc.sunnypilot.car.chrysler.icbm import IntelligentCruiseButtonManagementInterface
 from opendbc.sunnypilot.car.chrysler.mads import MadsCarController
 from opendbc.sunnypilot.car.chrysler.values_ext import ChryslerFlagsSP
+
+SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
 
 try:
   from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_auto_distance import PacificaAutoDistance
@@ -110,7 +112,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
 
     # Dynamic Auto-Follow Distance (1-4 dash bars, Pacifica only)
     if self._auto_distance is not None:
-      busy = bool(CC.cruiseControl.cancel or CC.cruiseControl.resume or CC.cruiseControl.override or icbm_sends)
+      icbm_active = (CC_SP.intelligentCruiseButtonManagement.sendButton != SendButtonState.none)
+      busy = bool(CC.cruiseControl.cancel or CC.cruiseControl.resume or CC.cruiseControl.override or icbm_active or icbm_sends)
       ad = self._auto_distance.update(
         acc_enabled=bool(CC.enabled and CS.out.cruiseState.enabled),
         v_ego_ms=float(CS.out.vEgo),
@@ -124,7 +127,6 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
           self._ad_btn_frame += 1
           btn_offset = [1, 1, 0, None][self._ad_btn_frame % 4]
           if btn_offset is not None:
-            self.last_button_frame = self.frame
             can_sends.append(chryslercan.create_cruise_buttons(
               self.packer, CS.cruise_btns, CS.button_counter + btn_offset, 0,
               dist_inc=ad.dist_inc, dist_dec=ad.dist_dec,

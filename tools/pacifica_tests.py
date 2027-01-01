@@ -3285,7 +3285,9 @@ def test_pacifica_auto_distance():
         last = ctrl.update(**kw)
       return last
 
-    # 2. Closed-loop multi-step: 0 -> 2 at 45 mph (bar 0 -> 1 -> 2)
+    # 2. 2.0 s ACC engage settle delay, then closed-loop multi-step: 0 -> 2 at 45 mph (bar 0 -> 1 -> 2)
+    out = step_n(199, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
+    assert out.dist_inc is False and out.dist_dec is False and out.target_bars == 2
     out = step_n(1, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
     assert out.dist_inc is True and out.dist_dec is False and out.target_bars == 2
     # Finish 150 ms pulse, enter cooldown while DAS_4 updates to 1
@@ -3306,36 +3308,37 @@ def test_pacifica_auto_distance():
     out = step_n(155, acc_enabled=True, v_ego_ms=70.0 * MPH_TO_MS, current_bars=2)
     assert out.dist_inc is True and out.target_bars == 3
 
-    # 4. Busy deferral: never fires while ICBM / cancel / resume active
+    # 4. Busy deferral: never fires while ICBM / cancel / resume active (even past settle delay)
     ctrl.reset()
-    out = step_n(50, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, busy=True)
+    out = step_n(250, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, busy=True)
     assert out.dist_inc is False and out.dist_dec is False
 
     # 5. Tap-to-Pause (< 0.5 s) and Hold-to-Resume (>= 0.5 s), plus ACC disengage reset
     ctrl.reset()
-    # Short tap (10 frames = 0.1 s) then release -> pauses Auto-Follow
+    # Short tap (10 frames = 0.1 s) then release -> pauses Auto-Follow (even during settle)
     step_n(10, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=True)
     out = ctrl.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=False)
     assert out.manual_override is True and out.dist_inc is False
-    out = step_n(100, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
+    out = step_n(220, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
     assert out.manual_override is True and out.dist_inc is False
     # Hold >= 0.5 s (52 frames) while paused -> re-enables immediately without disengaging ACC
     out = step_n(52, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=True)
     assert out.manual_override is False
     out = ctrl.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=False)
     assert out.manual_override is False and out.dist_inc is True
-    # Short tap pauses again, ACC disengage resets cleanly
+    # Short tap pauses again, ACC disengage resets cleanly (including 2.0 s settle timer)
     step_n(5, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=True)
     ctrl.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=False)
     assert ctrl.manual_override is True
     ctrl.update(acc_enabled=False, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
     assert ctrl.manual_override is False
+    assert step_n(199, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0).dist_inc is False
     assert ctrl.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0).dist_inc is True
 
     # 6. Feedback sanity lock: 2 unconfirmed pulses lock out session (zero spam!)
     ctrl.reset()
-    step_n(1, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
-    step_n(89, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)  # pulse 1 + cooldown unconfirmed
+    step_n(200, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)  # settle + pulse 1 frame 1
+    step_n(89, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)  # rest of pulse 1 + cooldown unconfirmed
     assert not ctrl.feedback_locked
     step_n(1, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
     step_n(89, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)  # pulse 2 + cooldown unconfirmed
@@ -3346,7 +3349,7 @@ def test_pacifica_auto_distance():
     # 7. Mode toggle off disables controller completely
     ad_mod.write_auto_distance_mode("off", mp)
     ctrl_off = ad_mod.PacificaAutoDistance(dt=0.01, mode_path=mp)
-    out = step_n(50, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0)
+    assert step_n(250, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0) is not None
     assert ctrl_off.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0).dist_inc is False
 
   # 8. Static checks on chrysler.h, chryslercan.py, carstate.py, carcontroller.py
@@ -3358,6 +3361,10 @@ def test_pacifica_auto_distance():
   assert "ACC_DISTANCE_CONFIG_2" in cs_src and "manual_distance_pressed" in cs_src
   cc_src = (REPO_ROOT / "opendbc_repo/opendbc/car/chrysler/carcontroller.py").read_text(encoding="utf-8")
   assert "PacificaAutoDistance" in cc_src and "dist_inc=ad.dist_inc" in cc_src and "[1, 1, 0, None]" in cc_src
+  # Fix #1: ICBM full-cycle busy check and never touching self.last_button_frame inside Auto-Distance block
+  ad_block = cc_src.split("# Dynamic Auto-Follow Distance", 1)[1]
+  assert "sendButton != SendButtonState.none" in ad_block and "icbm_active" in ad_block
+  assert "self.last_button_frame =" not in ad_block
 
   # 8b. Companion Auto Gap toggle tile & API endpoint check
   comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")
@@ -3398,10 +3405,18 @@ def test_pacifica_auto_distance():
 
   fp = _FakeParams()
   assert comp_mod.read_sla_settings(params=fp) == ("assist", 5)
+  assert comp_mod.read_sla_settings_full(params=fp) == ("assist", 5, "mph")
+  # Fix #4: percentage offset type (2) reports unit == "pct" instead of mislabeling as mph
+  fp.data["SpeedLimitOffsetType"] = 2
+  fp.data["SpeedLimitValueOffset"] = 10
+  assert comp_mod.read_sla_settings_full(params=fp) == ("assist", 10, "pct")
   assert comp_mod.write_sla_settings(mode="warn", offset_mph=0, params=fp) == ("warn", 0)
+  assert comp_mod.read_sla_settings_full(params=fp) == ("warn", 0, "mph")
   assert fp.data["SpeedLimitMode"] == 2 and fp.data["SpeedLimitOffsetType"] == 0 and fp.data["SpeedLimitValueOffset"] == 0
   assert comp_mod.write_sla_settings(mode="info", offset_mph=10, params=fp) == ("info", 10)
+  assert comp_mod.read_sla_settings_full(params=fp) == ("info", 10, "mph")
   assert fp.data["SpeedLimitMode"] == 1 and fp.data["SpeedLimitOffsetType"] == 1 and fp.data["SpeedLimitValueOffset"] == 10
+  assert "sla_offset_unit" in comp_src and "Offset: +${ov}%" in comp_src
 
   import json as _json
   import threading as _threading
@@ -3423,6 +3438,9 @@ def test_pacifica_auto_distance():
 
     def do_GET(self):
       garage_calls.append(("GET", self.path, self.headers.get("Authorization")))
+      if self.path == "/api/car/nav":
+        self._send({"ok": True, "nav_dest": {"id": "nav-42", "lat": 36.85, "lon": -76.28, "name": "Downtown"}})
+        return
       self._send({"ok": True, "state": "closed", "detail": ""})
 
     def do_POST(self):
@@ -3438,11 +3456,23 @@ def test_pacifica_auto_distance():
   try:
     with tempfile.TemporaryDirectory() as td_g:
       cfg_p = Path(td_g) / "rio.json"
-      cfg_p.write_text(_json.dumps({"hub_url": f"http://127.0.0.1:{port}", "token": "tok123", "proxy": "", "mode": "roadtrip"}))
-      rt = comp_mod.RoadTripBridge(config_path=cfg_p)
+      cfg_p.write_text(_json.dumps({"hub_url": f"http://127.0.0.1:{port}", "token": "tok123", "proxy": "", "mode": "off"}))
+      received_nav = []
+      rt = comp_mod.RoadTripBridge(config_path=cfg_p, on_nav_fn=lambda d: received_nav.append(d))
       assert rt.garage_status() == {"ok": True, "state": "closed", "detail": ""}
       assert rt.garage_action("open")["state"] == "open"
-      assert garage_calls == [("GET", "/api/car/garage", "Bearer tok123"), ("POST", "/api/car/garage", "open")]
+      # Fix #2: poll_nav works even when mode == "off" and in Park, and deduplicates by id
+      assert rt.poll_nav() is True
+      assert rt.poll_nav() is False
+      assert len(received_nav) == 1 and received_nav[0]["id"] == "nav-42"
+      assert garage_calls == [
+        ("GET", "/api/car/garage", "Bearer tok123"),
+        ("POST", "/api/car/garage", "open"),
+        ("GET", "/api/car/nav", "Bearer tok123"),
+        ("GET", "/api/car/nav", "Bearer tok123"),
+      ]
+      loop_src = comp_src.split("def start_background_loop(", 2)[2]
+      assert loop_src.index("self.poll_nav()") < loop_src.index('if mode == "off":')
   finally:
     srv.shutdown()
     srv.server_close()

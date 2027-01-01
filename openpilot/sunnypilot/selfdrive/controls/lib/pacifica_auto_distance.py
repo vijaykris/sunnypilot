@@ -40,6 +40,7 @@ DEFAULT_DT_CTRL = 0.01
 BAND_THRESHOLDS_MPH = (15.0, 30.0, 65.0)
 HYST_HALF_MPH = 1.5  # +/-1.5 mph (3 mph total deadband per boundary)
 DWELL_S = 3.0
+ENGAGE_SETTLE_S = 2.0  # Wait 2.0 s after ACC engage before firing the first step
 MANUAL_HOLD_REENABLE_S = 0.5  # 50 frames at 100 Hz (jvePilot Tap-to-Pause / Hold-to-Resume)
 PULSE_DURATION_S = 0.15
 STEP_COOLDOWN_S = 0.75
@@ -109,6 +110,7 @@ class PacificaAutoDistance:
   def reset(self) -> None:
     self.manual_override: bool = False
     self.feedback_locked: bool = False
+    self._engaged_s: float = 0.0
     self._band_bar: int | None = None
     self._cand_bar: int | None = None
     self._cand_dwell_s: float = 0.0
@@ -157,6 +159,8 @@ class PacificaAutoDistance:
     if not acc_enabled:
       self.reset()
       return AutoDistanceOutput()
+
+    self._engaged_s = min(self._engaged_s + self.dt, 10.0)
 
     if manual_distance_pressed:
       self._pulse_rem_s = 0.0
@@ -245,7 +249,7 @@ class PacificaAutoDistance:
       self._steps_in_transition = 0
       return AutoDistanceOutput(target_bars=target)
 
-    if busy or self._steps_in_transition >= MAX_STEPS_PER_TRANSITION:
+    if busy or (self._engaged_s + 1e-6) < ENGAGE_SETTLE_S or self._steps_in_transition >= MAX_STEPS_PER_TRANSITION:
       return AutoDistanceOutput(target_bars=target)
 
     self._pulse_dir = 1 if target > cur else -1

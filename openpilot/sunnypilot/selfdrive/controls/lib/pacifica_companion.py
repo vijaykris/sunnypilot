@@ -66,8 +66,8 @@ def _decode_int_param(raw: Any, default: int) -> int:
     return default
 
 
-def read_sla_settings(params: Any = None) -> tuple[str, int]:
-  """Read (sla_mode, offset_mph) from sunnypilot Params; safe fallback when off-device."""
+def read_sla_settings_full(params: Any = None) -> tuple[str, int, str]:
+  """Read (sla_mode, offset_value, unit) from sunnypilot Params; unit is 'pct' or 'mph'."""
   try:
     if params is None:
       from openpilot.common.params import Params
@@ -77,9 +77,16 @@ def read_sla_settings(params: Any = None) -> tuple[str, int]:
     off_val = _decode_int_param(params.get("SpeedLimitValueOffset", return_default=True), 0)
     mode = SLA_MODE_MAP.get(mode_i, "assist")
     offset = 0 if off_type == 0 else max(0, off_val)
-    return (mode, offset)
+    unit = "pct" if off_type == 2 else "mph"
+    return (mode, offset, unit)
   except Exception:
-    return ("assist", 5)
+    return ("assist", 5, "mph")
+
+
+def read_sla_settings(params: Any = None) -> tuple[str, int]:
+  """Read (sla_mode, offset_value) from sunnypilot Params; safe fallback when off-device."""
+  mode, offset, _unit = read_sla_settings_full(params=params)
+  return (mode, offset)
 
 
 def write_sla_settings(
@@ -2449,7 +2456,8 @@ function applyLiveData(d) {
   const soB = document.getElementById('togSlaOff');
   if (soB) {
     const ov = Number(d.sla_offset_mph ?? 0);
-    soB.textContent = `Offset: +${ov}`;
+    const isPct = d.sla_offset_unit === 'pct';
+    soB.textContent = isPct ? `Offset: +${ov}%` : `Offset: +${ov}`;
     soB.className = 'ctrl-tile' + (ov > 0 ? ' on' : '');
   }
   document.getElementById('signCnt').textContent = d.signs_count;
@@ -2695,7 +2703,7 @@ async function cycleSlaMode() {
 async function cycleSlaOffset() {
   const order = [0, 5, 10];
   const cur = Number((live && live.sla_offset_mph) ?? 0);
-  const idx = order.indexOf(cur);
+  const idx = (live && live.sla_offset_unit === 'pct') ? -1 : order.indexOf(cur);
   const next = order[(idx >= 0 ? idx + 1 : 0) % order.length];
   await fetch('/api/toggles', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({sla_offset_mph: next})});
   pollOnce();
@@ -3742,6 +3750,30 @@ class RoadTripBridge:
       return {"ok": False, "error": "invalid action"}
     return self._hub_request("POST", "/api/car/garage", {"action": act}, timeout=8.0)
 
+  def poll_nav(self) -> bool:
+    """Pull active Apple Maps / Home Hub destination even when parked or tour guide is off."""
+    res = self._hub_request("GET", "/api/car/nav", timeout=4.0)
+    if not isinstance(res, dict) or not res.get("ok"):
+      return False
+    nd = res.get("nav_dest")
+    if not isinstance(nd, dict):
+      return False
+    nid = str(nd.get("id") or "")
+    if not nid:
+      return False
+    nav_to_apply: dict[str, Any] | None = None
+    with self._lock:
+      if nid != self._last_nav_id:
+        self._last_nav_id = nid
+        nav_to_apply = dict(nd)
+    if nav_to_apply is not None and self._on_nav_fn is not None:
+      try:
+        self._on_nav_fn(nav_to_apply)
+      except Exception:
+        pass
+      return True
+    return False
+
   def start_background_loop(
     self,
     stop_event: threading.Event,
@@ -3759,7 +3791,10 @@ class RoadTripBridge:
           last_lat = self._last_ping_lat
           last_lon = self._last_ping_lon
           last_gear = self._last_gear
-        if not configured or mode == "off":
+        if not configured:
+          continue
+        self.poll_nav()
+        if mode == "off":
           continue
         try:
           snap = get_snap_fn()
@@ -3815,7 +3850,7 @@ class CompanionState:
     self._lock = threading.Lock()
     self._wake_event = threading.Event()
     self._sla_cache_t = 0.0
-    self._sla_cache_val: tuple[str, int] = ("assist", 5)
+    self._sla_cache_val: tuple[str, int, str] = ("assist", 5, "mph")
     self._last_live_req_t: float = 0.0
     self._last_scene_req_t: float = 0.0
     self._last_carstate_ts: float = 0.0
@@ -4032,9 +4067,9 @@ class CompanionState:
     snap["auto_distance_mode"] = self._read_cached("auto_distance", self.auto_distance_path, lambda: read_auto_distance_mode(self.auto_distance_path))
     now_m = time.monotonic()
     if (now_m - self._sla_cache_t) >= 2.0:
-      self._sla_cache_val = read_sla_settings()
+      self._sla_cache_val = read_sla_settings_full()
       self._sla_cache_t = now_m
-    snap["sla_mode"], snap["sla_offset_mph"] = self._sla_cache_val
+    snap["sla_mode"], snap["sla_offset_mph"], snap["sla_offset_unit"] = self._sla_cache_val
     snap["signs_count"] = self._read_cached("signs_count", self.sign_map_path, lambda: len(load_sign_map(self.sign_map_path)))
     snap["trip"] = self.trip.summary()
     with self._lock:
@@ -4443,15 +4478,17 @@ def make_handler(state: CompanionState):
         if "sla_mode" in body or "sla_offset_mph" in body:
           m_arg = str(body["sla_mode"]) if "sla_mode" in body else None
           o_arg = int(body["sla_offset_mph"]) if "sla_offset_mph" in body else None
-          state._sla_cache_val = write_sla_settings(mode=m_arg, offset_mph=o_arg)
+          write_sla_settings(mode=m_arg, offset_mph=o_arg)
+          state._sla_cache_val = read_sla_settings_full()
           state._sla_cache_t = time.monotonic()
-        sla_m, sla_o = state._sla_cache_val
+        sla_m, sla_o, sla_u = state._sla_cache_val
         self._send_json({
           "ev_ramp": state._read_cached("ev_ramp", state.ev_ramp_path, lambda: read_ev_ramp_mode(state.ev_ramp_path)),
           "hybrid_hud": state._read_cached("hybrid_hud", state.hybrid_hud_path, lambda: read_hybrid_hud_mode(state.hybrid_hud_path)),
           "auto_distance": state._read_cached("auto_distance", state.auto_distance_path, lambda: read_auto_distance_mode(state.auto_distance_path)),
           "sla_mode": sla_m,
           "sla_offset_mph": sla_o,
+          "sla_offset_unit": sla_u,
         })
       elif path == "/api/garage":
         self._send_json(state.roadtrip.garage_action(str(body.get("action") or "")))
