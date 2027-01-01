@@ -714,6 +714,8 @@ class TomTomSpeedLimitClient:
     self._route_map: TomTomRouteSpeedMap | None = None
     self._route_dest: tuple[float, float] | None = None
     self._route_via: tuple[tuple[float, float], ...] = ()
+    self._dest_raw_via: tuple[tuple[float, float], ...] = ()
+    self._passed_via: set[tuple[float, float]] = set()
     self._pending_route_req: tuple[float, float, float, float, tuple[tuple[float, float], ...]] | None = None
     self._last_nav_poll_mono = -999.0
     self._cached_nav_dest: tuple[float, float, tuple[tuple[float, float], ...]] | None = None
@@ -863,27 +865,37 @@ class TomTomSpeedLimitClient:
         self._route_map = None
         self._route_dest = None
         self._route_via = ()
+        self._dest_raw_via = ()
+        self._passed_via = set()
         self._pending_route_req = None
         self._off_route_since_mono = 0.0
         return (None, None, ())
 
       dest_pt = (dest[0], dest[1])
-      via_pts = tuple(w for w in dest[2] if _dist_m(lat, lon, w[0], w[1]) > 250.0)
+      raw_via = dest[2]
       dest_changed = (
         self._route_dest is None
         or _dist_m(self._route_dest[0], self._route_dest[1], dest_pt[0], dest_pt[1]) > ROUTE_DEST_CHANGE_M
       )
-      via_changed = (self._route_dest is not None) and (via_pts != self._route_via)
+      if dest_changed:
+        self._passed_via = set()
+      # Record approached intermediate stops monotonically without wiping/replanning an active on-route map
+      for w in raw_via:
+        if _dist_m(lat, lon, w[0], w[1]) <= 200.0:
+          self._passed_via.add(w)
+      via_changed = (self._route_dest is not None) and (raw_via != self._dest_raw_via)
       if dest_changed or via_changed:
         had_dest = self._route_dest is not None
         if had_dest:
           self._route_map = None
           self._off_route_since_mono = 0.0
-        if now >= self._route_backoff_until_mono and ((not had_dest) or via_changed or (now - self._last_route_req_mono) >= ROUTE_REPLAN_COOLDOWN_S):
+        if now >= self._route_backoff_until_mono and ((not had_dest) or (now - self._last_route_req_mono) >= ROUTE_REPLAN_COOLDOWN_S):
+          remaining_via = tuple(w for w in raw_via if w not in self._passed_via)
           self._last_route_req_mono = now
           self._route_dest = dest_pt
-          self._route_via = via_pts
-          self._pending_route_req = (lat, lon, dest_pt[0], dest_pt[1], via_pts)
+          self._dest_raw_via = raw_via
+          self._route_via = remaining_via
+          self._pending_route_req = (lat, lon, dest_pt[0], dest_pt[1], remaining_via)
           self._event.set()
       return (self._route_map, self._route_dest, self._route_via)
 
@@ -971,7 +983,10 @@ class TomTomSpeedLimitClient:
           ):
             self._last_route_req_mono = now
             self._off_route_since_mono = 0.0
-            remaining_via = tuple(w for w in route_via if _dist_m(lat, lon, w[0], w[1]) > 250.0)
+            remaining_via = tuple(
+              w for w in route_via
+              if w not in self._passed_via and _dist_m(lat, lon, w[0], w[1]) > 250.0
+            )
             self._route_via = remaining_via
             self._pending_route_req = (lat, lon, route_dest[0], route_dest[1], remaining_via)
             self._event.set()

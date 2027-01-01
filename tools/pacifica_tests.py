@@ -2832,9 +2832,9 @@ def test_tomtom_route_speed_limits():
         time.sleep(0.01)
       assert seen_via == [((37.15, -78.00),)]
 
-      # Complete stop 1 -> via_pts clears -> triggers immediate route refresh
+      # Complete stop 1 -> raw_via clears -> triggers route refresh after cooldown
       ms_dest[0] = (37.30, -78.00, ())
-      ms_now[0] += 5.0
+      ms_now[0] += 35.0
       ms_client.lookup_mph(lat=37.15, lon=-78.00, heading_deg=0.0, road_name="US 29", osm_mph=55.0, v_ego_ms=25.0)
       dl = orig_mono2() + 1.5
       while len(seen_via) < 2 and orig_mono2() < dl:
@@ -3043,6 +3043,163 @@ def test_highway_sla_countdown():
     assert cd_gas.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=50.0, target_mph=55).state == "counting"
 
 
+def test_audit_fixes_regressions(env):
+  import tempfile
+  import time
+  import types
+
+  cd_mod = _load_module(
+    "pacifica_sla_countdown_audit",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/pacifica_sla_countdown.py",
+  )
+  slr_mod = _load_module(
+    "speed_limit_resolver_audit",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py",
+  )
+  tt_mod = _load_module(
+    "tomtom_speed_limit_audit",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tomtom_speed_limit.py",
+  )
+
+  # 8. HUD uses rl.draw_ring (not draw_circle_lines), converts metric units, stays pure ASCII
+  hud_src = (REPO_ROOT / "openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py").read_text(encoding="utf-8")
+  assert all(ord(c) < 128 for c in hud_src)
+  assert "rl.draw_ring(" in hud_src and "draw_circle_lines" not in hud_src
+  assert "CV.MPH_TO_KPH" in hud_src
+
+  # 5. longitudinal_planner.py strips speedLimitPreActive, uses e2eChime, resets stock SLA, checks hasFix & recv_time
+  lp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py").read_text(encoding="utf-8")
+  assert "self.events_sp.remove(EventNameSP.speedLimitPreActive)" in lp_src
+  assert "EventNameSP.e2eChime" in lp_src
+  assert "SpeedLimitAssistState.inactive" in lp_src
+  assert "hasFix" in lp_src and "recv_time" in lp_src
+  plannerd_src = (REPO_ROOT / "openpilot/selfdrive/controls/plannerd.py").read_text(encoding="utf-8")
+  assert "sla_countdown.update_buttons(" in plannerd_src
+
+  with tempfile.TemporaryDirectory() as td:
+    td_p = Path(td)
+    shm_cd = td_p / "cd.json"
+    shm_cancel = td_p / "cancel"
+    now = [200.0]
+
+    # 1. update_buttons catches 100 Hz RES / SET+ / SET- even when cancel_btn_pressed=False
+    cd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    # Ensure cancel mask works with stubbed ButtonType
+    cd._cancel_btn_mask = (1 << 1) | (1 << 2) | (1 << 3)
+    cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
+    now[0] += 0.6
+    assert cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60).state == "counting"
+    cd.update_buttons(buttons_pressed=1 << 3, release_toggle=0)  # rising press
+    cd.update_buttons(buttons_pressed=0, release_toggle=1 << 3)  # release edge
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
+    assert out.state == "idle" and out.suppress_sla is True
+
+    # 2. Upward EV Smooth Ramp 55 -> 70 taking 14 s with steady progress stays in "applying"
+    cd2 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd2.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
+    now[0] += 0.6
+    assert cd2.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70).state == "counting"
+    now[0] += 3.1
+    assert cd2.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70).state == "applying"
+    for spd in range(56, 70):
+      now[0] += 1.0
+      o = cd2.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=spd, raw_limit_mph=65.0, target_mph=70)
+      assert o.state == "applying", f"dropped out early at {spd} mph"
+    now[0] += 1.0
+    assert cd2.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=65.0, target_mph=70).state == "idle"
+
+    # True stall during applying exits cleanly & suppresses same target without double countdown or quiet-mode strike
+    cd3 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd3.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
+    now[0] += 0.6
+    cd3.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
+    now[0] += 3.1
+    assert cd3.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70).state == "applying"
+    now[0] += 1.0
+    assert cd3.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, raw_limit_mph=65.0, target_mph=70).state == "applying"
+    now[0] += 5.1
+    out_stall = cd3.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, raw_limit_mph=65.0, target_mph=70)
+    assert out_stall.state == "idle" and out_stall.suppress_sla is True and len(cd3.cancel_timestamps) == 0
+    now[0] += 2.0
+    assert cd3.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, raw_limit_mph=65.0, target_mph=70).state == "idle"
+
+    # 3. curve_active=True blocks upward countdown; cluster 0 or 90 never starts a countdown
+    cd4 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd4.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70, curve_active=True)
+    now[0] += 1.0
+    assert cd4.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70, curve_active=True).state == "idle"
+    assert cd4.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70, curve_active=False).state == "counting"
+
+    cd5 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    for bad_spd in (0, 15, 90):
+      cd5.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=bad_spd, raw_limit_mph=65.0, target_mph=70)
+      now[0] += 1.0
+      assert cd5.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=bad_spd, raw_limit_mph=65.0, target_mph=70).state == "idle"
+
+    # 4. Screen-tap cancel with identical mtime second but different token string still cancels
+    import os
+    fixed_mtime = int(now[0])
+    shm_cancel.write_text("100.001\n", encoding="utf-8")
+    os.utime(shm_cancel, (fixed_mtime, fixed_mtime))
+    cd6 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd6.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
+    now[0] += 0.6
+    assert cd6.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60).state == "counting"
+    shm_cancel.write_text("100.002\n", encoding="utf-8")
+    os.utime(shm_cancel, (fixed_mtime, fixed_mtime))
+    assert cd6.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60).state == "idle"
+
+    # 6. SpeedLimitResolver predictive glide stays latched when v_ego dips 1 mph below route_ahead_limit
+    resolver = slr_mod.SpeedLimitResolver()
+    resolver.v_ego = 65.0 * MPH_TO_MS
+    gps_mock = types.SimpleNamespace(unixTimestampMillis=int(time.time() * 1000), latitude=37.0, longitude=-78.0, hasFix=True)
+    map_mock = types.SimpleNamespace(speedLimitAheadDistance=0.0)
+    sm_mock = {resolver._gps_location_service: gps_mock, "liveMapDataSP": map_mock}
+    resolver._calculate_map_data_limits(
+      sm_mock, 70.0 * MPH_TO_MS, 0.0,
+      route_ahead_limit=55.0 * MPH_TO_MS, route_ahead_distance=140.0,
+    )
+    assert abs(resolver.limit_solutions[slr_mod.SpeedLimitSource.map] - 55.0 * MPH_TO_MS) < 0.1
+    # Now v_ego dips slightly below 55 mph before crossing the sign -> stays latched on 55!
+    resolver.v_ego = 54.0 * MPH_TO_MS
+    resolver._calculate_map_data_limits(
+      sm_mock, 70.0 * MPH_TO_MS, 0.0,
+      route_ahead_limit=55.0 * MPH_TO_MS, route_ahead_distance=60.0,
+    )
+    assert abs(resolver.limit_solutions[slr_mod.SpeedLimitSource.map] - 55.0 * MPH_TO_MS) < 0.1
+    # Once v_ego slows well below target (> 3 m/s), latch releases
+    resolver.v_ego = 45.0 * MPH_TO_MS
+    resolver._calculate_map_data_limits(
+      sm_mock, 70.0 * MPH_TO_MS, 0.0,
+      route_ahead_limit=55.0 * MPH_TO_MS, route_ahead_distance=30.0,
+    )
+    assert abs(resolver.limit_solutions[slr_mod.SpeedLimitSource.map] - 70.0 * MPH_TO_MS) < 0.1
+
+    # Stale GPS via unixTimestampMillis (epoch) is rejected properly when hasFix=True
+    stale_gps = types.SimpleNamespace(unixTimestampMillis=int((time.time() - 60.0) * 1000), latitude=37.0, longitude=-78.0, hasFix=True)
+    assert resolver._gps_fix_age_s(sm_mock, stale_gps) > 50.0
+
+    # 7. TomTomSpeedLimitClient multi-stop approach within 250 m does NOT wipe _route_map or thrash replans
+    kf = td_p / "tt_key"
+    kf.write_text("test-key", encoding="utf-8")
+    wp1 = (37.01, -78.00)
+    dest = (37.10, -78.00, (wp1,))
+    c_tt = tt_mod.TomTomSpeedLimitClient(key_path=kf, enabled=False, nav_dest_fn=lambda: dest)
+    c_tt.api_key = "test-key"
+    # First update queues initial route request
+    c_tt._maybe_update_route_state(10.0, 37.00, -78.00)
+    assert c_tt._pending_route_req is not None
+    c_tt._pending_route_req = None
+    sentinel_map = object()
+    c_tt._route_map = sentinel_map
+    # Drive within 150 m of wp1 -> records wp1 as passed, does NOT wipe _route_map or replan
+    rm, _rd, _rv = c_tt._maybe_update_route_state(14.0, 37.0108, -78.00)
+    assert rm is sentinel_map and c_tt._pending_route_req is None and wp1 in c_tt._passed_via
+    # Jitter back to 260 m away -> still no wipe or replan
+    rm2, _rd2, _rv2 = c_tt._maybe_update_route_state(18.0, 37.0124, -78.00)
+    assert rm2 is sentinel_map and c_tt._pending_route_req is None
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -3061,6 +3218,7 @@ def main():
     lambda _env: test_roadtrip_bridge(),
     lambda _env: test_tomtom_route_speed_limits(),
     lambda _env: test_highway_sla_countdown(),
+    test_audit_fixes_regressions,
     lambda _env: test_ondevice_chassis_health_fft(),
   ]
   for fn in tests:

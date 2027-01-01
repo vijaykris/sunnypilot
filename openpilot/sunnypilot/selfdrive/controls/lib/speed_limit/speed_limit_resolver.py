@@ -81,6 +81,7 @@ class SpeedLimitResolver:
     self.speed_limit_final_last = 0.
     self.speed_limit_offset = 0.
     self._no_limit_frames = 0
+    self._route_glide_latched_limit = 0.
 
   def update_speed_limit_states(self) -> None:
     self.speed_limit_final = self.speed_limit + self.speed_limit_offset
@@ -133,12 +134,28 @@ class SpeedLimitResolver:
     self._reset_limit_sources(SpeedLimitSource.map)
     self._process_map_data(sm)
 
+  def _gps_fix_age_s(self, sm: messaging.SubMaster, gps_data) -> float:
+    recv_times = getattr(sm, "recv_time", None)
+    if isinstance(recv_times, dict):
+      recv_t = float(recv_times.get(self._gps_location_service, 0.0))
+      if recv_t > 0.0:
+        return max(0.0, time.monotonic() - recv_t)
+    ts_ms = float(getattr(gps_data, "unixTimestampMillis", 0.0))
+    if ts_ms > 1e11:
+      return abs(time.time() - ts_ms * 1e-3)
+    return max(0.0, time.monotonic() - ts_ms * 1e-3)
+
   def _process_map_data(self, sm: messaging.SubMaster) -> None:
     gps_data = sm[self._gps_location_service]
     map_data = sm['liveMapDataSP']
 
-    gps_fix_age = time.monotonic() - gps_data.unixTimestampMillis * 1e-3
+    if hasattr(gps_data, "hasFix") and not gps_data.hasFix:
+      self._route_glide_latched_limit = 0.
+      return
+
+    gps_fix_age = self._gps_fix_age_s(sm, gps_data)
     if gps_fix_age > LIMIT_MAX_MAP_DATA_AGE:
+      self._route_glide_latched_limit = 0.
       return
 
     speed_limit = map_data.speedLimit if map_data.speedLimitValid else 0.
@@ -195,23 +212,36 @@ class SpeedLimitResolver:
     gps_data = sm[self._gps_location_service]
     map_data = sm['liveMapDataSP']
 
-    distance_since_fix = self.v_ego * (time.monotonic() - gps_data.unixTimestampMillis * 1e-3)
+    distance_since_fix = self.v_ego * self._gps_fix_age_s(sm, gps_data)
     distance_to_speed_limit_ahead = max(0., map_data.speedLimitAheadDistance - distance_since_fix)
 
     self.limit_solutions[SpeedLimitSource.map] = speed_limit
     self.distance_solutions[SpeedLimitSource.map] = 0.
 
-    # Predictive speed-drop glide along active TomTom route (smooth regen decel)
-    if 0. < route_ahead_limit < self.v_ego and speed_limit > 0. and route_ahead_limit < speed_limit:
-      glide_time = (route_ahead_limit - self.v_ego) / ROUTE_GLIDE_DECEL_ACC
-      glide_dist = min(
-        ROUTE_GLIDE_MAX_DIST_M,
-        self.v_ego * glide_time + 0.5 * ROUTE_GLIDE_DECEL_ACC * glide_time ** 2,
+    # Predictive speed-drop glide along active TomTom route (smooth regen decel, latched to prevent ping-pong)
+    if route_ahead_limit > 0. and speed_limit > 0. and route_ahead_limit < speed_limit:
+      already_latched = (
+        self._route_glide_latched_limit > 0.
+        and abs(self._route_glide_latched_limit - route_ahead_limit) < 0.25
+        and route_ahead_distance <= ROUTE_GLIDE_MAX_DIST_M
+        and self.v_ego >= max(0., route_ahead_limit - 3.0)
       )
-      if route_ahead_distance <= glide_dist:
+      if already_latched:
         self.limit_solutions[SpeedLimitSource.map] = route_ahead_limit
         self.distance_solutions[SpeedLimitSource.map] = route_ahead_distance
         return
+      if route_ahead_limit < self.v_ego:
+        glide_time = (route_ahead_limit - self.v_ego) / ROUTE_GLIDE_DECEL_ACC
+        glide_dist = min(
+          ROUTE_GLIDE_MAX_DIST_M,
+          self.v_ego * glide_time + 0.5 * ROUTE_GLIDE_DECEL_ACC * glide_time ** 2,
+        )
+        if route_ahead_distance <= glide_dist:
+          self._route_glide_latched_limit = route_ahead_limit
+          self.limit_solutions[SpeedLimitSource.map] = route_ahead_limit
+          self.distance_solutions[SpeedLimitSource.map] = route_ahead_distance
+          return
+    self._route_glide_latched_limit = 0.
 
     # FIXME-SP: this is not working as expected
     if 0. < next_speed_limit < self.v_ego:

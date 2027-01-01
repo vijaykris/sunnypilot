@@ -25,19 +25,34 @@ from typing import Callable
 
 from openpilot.common.constants import CV
 
+try:
+  from opendbc.car import structs as _car_structs
+  _BTN_TYPE = _car_structs.CarState.ButtonEvent.Type
+  _CANCEL_BUTTON_BITS = (
+    (1 << int(getattr(_BTN_TYPE.accelCruise, "raw", _BTN_TYPE.accelCruise)))
+    | (1 << int(getattr(_BTN_TYPE.decelCruise, "raw", _BTN_TYPE.decelCruise)))
+    | (1 << int(getattr(_BTN_TYPE.resumeCruise, "raw", _BTN_TYPE.resumeCruise)))
+  )
+except Exception:
+  _CANCEL_BUTTON_BITS = 0
+
 SLA_COUNTDOWN_SHM_PATH = Path("/dev/shm/pacifica_sla_countdown.json")
 SLA_CANCEL_SHM_PATH = Path("/dev/shm/pacifica_sla_cancel")
 
 COUNTDOWN_DURATION_S = 3.0
 HIGHWAY_MIN_LIMIT_MPH = 49.5
 MIN_DELTA_MPH = 3
+MIN_VALID_CLUSTER_MPH = 20
+MAX_VALID_CLUSTER_MPH = 89
 STABLE_NORMAL_S = 0.5
 STABLE_AFTER_CANCEL_S = 3.0
 MANUAL_CRUISE_HOLD_S = 5.0
 POST_CANCEL_COOLDOWN_S = 15.0
 DOUBLE_CANCEL_WINDOW_S = 300.0
 DOUBLE_CANCEL_QUIET_S = 600.0
-APPLY_MAX_S = 8.0
+APPLY_STALL_S = 5.0
+APPLY_MAX_UP_S = 25.0
+APPLY_MAX_DOWN_S = 10.0
 SHM_WRITE_INTERVAL_S = 0.1
 
 
@@ -74,6 +89,8 @@ class HighwaySpeedCountdown:
     self.applying_target_mph: int = 0
     self.applying_from_mph: int = 0
     self.applying_start_t: float = 0.0
+    self.applying_last_progress_t: float = 0.0
+    self.applying_best_err: int = 999
 
     self.suppressed_target_mph: int | None = None
     self.last_cancel_t: float = -999.0
@@ -86,15 +103,32 @@ class HighwaySpeedCountdown:
     self.prev_cluster_mph: int | None = None
     self.last_manual_change_t: float = -999.0
     self.prev_long_enabled: bool = False
-    self.last_cancel_file_mtime: float = self._read_cancel_mtime()
+    self._cancel_btn_mask: int = int(_CANCEL_BUTTON_BITS)
+    self._release_toggle_prev: int = 0
+    self._pressed_prev: int = 0
+    self._pending_cancel_btn: bool = False
+    self.last_cancel_token: tuple[int, str] = self._read_cancel_token()
     self.last_shm_write_t: float = -999.0
     self._shm_active: bool = False
 
-  def _read_cancel_mtime(self) -> float:
+  def update_buttons(self, buttons_pressed: int, release_toggle: int) -> None:
+    """Latch 100 Hz steering-wheel cancel edges from selfdriveStateSP bitmasks."""
+    bp = int(buttons_pressed or 0)
+    rt = int(release_toggle or 0)
+    pressed_rise = bp & (~self._pressed_prev)
+    released = rt ^ self._release_toggle_prev
+    self._pressed_prev = bp
+    self._release_toggle_prev = rt
+    if self._cancel_btn_mask and ((pressed_rise | released) & self._cancel_btn_mask):
+      self._pending_cancel_btn = True
+
+  def _read_cancel_token(self) -> tuple[int, str]:
     try:
-      return float(self.cancel_path.stat().st_mtime)
+      st = self.cancel_path.stat()
+      txt = self.cancel_path.read_text(encoding="utf-8").strip()
+      return (int(st.st_mtime_ns), txt)
     except OSError:
-      return 0.0
+      return (0, "")
 
   def _write_shm(self, now: float, from_mph: int, to_mph: int, rem_s: float) -> None:
     if self._shm_active and (now - self.last_shm_write_t) < SHM_WRITE_INTERVAL_S:
@@ -147,6 +181,8 @@ class HighwaySpeedCountdown:
     self.applying_target_mph = 0
     self.applying_from_mph = 0
     self.applying_start_t = 0.0
+    self.applying_last_progress_t = 0.0
+    self.applying_best_err = 999
     self.suppressed_target_mph = None
     self.last_cancel_t = -999.0
     self.cancel_timestamps = []
@@ -155,6 +191,7 @@ class HighwaySpeedCountdown:
     self.cand_since_t = 0.0
     self.prev_cluster_mph = None
     self.last_manual_change_t = -999.0
+    self._pending_cancel_btn = False
     self._clear_shm()
 
   def update(
@@ -168,8 +205,12 @@ class HighwaySpeedCountdown:
     target_mph: int,
     blinking: bool = False,
     cancel_btn_pressed: bool = False,
+    curve_active: bool = False,
   ) -> CountdownOutput:
     now = float(self._clock())
+    latched_btn = self._pending_cancel_btn
+    self._pending_cancel_btn = False
+    btn_canceled = bool(cancel_btn_pressed or latched_btn)
     if not enabled or not long_enabled:
       self._reset_session()
       self.prev_long_enabled = False
@@ -181,10 +222,10 @@ class HighwaySpeedCountdown:
       self.last_manual_change_t = now
     self.prev_cluster_mph = int(v_cruise_cluster_mph)
 
-    cur_mtime = self._read_cancel_mtime()
+    cur_token = self._read_cancel_token()
     screen_canceled = False
-    if cur_mtime > self.last_cancel_file_mtime:
-      self.last_cancel_file_mtime = cur_mtime
+    if cur_token != self.last_cancel_token and cur_token != (0, ""):
+      self.last_cancel_token = cur_token
       screen_canceled = True
 
     is_highway = raw_limit_mph >= HIGHWAY_MIN_LIMIT_MPH and target_mph > 0
@@ -192,7 +233,7 @@ class HighwaySpeedCountdown:
     # --- State: COUNTING (3-2-1 opt-out countdown) ---
     if self.state == "counting":
       driver_canceled = (
-        cancel_btn_pressed
+        btn_canceled
         or v_cruise_cluster_mph != self.countdown_from_mph
         or (long_override and self.countdown_to_mph < self.countdown_from_mph)
         or screen_canceled
@@ -210,6 +251,8 @@ class HighwaySpeedCountdown:
       if abort:
         self.state = "idle"
         self.chime_triggered = False
+        if blinking:
+          self.cand_since_t = now
         self._clear_shm()
         return CountdownOutput(state="idle", target_v_ms=None, suppress_sla=is_highway)
 
@@ -219,6 +262,8 @@ class HighwaySpeedCountdown:
         self.applying_from_mph = self.countdown_from_mph
         self.applying_target_mph = self.countdown_to_mph
         self.applying_start_t = now
+        self.applying_last_progress_t = now
+        self.applying_best_err = abs(self.applying_target_mph - self.countdown_from_mph)
         self.chime_triggered = False
         self._clear_shm()
         return CountdownOutput(
@@ -243,13 +288,17 @@ class HighwaySpeedCountdown:
 
     # --- State: APPLYING (ICBM dialing cluster to target) ---
     if self.state == "applying":
-      done = (
-        v_cruise_cluster_mph == self.applying_target_mph
-        or (now - self.applying_start_t) >= APPLY_MAX_S
-        or not is_highway
-      )
+      err = abs(self.applying_target_mph - v_cruise_cluster_mph)
+      if err < self.applying_best_err:
+        self.applying_best_err = err
+        self.applying_last_progress_t = now
+      max_s = APPLY_MAX_UP_S if self.applying_target_mph > self.applying_from_mph else APPLY_MAX_DOWN_S
+      reached = v_cruise_cluster_mph == self.applying_target_mph
+      stalled = (now - self.applying_last_progress_t) >= APPLY_STALL_S
+      timed_out = (now - self.applying_start_t) >= max_s
+      done = reached or not is_highway or stalled or timed_out
       canceled = (
-        cancel_btn_pressed
+        btn_canceled
         or screen_canceled
         or (long_override and self.applying_target_mph < self.applying_from_mph)
       )
@@ -257,13 +306,16 @@ class HighwaySpeedCountdown:
         self._record_cancel(now, self.applying_target_mph)
         return CountdownOutput(state="idle", target_v_ms=None, suppress_sla=True)
       if done:
+        if is_highway and not reached and (stalled or timed_out):
+          # Suppress same target without adding to cancel_timestamps (no double-countdown loop)
+          self.suppressed_target_mph = int(self.applying_target_mph)
         self.state = "idle"
         self._clear_shm()
-        return CountdownOutput(state="idle", target_v_ms=None, suppress_sla=False)
+        return CountdownOutput(state="idle", target_v_ms=None, suppress_sla=bool(is_highway and not reached))
       return CountdownOutput(
         state="applying",
         target_v_ms=float(self.applying_target_mph) * CV.MPH_TO_MS,
-        suppress_sla=False,
+        suppress_sla=True,
         from_mph=self.applying_from_mph,
         to_mph=self.applying_target_mph,
         rem_s=0.0,
@@ -284,6 +336,7 @@ class HighwaySpeedCountdown:
         self.suppressed_target_mph = None
 
     delta = abs(target_mph - v_cruise_cluster_mph)
+    valid_cluster = MIN_VALID_CLUSTER_MPH <= v_cruise_cluster_mph <= MAX_VALID_CLUSTER_MPH
     suppress_sla = bool(
       (self.suppressed_target_mph is not None and target_mph == self.suppressed_target_mph)
       or now < self.quiet_until_t
@@ -293,8 +346,10 @@ class HighwaySpeedCountdown:
     stable_req = STABLE_AFTER_CANCEL_S if self.last_cancel_t > 0.0 else STABLE_NORMAL_S
     can_start = (
       is_highway
+      and valid_cluster
       and delta >= MIN_DELTA_MPH
       and not blinking
+      and not (curve_active and target_mph > v_cruise_cluster_mph)
       and not (long_override and target_mph < v_cruise_cluster_mph)
       and now >= self.quiet_until_t
       and (self.suppressed_target_mph is None or target_mph != self.suppressed_target_mph)

@@ -189,13 +189,15 @@ class HudRendererSP(HudRenderer):
     badge_cx = card.x + card.width - badge_r - 24.0
     badge_cy = card.y + card.height * 0.48
     rl.draw_circle(int(badge_cx), int(badge_cy), badge_r, rl.Color(accent.r, accent.g, accent.b, 48))
-    rl.draw_circle_lines(int(badge_cx), int(badge_cy), badge_r, accent)
+    rl.draw_ring(rl.Vector2(badge_cx, badge_cy), max(1.0, badge_r - 3.5), badge_r, 0, 360, 32, accent)
     num_txt = str(max(1, int(math.ceil(rem_s))))
     nsz = measure_text_cached(self._font_bold, num_txt, 56)
     rl.draw_text_ex(self._font_bold, num_txt, rl.Vector2(badge_cx - nsz.x / 2.0, badge_cy - nsz.y / 2.0), 56, 0, rl.Color(255, 255, 255, 255))
 
-    # Big "70 -> 60 mph" readout on the left
-    spd_txt = f"{from_mph} -> {to_mph}"
+    # Big "70 -> 60 mph" (or km/h when metric) readout on the left
+    disp_from = int(round(from_mph * CV.MPH_TO_KPH)) if ui_state.is_metric else from_mph
+    disp_to = int(round(to_mph * CV.MPH_TO_KPH)) if ui_state.is_metric else to_mph
+    spd_txt = f"{disp_from} -> {disp_to}"
     ssz = measure_text_cached(self._font_bold, spd_txt, 58)
     rl.draw_text_ex(self._font_bold, spd_txt, rl.Vector2(card.x + 22.0, badge_cy - ssz.y / 2.0 - 8.0), 58, 0, rl.Color(248, 250, 252, 255))
     unit_txt = "km/h" if ui_state.is_metric else "mph"

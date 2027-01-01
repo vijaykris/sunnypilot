@@ -16,12 +16,16 @@ from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAle
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.pacifica_sla_countdown import HighwaySpeedCountdown
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.pacifica_sla_countdown import (
+  HIGHWAY_MIN_LIMIT_MPH,
+  HighwaySpeedCountdown,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.stop_hold import StopHold
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
+SpeedLimitAssistState = custom.LongitudinalPlanSP.SpeedLimit.AssistState
 ButtonType = structs.CarState.ButtonEvent.Type
 EventNameSP = custom.OnroadEventSP.EventName
 _CANCEL_BUTTON_TYPES = (ButtonType.accelCruise, ButtonType.decelCruise, ButtonType.resumeCruise)
@@ -82,11 +86,20 @@ class LongitudinalPlannerSP:
     tt_client = getattr(self.resolver, "_tomtom_client", None)
     if long_enabled and not long_override and tt_client is not None and hasattr(tt_client, "lookup_upcoming_curve_ms"):
       try:
-        gps_data = sm[self.resolver._gps_location_service]
-        gps_age = time.monotonic() - gps_data.unixTimestampMillis * 1e-3
+        gps_svc = self.resolver._gps_location_service
+        gps_data = sm[gps_svc]
+        has_fix = bool(getattr(gps_data, "hasFix", True))
+        recv_times = getattr(sm, "recv_time", None)
+        recv_t = float(recv_times.get(gps_svc, 0.0)) if isinstance(recv_times, dict) else 0.0
+        if recv_t > 0.0:
+          gps_age = max(0.0, time.monotonic() - recv_t)
+        elif gps_data.unixTimestampMillis > 1e11:
+          gps_age = abs(time.time() - gps_data.unixTimestampMillis * 1e-3)
+        else:
+          gps_age = max(0.0, time.monotonic() - gps_data.unixTimestampMillis * 1e-3)
         lat = float(gps_data.latitude)
         lon = float(gps_data.longitude)
-        if gps_age <= 10.0 and not (abs(lat) < 1.0 and abs(lon) < 1.0):
+        if has_fix and gps_age <= 10.0 and not (abs(lat) < 1.0 and abs(lon) < 1.0):
           curve = tt_client.lookup_upcoming_curve_ms(
             lat=lat,
             lon=lon,
@@ -119,6 +132,7 @@ class LongitudinalPlannerSP:
       )
       raw_lim_mph = (self.resolver.speed_limit * CV.MS_TO_MPH) if self.resolver.speed_limit_valid else 0.0
       target_lim_mph = round(self.resolver.speed_limit_final_last * CV.MS_TO_MPH) if has_speed_limit else 0
+      curve_active = bool(self._route_curve_active or self.scc.vision.is_active or self.scc.map.is_active)
       cd = self.sla_countdown.update(
         enabled=bool(self.sla.enabled),
         long_enabled=bool(long_enabled),
@@ -128,9 +142,17 @@ class LongitudinalPlannerSP:
         target_mph=target_lim_mph,
         blinking=bool(CS.leftBlinker or CS.rightBlinker),
         cancel_btn_pressed=cancel_btn,
+        curve_active=curve_active,
       )
+      if cd.suppress_sla or cd.state in ("counting", "applying"):
+        self.events_sp.remove(EventNameSP.speedLimitPreActive)
+        self.sla._plus_hold = 0.0
+        self.sla._minus_hold = 0.0
+        if raw_lim_mph >= HIGHWAY_MIN_LIMIT_MPH and self.sla.state in (SpeedLimitAssistState.preActive, SpeedLimitAssistState.active):
+          self.sla.state = SpeedLimitAssistState.inactive
+          self.sla.is_active = False
       if cd.chime:
-        self.events_sp.add(EventNameSP.speedLimitPreActive)
+        self.events_sp.add(EventNameSP.e2eChime)
       if cd.suppress_sla:
         sla_v_target = V_CRUISE_UNSET
       if cd.state == "applying" and cd.target_v_ms is not None:

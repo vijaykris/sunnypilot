@@ -35,6 +35,11 @@ def main():
   while True:
     sm.update()
     longitudinal_planner.sla.update_buttons(sm['selfdriveStateSP'].buttonsReleaseToggle)
+    if hasattr(longitudinal_planner, "sla_countdown"):
+      longitudinal_planner.sla_countdown.update_buttons(
+        sm['selfdriveStateSP'].buttonsPressed,
+        sm['selfdriveStateSP'].buttonsReleaseToggle,
+      )
     if sm.updated['modelV2']:
       longitudinal_planner.update(sm)
       longitudinal_planner.publish(sm, pm)
