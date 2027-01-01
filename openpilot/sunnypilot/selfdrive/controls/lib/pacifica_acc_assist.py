@@ -401,9 +401,11 @@ class PacificaAccAssist:
         self._anti_surge_cap_mph = None
 
     # ------------------------------------------------------------------
-    # Feature 1: Power-Aware EV Smooth Ramp (live CAN 0x2BD HV kW, physics+GPS fallback)
+    # Feature 1: Power-Aware Smooth Ramp (live CAN 0x2BD HV kW in EV mode,
+    #            physics+GPS mechanical wheel-power estimator in Hybrid/V6 mode)
     # ------------------------------------------------------------------
-    hv_valid = hv_power_kw is not None and math.isfinite(float(hv_power_kw))
+    is_ev_power_mode = (ev_soc_pct is None or ev_soc_pct > 2) and engine_rpm < 400
+    hv_valid = is_ev_power_mode and hv_power_kw is not None and math.isfinite(float(hv_power_kw))
     if hv_valid:
       raw_kw = min(250.0, max(0.0, float(hv_power_kw)))
       soft_kw = EV_HV_SOFT_KW
@@ -422,11 +424,7 @@ class PacificaAccAssist:
     self._ev_pulldown_cd_s = max(0.0, self._ev_pulldown_cd_s - self.dt)
 
     ev_cap: int | None = None
-    ev_ramp_allowed = (
-      self.ev_ramp_mode == EV_RAMP_MODE_ON
-      and (ev_soc_pct is None or ev_soc_pct > 2)
-      and engine_rpm < 400
-    )
+    ev_ramp_allowed = (self.ev_ramp_mode == EV_RAMP_MODE_ON)
     if ev_ramp_allowed and self._enabled_s >= ENGAGE_SETTLE_S and v_target_mph > EV_RAMP_FLOOR_MPH:
       # Speed-aware base lead: +12 mph below 30 mph, linearly tapering to +5 mph by 45+ mph
       t_spd = min(1.0, max(0.0, (v_ego_mph - 30.0) / 15.0))

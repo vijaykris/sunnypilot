@@ -148,7 +148,7 @@ class VCruiseHelperSP:
     if target_kph > v_ego_kph + 1.0:
       blinking = bool(getattr(CS, "leftBlinker", False) or getattr(CS, "rightBlinker", False))
       steer_deg = abs(float(getattr(CS, "steeringAngleDeg", 0.0)))
-      if blinking or steer_deg > 25.0:
+      if blinking or steer_deg > 35.0:
         return None
     return target_kph
 

@@ -1145,16 +1145,16 @@ def test_pacifica_acc_assist(env):
     for _ in range(30):
       assert a_off.update_step(**base_kw(v_ego=20.0 * MPH_TO_MS, v_target_mph=55, v_cluster_mph=55)).cluster_speed_cap_mph is None
 
-    # Auto-sleep EV Ramp at 0% EV SOC (hybrid road-trip mode) or when V6 is already running (>= 400 RPM)
+    # Smooth Ramp stays active in BOTH EV mode (50% SOC, rpm=0) and Hybrid/V6 mode (0% SOC or V6 running >= 400 RPM)
     mod.write_ev_ramp_mode(mod.EV_RAMP_MODE_ON, path=mp)
     a_soc = mod.PacificaAccAssist(dt=0.01, mode_path=mp)
     for _ in range(30):
       r_zero = a_soc.update_step(**base_kw(v_ego=30.0 * MPH_TO_MS, v_target_mph=65, v_cluster_mph=65, ev_soc_pct=0, engine_rpm=0))
-    assert r_zero.cluster_speed_cap_mph is None and r_zero.popup_target_mph is None, f"Expected auto-sleep at 0% SOC, got {r_zero}"
+    assert r_zero.cluster_speed_cap_mph is not None and r_zero.reason == "ev_ramp", f"Expected smooth ramp at 0% SOC, got {r_zero}"
     r_ev = a_soc.update_step(**base_kw(v_ego=30.0 * MPH_TO_MS, v_target_mph=65, v_cluster_mph=65, ev_soc_pct=50, engine_rpm=0))
     assert r_ev.cluster_speed_cap_mph is not None and r_ev.reason == "ev_ramp", f"Expected EV Ramp at 50% SOC, got {r_ev}"
-    r_v6 = a_soc.update_step(**base_kw(v_ego=30.0 * MPH_TO_MS, v_target_mph=65, v_cluster_mph=65, ev_soc_pct=50, engine_rpm=1800))
-    assert r_v6.cluster_speed_cap_mph is None and r_v6.popup_target_mph is None, f"Expected auto-sleep with V6 running, got {r_v6}"
+    r_v6 = a_soc.update_step(**base_kw(v_ego=30.0 * MPH_TO_MS, v_target_mph=65, v_cluster_mph=65, ev_soc_pct=50, engine_rpm=1800, hv_power_kw=-5.0, a_ego=1.5))
+    assert r_v6.cluster_speed_cap_mph is not None and r_v6.reason == "ev_ramp", f"Expected smooth ramp with V6 running, got {r_v6}"
 
     # Verify noisy EV Ramp permanent banner is removed from selfdrived.py
     sd_txt = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text()
@@ -4121,9 +4121,9 @@ def test_local_sla_and_engage_speed_limit_adoption(env):
   h_res1.update_v_cruise(make_cs(20), enabled=True, is_metric=False)
   assert to_mph(h_res1) == 39, f"New-road RES must adopt 39 mph, got {to_mph(h_res1)}"
 
-  # 4. Mid-turn (steer > 25 deg), blinker ON, <25 mph road (15.5 mph OSM glitch), or Assist OFF -> safe fallback to 25 mph
+  # 4. Mid-turn (steer > 35 deg), blinker ON, <25 mph road (15.5 mph OSM glitch), or Assist OFF -> safe fallback to 25 mph
   for case_name, kw, raw_lim, fin_lim, assist_on in [
-    ("mid_turn", {"steer_deg": 35.0}, 45.0, 50.0, True),
+    ("mid_turn", {"steer_deg": 45.0}, 45.0, 50.0, True),
     ("blinker", {"blink_l": True}, 45.0, 50.0, True),
     ("sub25_osm", {}, 15.5, 17.0, True),
     ("assist_off", {}, 45.0, 50.0, False),
