@@ -66,12 +66,15 @@ def create_lkas_command(packer, CP, apply_torque, lkas_control_bit):
   return packer.make_can_msg("LKAS_COMMAND", 0, values)
 
 
-def create_cruise_buttons(packer, cruise_msg, frame, bus, cancel=False, resume=False, accel=False, decel=False):
+def create_cruise_buttons(packer, cruise_msg, frame, bus, cancel=False, resume=False, accel=False, decel=False,
+                          dist_inc=False, dist_dec=False):
   values = {
     "ACC_Cancel": cancel,
     "ACC_Resume": resume,
     "ACC_Accel": accel,
     "ACC_Decel": decel,
+    "ACC_Distance_Inc": dist_inc,
+    "ACC_Distance_Dec": dist_dec,
     "COUNTER": frame % 0x10,
   }
   return packer.make_can_msg(cruise_msg, bus, values)

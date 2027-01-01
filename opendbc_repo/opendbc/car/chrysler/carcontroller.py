@@ -10,6 +10,11 @@ from opendbc.sunnypilot.car.chrysler.icbm import IntelligentCruiseButtonManageme
 from opendbc.sunnypilot.car.chrysler.mads import MadsCarController
 from opendbc.sunnypilot.car.chrysler.values_ext import ChryslerFlagsSP
 
+try:
+  from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_auto_distance import PacificaAutoDistance
+except ImportError:
+  PacificaAutoDistance = None
+
 
 class CarController(CarControllerBase, MadsCarController, CarControllerExt, IntelligentCruiseButtonManagementInterface):
   def __init__(self, dbc_names, CP, CP_SP):
@@ -26,6 +31,11 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
 
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.params = CarControllerParams(CP)
+    self._auto_distance = (
+      PacificaAutoDistance(dt=DT_CTRL)
+      if (PacificaAutoDistance is not None and CP.carFingerprint not in (RAM_CARS | CUSW_CARS))
+      else None
+    )
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, CC, CC_SP, CS)
@@ -93,7 +103,25 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       can_sends.append(MadsCarController.create_lkas_heartbit(self.packer, CS.lkas_heartbit, self.mads))
 
     # Intelligent Cruise Button Management
-    can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame))
+    icbm_sends = IntelligentCruiseButtonManagementInterface.update_icbm(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame)
+    can_sends.extend(icbm_sends)
+
+    # Dynamic Auto-Follow Distance (1-4 dash bars, Pacifica only)
+    if self._auto_distance is not None:
+      busy = bool(CC.cruiseControl.cancel or CC.cruiseControl.resume or CC.cruiseControl.override or icbm_sends)
+      ad = self._auto_distance.update(
+        acc_enabled=bool(CC.enabled and CS.out.cruiseState.enabled),
+        v_ego_ms=float(CS.out.vEgo),
+        current_bars=getattr(CS, "acc_distance_bars", None),
+        manual_distance_pressed=bool(getattr(CS, "manual_distance_pressed", False)),
+        busy=busy,
+      )
+      if (ad.dist_inc or ad.dist_dec) and not busy and (self.frame - self.last_button_frame) * DT_CTRL > 0.05:
+        self.last_button_frame = self.frame
+        can_sends.append(chryslercan.create_cruise_buttons(
+          self.packer, CS.cruise_btns, CS.button_counter + 1, 0,
+          dist_inc=ad.dist_inc, dist_dec=ad.dist_dec,
+        ))
 
     self.frame += 1
 

@@ -3245,6 +3245,131 @@ def test_audit_fixes_regressions(env):
       tt_mod.time.monotonic = orig_mono_ab
 
 
+def test_pacifica_auto_distance():
+  import base64
+  import hashlib
+  import struct
+  import tempfile
+  import zlib
+
+  ad_mod = _load_module(
+    "pacifica_auto_distance_mod",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_auto_distance.py",
+  )
+
+  # 1. Speed bands + +/-2 mph hysteresis
+  assert ad_mod.desired_bar_for_speed(15.0) == 0
+  assert ad_mod.desired_bar_for_speed(40.0) == 1
+  assert ad_mod.desired_bar_for_speed(60.0) == 2
+  assert ad_mod.desired_bar_for_speed(72.0) == 3
+  # Hovering inside 50..54 deadband never flickers between 1 and 2
+  assert ad_mod.desired_bar_for_speed(53.0, prev_bar=1) == 1
+  assert ad_mod.desired_bar_for_speed(53.0, prev_bar=2) == 2
+  assert ad_mod.desired_bar_for_speed(54.5, prev_bar=1) == 2
+  assert ad_mod.desired_bar_for_speed(49.5, prev_bar=2) == 1
+
+  with tempfile.TemporaryDirectory() as td:
+    mp = Path(td) / "ad_mode"
+    ad_mod.write_auto_distance_mode("on", mp)
+    ctrl = ad_mod.PacificaAutoDistance(dt=0.01, mode_path=mp)
+
+    def step_n(n, **kw):
+      last = None
+      for _ in range(n):
+        last = ctrl.update(**kw)
+      return last
+
+    # 2. Closed-loop multi-step: 0 -> 2 at 60 mph (bar 0 -> 1 -> 2)
+    out = step_n(1, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    assert out.dist_inc is True and out.dist_dec is False and out.target_bars == 2
+    # Finish 150 ms pulse, enter cooldown while DAS_4 updates to 1
+    out = step_n(14, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    assert out.dist_inc is True
+    out = step_n(75, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=1)
+    assert out.dist_inc is False and out.dist_dec is False
+    # Next step 1 -> 2 fires cleanly
+    out = step_n(1, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=1)
+    assert out.dist_inc is True and out.target_bars == 2
+    step_n(14, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=1)
+    out = step_n(80, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=2)
+    assert out.dist_inc is False and out.dist_dec is False and not ctrl.feedback_locked
+
+    # 3. 4 s dwell before stepping on band change (60 -> 72 mph)
+    out = step_n(200, acc_enabled=True, v_ego_ms=72.0 * MPH_TO_MS, current_bars=2)
+    assert out.dist_inc is False and out.target_bars == 2
+    out = step_n(205, acc_enabled=True, v_ego_ms=72.0 * MPH_TO_MS, current_bars=2)
+    assert out.dist_inc is True and out.target_bars == 3
+
+    # 4. Busy deferral: never fires while ICBM / cancel / resume active
+    ctrl.reset()
+    out = step_n(50, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0, busy=True)
+    assert out.dist_inc is False and out.dist_dec is False
+
+    # 5. Instant manual override, reset on ACC disengage/re-engage
+    ctrl.reset()
+    out = ctrl.update(acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0, manual_distance_pressed=True)
+    assert out.manual_override is True and out.dist_inc is False
+    out = step_n(100, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    assert out.manual_override is True and out.dist_inc is False
+    ctrl.update(acc_enabled=False, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    assert ctrl.manual_override is False
+    assert ctrl.update(acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0).dist_inc is True
+
+    # 6. Feedback sanity lock: 2 unconfirmed pulses lock out session (zero spam!)
+    ctrl.reset()
+    step_n(1, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    step_n(89, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)  # pulse 1 + cooldown unconfirmed
+    assert not ctrl.feedback_locked
+    step_n(1, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    step_n(89, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)  # pulse 2 + cooldown unconfirmed
+    assert ctrl.feedback_locked
+    out = step_n(100, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    assert out.dist_inc is False and out.dist_dec is False
+
+    # 7. Mode toggle off disables controller completely
+    ad_mod.write_auto_distance_mode("off", mp)
+    ctrl_off = ad_mod.PacificaAutoDistance(dt=0.01, mode_path=mp)
+    out = step_n(50, acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0)
+    assert ctrl_off.update(acc_enabled=True, v_ego_ms=60.0 * MPH_TO_MS, current_bars=0).dist_inc is False
+
+  # 8. Static checks on chrysler.h, chryslercan.py, carstate.py, carcontroller.py
+  ch_src = (REPO_ROOT / "opendbc_repo/opendbc/safety/modes/chrysler.h").read_text(encoding="utf-8")
+  assert "is_dist_dec" in ch_src and "is_dist_inc" in ch_src and "CHRYSLER_PACIFICA" in ch_src and "safety.controls_allowed" in ch_src
+  can_src = (REPO_ROOT / "opendbc_repo/opendbc/car/chrysler/chryslercan.py").read_text(encoding="utf-8")
+  assert "ACC_Distance_Inc" in can_src and "ACC_Distance_Dec" in can_src
+  cs_src = (REPO_ROOT / "opendbc_repo/opendbc/car/chrysler/carstate.py").read_text(encoding="utf-8")
+  assert "ACC_DISTANCE_CONFIG_1" in cs_src and "manual_distance_pressed" in cs_src
+  cc_src = (REPO_ROOT / "opendbc_repo/opendbc/car/chrysler/carcontroller.py").read_text(encoding="utf-8")
+  assert "PacificaAutoDistance" in cc_src and "dist_inc=ad.dist_inc" in cc_src
+
+  # 9. Verify RSA-1024 signature, CRC32, and version tag of rebuilt panda_h7.bin.signed
+  fw = (REPO_ROOT / "panda/board/obj/panda_h7.bin.signed").read_bytes()
+  sig = int.from_bytes(fw[-128:], "big")
+  body = fw[:-128]
+  assert struct.unpack_from("<I", body, 0)[0] == len(body)
+  assert struct.unpack_from("<I", body, len(body) - 12)[0] == (zlib.crc32(body[:-12]) & 0xFFFFFFFF)
+  assert body[-8:] == b"VERS\x02\x00\x00\x00"
+
+  def _read_der(dat):
+    ln = dat[1]
+    off = 2
+    if ln & 0x80:
+      lb = ln & 0x7F
+      ln = int.from_bytes(dat[off:off + lb], "big")
+      off += lb
+    return dat[off:off + ln], dat[off + ln:]
+
+  pem = b"".join((REPO_ROOT / "panda/board/crypto/certs/debug").read_bytes().splitlines()[1:-1])
+  der, _ = _read_der(base64.b64decode(pem))
+  vals = []
+  while der:
+    v, der = _read_der(der)
+    vals.append(int.from_bytes(v, "big"))
+  _, rsa_n, rsa_e, _ = vals[:4]
+  digest = hashlib.sha1(body[4:]).digest()
+  assert pow(sig, rsa_e, rsa_n).to_bytes(128, "big") == (b"\x00\x01" + b"\xff" * 0x69 + b"\x00" + digest)
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -3264,6 +3389,7 @@ def main():
     lambda _env: test_tomtom_route_speed_limits(),
     lambda _env: test_highway_sla_countdown(),
     test_audit_fixes_regressions,
+    lambda _env: test_pacifica_auto_distance(),
     lambda _env: test_ondevice_chassis_health_fft(),
   ]
   for fn in tests:

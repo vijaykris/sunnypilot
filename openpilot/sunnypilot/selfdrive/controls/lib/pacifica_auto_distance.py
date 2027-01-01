@@ -1,0 +1,244 @@
+"""True Dynamic Auto-Follow Distance Controller for 2023 Chrysler Pacifica Hybrid (1-4 dash bars).
+
+Pure Python (no capnp changes). Maps live vehicle speed to the stock Chrysler ACC
+following-distance bar setting (0 = 1 bar .. 3 = 4 bars) with 4 mph hysteresis and
+a 4 s dwell so the cluster never flickers around speed boundaries:
+
+  - < 25 mph:   1 bar  (stop-and-go, blocks cut-ins)
+  - 25-52 mph:  2 bars (city / local roads)
+  - 52-68 mph:  3 bars (highway cruise)
+  - >= 68 mph:  4 bars (fast highway)
+
+Safety & driver-override guarantees:
+  - Toggleable via /data/pacifica_auto_distance_mode ("on" / "off", default "on").
+  - Instant manual override: if the driver presses Distance+ or Distance- on the
+    steering wheel while ACC is engaged, hands control back for the rest of the
+    ACC session (resets cleanly on disengage/re-engage).
+  - Never collides with ICBM, cancel, resume, or gas override (`busy=True`).
+  - Crisp 150 ms pulse with 0.75 s cooldown between steps (max 3 steps per target).
+  - Feedback sanity lock: if live DAS_4 bar feedback fails to move toward the target
+    after 2 consecutive pulses, locks out for the session (zero CAN spam).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+AUTO_DISTANCE_MODE_PATH = Path("/data/pacifica_auto_distance_mode")
+AUTO_DISTANCE_MODE_ON = "on"
+AUTO_DISTANCE_MODE_OFF = "off"
+AUTO_DISTANCE_MODES = (
+  AUTO_DISTANCE_MODE_ON,
+  AUTO_DISTANCE_MODE_OFF,
+)
+
+MS_TO_MPH = 2.2369362920544
+DEFAULT_DT_CTRL = 0.01
+
+# Band boundaries (mph) separating bars 0|1, 1|2, 2|3
+BAND_THRESHOLDS_MPH = (25.0, 52.0, 68.0)
+HYST_HALF_MPH = 2.0  # +/-2 mph (4 mph total deadband per boundary)
+DWELL_S = 4.0
+PULSE_DURATION_S = 0.15
+STEP_COOLDOWN_S = 0.75
+MAX_STEPS_PER_TRANSITION = 3
+MAX_UNCONFIRMED_STEPS = 2
+
+
+def read_auto_distance_mode(path: Path = AUTO_DISTANCE_MODE_PATH) -> str:
+  try:
+    val = path.read_text(encoding="utf-8").strip().lower()
+    if val in AUTO_DISTANCE_MODES:
+      return val
+  except Exception:
+    pass
+  return AUTO_DISTANCE_MODE_ON
+
+
+def write_auto_distance_mode(mode: str, path: Path = AUTO_DISTANCE_MODE_PATH) -> None:
+  if mode not in AUTO_DISTANCE_MODES:
+    return
+  try:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(mode + "\n", encoding="utf-8")
+    tmp.replace(path)
+  except Exception:
+    pass
+
+
+def desired_bar_for_speed(v_mph: float, prev_bar: int | None = None) -> int:
+  """Return target ACC bar index (0..3 -> 1..4 bars) with +/-2 mph hysteresis."""
+  b0, b1, b2 = BAND_THRESHOLDS_MPH
+  if prev_bar is None or prev_bar not in (0, 1, 2, 3):
+    if v_mph < b0:
+      return 0
+    if v_mph < b1:
+      return 1
+    if v_mph < b2:
+      return 2
+    return 3
+
+  bar = prev_bar
+  while bar < 3 and v_mph >= (BAND_THRESHOLDS_MPH[bar] + HYST_HALF_MPH):
+    bar += 1
+  while bar > 0 and v_mph < (BAND_THRESHOLDS_MPH[bar - 1] - HYST_HALF_MPH):
+    bar -= 1
+  return bar
+
+
+@dataclass
+class AutoDistanceOutput:
+  dist_inc: bool = False
+  dist_dec: bool = False
+  target_bars: int | None = None
+  manual_override: bool = False
+
+
+class PacificaAutoDistance:
+  """Closed-loop Chrysler ACC follow-distance button controller (100 Hz)."""
+
+  def __init__(self, dt: float = DEFAULT_DT_CTRL, mode_path: Path = AUTO_DISTANCE_MODE_PATH) -> None:
+    self.dt = float(dt)
+    self._mode_path = Path(mode_path)
+    self._mode_poll_frames = 0
+    self.mode = read_auto_distance_mode(self._mode_path)
+    self.reset()
+
+  def reset(self) -> None:
+    self.manual_override: bool = False
+    self.feedback_locked: bool = False
+    self._band_bar: int | None = None
+    self._cand_bar: int | None = None
+    self._cand_dwell_s: float = 0.0
+    self._active_target_bar: int | None = None
+    self._steps_in_transition: int = 0
+    self._pulse_rem_s: float = 0.0
+    self._pulse_dir: int = 0  # +1 inc, -1 dec
+    self._cooldown_rem_s: float = 0.0
+    self._bars_before_pulse: int | None = None
+    self._awaiting_feedback: bool = False
+    self._unconfirmed_steps: int = 0
+
+  def _check_feedback(self, current_bars: int) -> None:
+    if not self._awaiting_feedback or self._bars_before_pulse is None:
+      return
+    self._awaiting_feedback = False
+    moved_toward = (
+      (self._pulse_dir > 0 and current_bars > self._bars_before_pulse)
+      or (self._pulse_dir < 0 and current_bars < self._bars_before_pulse)
+    )
+    if moved_toward:
+      self._unconfirmed_steps = 0
+    else:
+      self._unconfirmed_steps += 1
+      if self._unconfirmed_steps >= MAX_UNCONFIRMED_STEPS:
+        self.feedback_locked = True
+    self._bars_before_pulse = None
+
+  def update(
+    self,
+    *,
+    acc_enabled: bool,
+    v_ego_ms: float,
+    current_bars: int | None,
+    manual_distance_pressed: bool = False,
+    busy: bool = False,
+  ) -> AutoDistanceOutput:
+    self._mode_poll_frames += 1
+    if self._mode_poll_frames >= max(1, int(round(1.0 / self.dt))):
+      self._mode_poll_frames = 0
+      self.mode = read_auto_distance_mode(self._mode_path)
+
+    if not acc_enabled:
+      self.reset()
+      return AutoDistanceOutput()
+
+    if manual_distance_pressed:
+      self.manual_override = True
+      self._pulse_rem_s = 0.0
+      self._pulse_dir = 0
+      self._awaiting_feedback = False
+      return AutoDistanceOutput(manual_override=True)
+
+    if self.mode != AUTO_DISTANCE_MODE_ON or self.manual_override or self.feedback_locked:
+      return AutoDistanceOutput(manual_override=self.manual_override)
+
+    if current_bars is None or current_bars not in (0, 1, 2, 3):
+      self._pulse_rem_s = 0.0
+      self._pulse_dir = 0
+      return AutoDistanceOutput()
+
+    cur = int(current_bars)
+    v_mph = max(0.0, float(v_ego_ms) * MS_TO_MPH)
+    raw_bar = desired_bar_for_speed(v_mph, self._band_bar)
+
+    if self._band_bar is None:
+      self._band_bar = raw_bar
+      self._cand_bar = raw_bar
+      self._cand_dwell_s = DWELL_S
+    elif raw_bar != self._band_bar:
+      if raw_bar != self._cand_bar:
+        self._cand_bar = raw_bar
+        self._cand_dwell_s = 0.0
+      else:
+        self._cand_dwell_s += self.dt
+        if self._cand_dwell_s >= DWELL_S:
+          self._band_bar = raw_bar
+          self._active_target_bar = raw_bar
+          self._steps_in_transition = 0
+    else:
+      self._cand_bar = raw_bar
+      self._cand_dwell_s = DWELL_S
+
+    target = self._band_bar
+    if self._active_target_bar != target and self._pulse_rem_s <= 0.0 and not self._awaiting_feedback:
+      self._active_target_bar = target
+      self._steps_in_transition = 0
+
+    # Continue an active 150 ms pulse unless interrupted by ICBM / cancel / resume
+    if self._pulse_rem_s > 0.0:
+      if busy:
+        self._pulse_rem_s = 0.0
+        self._pulse_dir = 0
+        self._awaiting_feedback = False
+        self._bars_before_pulse = None
+        return AutoDistanceOutput(target_bars=target)
+      self._pulse_rem_s = max(0.0, self._pulse_rem_s - self.dt)
+      if self._pulse_rem_s <= 0.0:
+        self._cooldown_rem_s = STEP_COOLDOWN_S
+      return AutoDistanceOutput(
+        dist_inc=(self._pulse_dir > 0),
+        dist_dec=(self._pulse_dir < 0),
+        target_bars=target,
+      )
+
+    # Cooldown between pulses; verify live DAS_4 feedback once cooldown finishes
+    if self._cooldown_rem_s > 0.0:
+      self._cooldown_rem_s = max(0.0, self._cooldown_rem_s - self.dt)
+      if self._cooldown_rem_s <= 0.0:
+        self._check_feedback(cur)
+      return AutoDistanceOutput(target_bars=target)
+
+    if self.feedback_locked:
+      return AutoDistanceOutput(target_bars=target)
+
+    if cur == target:
+      self._steps_in_transition = 0
+      return AutoDistanceOutput(target_bars=target)
+
+    if busy or self._steps_in_transition >= MAX_STEPS_PER_TRANSITION:
+      return AutoDistanceOutput(target_bars=target)
+
+    self._pulse_dir = 1 if target > cur else -1
+    self._bars_before_pulse = cur
+    self._awaiting_feedback = True
+    self._steps_in_transition += 1
+    self._pulse_rem_s = max(0.0, PULSE_DURATION_S - self.dt)
+    if self._pulse_rem_s <= 0.0:
+      self._cooldown_rem_s = STEP_COOLDOWN_S
+    return AutoDistanceOutput(
+      dist_inc=(self._pulse_dir > 0),
+      dist_dec=(self._pulse_dir < 0),
+      target_bars=target,
+    )

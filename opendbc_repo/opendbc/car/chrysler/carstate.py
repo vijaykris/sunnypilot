@@ -28,6 +28,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       self.shifter_values = can_define.dv["GEAR"]["PRNDL"]
 
     self.distance_button = 0
+    self.distance_inc_button = 0
+    self.manual_distance_pressed = False
+    self.acc_distance_bars: int | None = None
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -40,7 +43,13 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret_sp = structs.CarStateSP()
 
     prev_distance_button = self.distance_button
+    prev_distance_inc = self.distance_inc_button
     self.distance_button = cp.vl[self.cruise_btns]["ACC_Distance_Dec"]
+    try:
+      self.distance_inc_button = cp.vl[self.cruise_btns]["ACC_Distance_Inc"]
+    except KeyError:
+      self.distance_inc_button = 0
+    self.manual_distance_pressed = bool(self.distance_button or self.distance_inc_button)
 
     # lock info
     ret.doorOpen = any([cp.vl["BCM_1"]["DOOR_OPEN_FL"],
@@ -86,6 +95,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.cruiseState.nonAdaptive = cp_cruise.vl["DAS_4"]["ACC_STATE"] in (1, 2)  # 1 NormalCCOn and 2 NormalCCSet
     ret.cruiseState.standstill = cp_cruise.vl["DAS_3"]["ACC_STANDSTILL"] == 1
     ret.accFaulted = cp_cruise.vl["DAS_3"]["ACC_FAULTED"] != 0
+    try:
+      self.acc_distance_bars = int(cp_cruise.vl["DAS_4"]["ACC_DISTANCE_CONFIG_1"])
+    except KeyError:
+      self.acc_distance_bars = None
 
     if self.CP.carFingerprint in RAM_CARS:
       # Auto High Beam isn't Located in this message on chrysler or jeep currently located in 729 message
@@ -107,7 +120,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     CarStateExt.update_ext(self, ret, ret_sp, can_parsers)
 
     ret.buttonEvents = [
-      *create_button_events(self.distance_button, prev_distance_button, {1: ButtonType.gapAdjustCruise}),
+      *create_button_events(int(bool(self.distance_button or self.distance_inc_button)),
+                            int(bool(prev_distance_button or prev_distance_inc)),
+                            {1: ButtonType.gapAdjustCruise}),
       *create_button_events(self.lkas_button, self.prev_lkas_button, {1: ButtonType.lkas}),
       *self.button_events,
     ]
