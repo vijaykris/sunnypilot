@@ -18,13 +18,13 @@ SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
 class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManagementInterfaceBase):
   def __init__(self, CP, CP_SP):
     super().__init__(CP, CP_SP)
+    self._icbm_last_btn_counter = -1
 
   def update_icbm(self, CS, CC_SP, packer, frame, last_button_frame) -> list[CanData]:
     can_sends = []
     self.CC_SP = CC_SP
     self.ICBM = CC_SP.intelligentCruiseButtonManagement
     self.frame = frame
-    self.last_button_frame = last_button_frame
     ram_cars = self.CP.carFingerprint in RAM_CARS
     das_bus = 2 if self.CP.carFingerprint in RAM_CARS else 0
 
@@ -32,17 +32,19 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
       accel = self.ICBM.sendButton == SendButtonState.increase
       decel = self.ICBM.sendButton == SendButtonState.decrease
 
-      if CS.button_counter != self.last_button_frame:
-        self.last_button_frame = CS.button_counter
+      if CS.button_counter != self._icbm_last_btn_counter:
+        self._icbm_last_btn_counter = CS.button_counter
 
         if ram_cars:
           can_sends.append(chryslercan.create_cruise_buttons(packer, CS.cruise_btns, CS.button_counter, das_bus,
                                                              accel=accel, decel=decel))
         else:
-          self.button_frame += 1
           button_counter_offset = [1, 1, 0, None][self.button_frame % 4]
+          self.button_frame += 1
           if button_counter_offset is not None:
             can_sends.append(chryslercan.create_cruise_buttons(packer, CS.cruise_btns, CS.button_counter + button_counter_offset, das_bus,
                                                                accel=accel, decel=decel))
+    else:
+      self.button_frame = 0
 
     return can_sends

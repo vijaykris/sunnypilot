@@ -38,6 +38,7 @@ from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.con
 from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import (
   HYBRID_HUD_SHM_PATH,
   PacificaAccAssist,
+  read_ev_ramp_mode,
 )
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
@@ -204,7 +205,8 @@ class SelfdriveD:
 
     self.mads = ModularAssistiveDrivingSystem(self)
     self.icbm = IntelligentCruiseButtonManagement(self.CP, self.CP_SP)
-    self.pacifica_acc_assist = PacificaAccAssist()
+    self.pacifica_acc_assist = PacificaAccAssist(poll_disk=False)
+    self._ev_ramp_mode_poll_t: float = 0.0
     self._ev_ramp_popup_target_mph: int | None = None
     self._ev_ramp_power_kw: float = 0.0
 
@@ -845,6 +847,10 @@ class SelfdriveD:
         self.personality = self._personality_param = personality
 
       self.mads.read_params()
+      now_p = time.monotonic()
+      if (now_p - self._ev_ramp_mode_poll_t) >= 1.0:
+        self._ev_ramp_mode_poll_t = now_p
+        self.pacifica_acc_assist.ev_ramp_mode = read_ev_ramp_mode()
       time.sleep(0.1)
 
   def run(self):

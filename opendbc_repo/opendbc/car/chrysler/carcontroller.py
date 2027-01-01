@@ -38,27 +38,33 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       if (PacificaAutoDistance is not None and CP.carFingerprint not in (RAM_CARS | CUSW_CARS))
       else None
     )
-    self._ad_last_btn_counter = -1
+    self._last_tx_btn_counter = -1
     self._ad_btn_frame = 0
+    self._ad_pulse_active = False
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, CC, CC_SP, CS)
     can_sends = []
+    btn_sent_this_frame = False
 
     lkas_active = CC.latActive and self.lkas_control_bit_prev
 
-    # cruise buttons
+    # cruise buttons (cancel/resume always take priority and record TX counter)
     if (self.frame - self.last_button_frame) * DT_CTRL > 0.05:
       das_bus = 2 if self.CP.carFingerprint in RAM_CARS else 0
 
       # ACC cancellation
       if CC.cruiseControl.cancel:
         self.last_button_frame = self.frame
+        self._last_tx_btn_counter = CS.button_counter
+        btn_sent_this_frame = True
         can_sends.append(chryslercan.create_cruise_buttons(self.packer, CS.cruise_btns, CS.button_counter + 1, das_bus, cancel=True))
 
       # ACC resume from standstill
       elif CC.cruiseControl.resume:
         self.last_button_frame = self.frame
+        self._last_tx_btn_counter = CS.button_counter
+        btn_sent_this_frame = True
         can_sends.append(chryslercan.create_cruise_buttons(self.packer, CS.cruise_btns, CS.button_counter + 1, das_bus, resume=True))
 
     # HUD alerts
@@ -106,9 +112,14 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     if self.frame % 10 == 0 and self.CP.carFingerprint not in (RAM_CARS | CUSW_CARS):
       can_sends.append(MadsCarController.create_lkas_heartbit(self.packer, CS.lkas_heartbit, self.mads))
 
-    # Intelligent Cruise Button Management
-    icbm_sends = IntelligentCruiseButtonManagementInterface.update_icbm(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame)
-    can_sends.extend(icbm_sends)
+    # Intelligent Cruise Button Management (never shares a CAN counter tick with cancel/resume/auto-distance)
+    icbm_sends = []
+    if not btn_sent_this_frame and CS.button_counter != self._last_tx_btn_counter:
+      icbm_sends = IntelligentCruiseButtonManagementInterface.update_icbm(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame)
+      if icbm_sends:
+        self._last_tx_btn_counter = CS.button_counter
+        btn_sent_this_frame = True
+        can_sends.extend(icbm_sends)
 
     # Dynamic Auto-Follow Distance (1-4 dash bars, Pacifica only)
     if self._auto_distance is not None:
@@ -121,16 +132,20 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         manual_distance_pressed=bool(getattr(CS, "manual_distance_pressed", False)),
         busy=busy,
       )
-      if (ad.dist_inc or ad.dist_dec) and not busy:
-        if CS.button_counter != self._ad_last_btn_counter:
-          self._ad_last_btn_counter = CS.button_counter
-          self._ad_btn_frame += 1
-          btn_offset = [1, 1, 0, None][self._ad_btn_frame % 4]
-          if btn_offset is not None:
-            can_sends.append(chryslercan.create_cruise_buttons(
-              self.packer, CS.cruise_btns, CS.button_counter + btn_offset, 0,
-              dist_inc=ad.dist_inc, dist_dec=ad.dist_dec,
-            ))
+      want_ad = bool((ad.dist_inc or ad.dist_dec) and not busy)
+      if want_ad and not self._ad_pulse_active:
+        self._ad_btn_frame = 0
+      self._ad_pulse_active = want_ad
+      if want_ad and not btn_sent_this_frame and CS.button_counter != self._last_tx_btn_counter:
+        btn_offset = [1, 1, 0, None][self._ad_btn_frame % 4]
+        self._ad_btn_frame += 1
+        if btn_offset is not None:
+          self._last_tx_btn_counter = CS.button_counter
+          btn_sent_this_frame = True
+          can_sends.append(chryslercan.create_cruise_buttons(
+            self.packer, CS.cruise_btns, CS.button_counter + btn_offset, 0,
+            dist_inc=ad.dist_inc, dist_dec=ad.dist_dec,
+          ))
 
     self.frame += 1
 

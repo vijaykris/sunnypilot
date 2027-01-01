@@ -1567,7 +1567,16 @@ function updateTripUI(tr) {
     events.slice(-5).reverse().forEach(ev => {
       const row = document.createElement('div');
       row.className = 'trip-v6-item';
-      row.innerHTML = `<span><strong>${ev.cause || 'V6 Start'}</strong></span><span>${ev.v_ego_mph != null ? Math.round(ev.v_ego_mph) : '--'} mph &middot; ${ev.hv_kw != null ? Math.round(ev.hv_kw) : '--'} kW</span>`;
+      const left = document.createElement('span');
+      const strong = document.createElement('strong');
+      strong.textContent = String(ev.cause || 'V6 Start');
+      left.appendChild(strong);
+      const right = document.createElement('span');
+      const mphTxt = ev.v_ego_mph != null ? Math.round(ev.v_ego_mph) : '--';
+      const kwTxt = ev.hv_kw != null ? Math.round(ev.hv_kw) : '--';
+      right.textContent = `${mphTxt} mph \u00b7 ${kwTxt} kW`;
+      row.appendChild(left);
+      row.appendChild(right);
       box.appendChild(row);
     });
   }
@@ -2796,7 +2805,12 @@ async function refreshSigns() {
   rows.slice(-20).reverse().forEach(s => {
     const div = document.createElement('div');
     div.className = 'sign-item';
-    div.innerHTML = `<span><strong>${s.speed_mph} mph</strong> &middot; ${s.road_name || (s.lat.toFixed(4)+', '+s.lon.toFixed(4))}</span>`;
+    const info = document.createElement('span');
+    const spd = document.createElement('strong');
+    spd.textContent = `${s.speed_mph} mph`;
+    info.appendChild(spd);
+    info.appendChild(document.createTextNode(` \u00b7 ${s.road_name || (s.lat.toFixed(4) + ', ' + s.lon.toFixed(4))}`));
+    div.appendChild(info);
     const del = document.createElement('button');
     del.className = 'btn';
     del.style.padding = '3px 9px';
@@ -3452,6 +3466,10 @@ class SoftwareUpdateManager:
         self._set_status(state="error", error="fetch failed", message="Download failed")
         return self.status()
 
+      if not self.is_parked():
+        self._set_status(state="idle", error="Shift to PARK first", message="Aborted merge - shifted out of Park")
+        return self.status()
+
       merge = self._run_cmd(
         ["git", "-C", str(self.repo_dir), "merge", "--ff-only", "FETCH_HEAD"],
         timeout=20,
@@ -3471,31 +3489,35 @@ class SoftwareUpdateManager:
         ["git", "-C", str(self.repo_dir), "diff", "--name-only", f"{old_sha}..HEAD"],
         timeout=15,
       )
-      if diff.returncode == 0:
-        _COMPILED_EXTS = (".cc", ".cpp", ".c", ".h", ".hpp", ".capnp")
-        _BUILD_NAMES = ("SConscript", "SConstruct")
-        changed_py = []
-        for line in (diff.stdout or "").splitlines():
-          rel = line.strip()
-          if not rel:
-            continue
-          if rel.endswith(_COMPILED_EXTS) or Path(rel).name in _BUILD_NAMES:
-            self._rollback(old_sha)
-            merged = False
-            self._set_status(state="error", error="compiled file changed", message="Non-Python change - rolled back")
-            return self.status()
-          if rel.endswith(".py"):
-            fp = self.repo_dir / rel
-            if fp.is_file():
-              changed_py.append(str(fp))
-        if changed_py:
-          py_bin = self.python_bin if Path(self.python_bin).is_file() else sys.executable
-          chk = self._run_cmd([py_bin, "-m", "py_compile", *changed_py], timeout=30)
-          if chk.returncode != 0:
-            self._rollback(old_sha)
-            merged = False
-            self._set_status(state="error", error="compile check failed", message="Compile check failed - rolled back")
-            return self.status()
+      if diff.returncode != 0:
+        self._rollback(old_sha)
+        merged = False
+        self._set_status(state="error", error="diff check failed", message="Diff check failed - rolled back")
+        return self.status()
+      _COMPILED_EXTS = (".cc", ".cpp", ".c", ".h", ".hpp", ".capnp")
+      _BUILD_NAMES = ("SConscript", "SConstruct")
+      changed_py = []
+      for line in (diff.stdout or "").splitlines():
+        rel = line.strip()
+        if not rel:
+          continue
+        if rel.endswith(_COMPILED_EXTS) or Path(rel).name in _BUILD_NAMES:
+          self._rollback(old_sha)
+          merged = False
+          self._set_status(state="error", error="compiled file changed", message="Non-Python change - rolled back")
+          return self.status()
+        if rel.endswith(".py"):
+          fp = self.repo_dir / rel
+          if fp.is_file():
+            changed_py.append(str(fp))
+      if changed_py:
+        py_bin = self.python_bin if Path(self.python_bin).is_file() else sys.executable
+        chk = self._run_cmd([py_bin, "-m", "py_compile", *changed_py], timeout=30)
+        if chk.returncode != 0:
+          self._rollback(old_sha)
+          merged = False
+          self._set_status(state="error", error="compile check failed", message="Compile check failed - rolled back")
+          return self.status()
 
       try:
         (self.repo_dir / ".overlay_init").unlink(missing_ok=True)
@@ -3615,6 +3637,7 @@ class RoadTripBridge:
     self._last_nav_id = self._load_last_nav_id()
     self._last_landmark: dict[str, Any] | None = None
     self._last_error = ""
+    self._config_mtime_ns: int = -1
     self._load_config()
 
   def _load_last_nav_id(self) -> str:
@@ -3634,26 +3657,33 @@ class RoadTripBridge:
       pass
 
   def _load_config(self) -> None:
-    if not self.config_path.is_file():
-      return
     try:
+      if not self.config_path.is_file():
+        return
+      mtime_ns = self.config_path.stat().st_mtime_ns
+      if mtime_ns == self._config_mtime_ns:
+        return
       data = json.loads(self.config_path.read_text(encoding="utf-8"))
       if not isinstance(data, dict):
         return
-      self._hub_url = str(data.get("hub_url") or "").strip().rstrip("/")
-      self._token = str(data.get("token") or "").strip()
-      self._proxy = str(data.get("proxy") or "").strip()
-      mode = str(data.get("mode") or "roadtrip").strip().lower()
-      if mode in ROADTRIP_MODES:
-        self._mode = mode
+      with self._lock:
+        self._hub_url = str(data.get("hub_url") or "").strip().rstrip("/")
+        self._token = str(data.get("token") or "").strip()
+        self._proxy = str(data.get("proxy") or "").strip()
+        mode = str(data.get("mode") or "roadtrip").strip().lower()
+        if mode in ROADTRIP_MODES:
+          self._mode = mode
+        self._config_mtime_ns = mtime_ns
     except Exception:
       pass
 
   def is_configured(self) -> bool:
+    self._load_config()
     with self._lock:
       return bool(self._hub_url and self._token)
 
   def status(self) -> dict[str, Any]:
+    self._load_config()
     with self._lock:
       return {
         "configured": bool(self._hub_url and self._token),
@@ -4512,7 +4542,13 @@ def make_handler(state: CompanionState):
           state.invalidate_cache("auto_distance")
         if "sla_mode" in body or "sla_offset_mph" in body:
           m_arg = str(body["sla_mode"]) if "sla_mode" in body else None
-          o_arg = int(body["sla_offset_mph"]) if "sla_offset_mph" in body else None
+          o_arg = None
+          if "sla_offset_mph" in body:
+            try:
+              o_arg = int(body["sla_offset_mph"])
+            except (TypeError, ValueError):
+              self._send_json({"error": "invalid sla_offset_mph"}, 400)
+              return
           u_arg = str(body["sla_offset_unit"]) if "sla_offset_unit" in body else None
           write_sla_settings(mode=m_arg, offset_mph=o_arg, offset_unit=u_arg)
           state._sla_cache_val = read_sla_settings_full()

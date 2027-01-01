@@ -161,9 +161,10 @@ class AccAssistOutput:
 
 
 class PacificaAccAssist:
-  def __init__(self, dt: float = DT_CTRL, mode_path: Path = EV_RAMP_MODE_PATH) -> None:
+  def __init__(self, dt: float = DT_CTRL, mode_path: Path = EV_RAMP_MODE_PATH, poll_disk: bool = True) -> None:
     self.dt = dt
     self._mode_path = mode_path
+    self._poll_disk = bool(poll_disk)
     self._mode_poll_frames = 0
     self.ev_ramp_mode: str = read_ev_ramp_mode(self._mode_path)
     # Feature 1 state
@@ -259,11 +260,15 @@ class PacificaAccAssist:
     lead_vrel: float = 0.0,
     lead_yrel: float = 0.0,
     lead_prob: float = 0.0,
+    ev_ramp_mode: str | None = None,
   ) -> AccAssistOutput:
-    self._mode_poll_frames += 1
-    if self._mode_poll_frames >= int(1.0 / self.dt):
-      self._mode_poll_frames = 0
-      self.ev_ramp_mode = read_ev_ramp_mode(self._mode_path)
+    if ev_ramp_mode is not None:
+      self.ev_ramp_mode = ev_ramp_mode
+    elif self._poll_disk:
+      self._mode_poll_frames += 1
+      if self._mode_poll_frames >= int(1.0 / self.dt):
+        self._mode_poll_frames = 0
+        self.ev_ramp_mode = read_ev_ramp_mode(self._mode_path)
 
     self._red_light_cooldown_s = max(0.0, self._red_light_cooldown_s - self.dt)
     self._blinker_cooldown_s = max(0.0, self._blinker_cooldown_s - self.dt)

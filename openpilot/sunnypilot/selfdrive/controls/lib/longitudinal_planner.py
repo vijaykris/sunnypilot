@@ -105,6 +105,7 @@ class LongitudinalPlannerSP:
             lon=lon,
             heading_deg=float(getattr(gps_data, "bearingDeg", 0.0)),
             v_ego_ms=float(v_ego),
+            v_cruise_ms=float(v_cruise),
             left_blinker=bool(CS.leftBlinker),
             right_blinker=bool(CS.rightBlinker),
           )

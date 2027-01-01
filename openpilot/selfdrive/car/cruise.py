@@ -1,4 +1,5 @@
 import math
+import time
 import numpy as np
 
 from opendbc.car.structs import car
@@ -37,6 +38,7 @@ class VCruiseHelper(VCruiseHelperSP):
     self.v_cruise_kph_last = 0
     self._non_pcm_enabled_prev = False
     self._last_engage_button = None
+    self._last_engage_button_t = 0.0
     self._last_non_pcm_v_cruise_kph = None
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
@@ -62,6 +64,7 @@ class VCruiseHelper(VCruiseHelperSP):
           ButtonType.resumeCruise, ButtonType.setCruise, ButtonType.decelCruise, ButtonType.accelCruise
         ):
           self._last_engage_button = b.type.raw
+          self._last_engage_button_t = time.monotonic()
 
     if CS.cruiseState.available:
       if not self.CP.pcmCruise or (not self.CP_SP.pcmCruiseSpeed and _enabled):
@@ -72,6 +75,8 @@ class VCruiseHelper(VCruiseHelperSP):
           and _enabled
           and not self._non_pcm_enabled_prev
         ):
+          if self._last_engage_button is not None and (time.monotonic() - self._last_engage_button_t) > 1.5:
+            self._last_engage_button = None
           step_5_engage = (
             not is_metric
             and self.custom_acc_enabled

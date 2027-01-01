@@ -1327,7 +1327,7 @@ def test_pacifica_acc_assist(env):
   icbm_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/controller.py").read_text()
   drv_src = (REPO_ROOT / "openpilot/selfdrive/ui/mici/layouts/settings/driving.py").read_text()
   sw_src = (REPO_ROOT / "openpilot/selfdrive/ui/mici/layouts/settings/software.py").read_text()
-  assert "self.pacifica_acc_assist = PacificaAccAssist()" in sd_src
+  assert "self.pacifica_acc_assist = PacificaAccAssist(" in sd_src
   assert "speed_cap_mph=speed_cap_mph" in sd_src
   assert "pacificaEvRamp/permanent" not in sd_src
   assert "Priority as AlertPriority" in sd_src
@@ -2284,10 +2284,12 @@ def test_software_updater():
       if orig_params_mod is not None:
         sys.modules["openpilot.common.params"] = orig_params_mod
 
-    # 5. Shift out of PARK mid-fetch -> completes merge, sets pending_reboot, NO reboot
+    # 5a. Shift out of PARK mid-fetch -> aborts BEFORE git merge --ff-only (never mutates /data/openpilot while driving!)
     parked_flag = [True]
     reboots_5 = []
-    def run_shift_drive(cmd, timeout=15):
+    cmds_5a = []
+    def run_shift_drive_fetch(cmd, timeout=15):
+      cmds_5a.append(list(cmd))
       if "rev-parse" in cmd: return mk_res(0, OLD_SHA + "\n")
       if "ls-remote" in cmd: return mk_res(0, f"{NEW_SHA}\trefs/heads/pacifica-mici\n")
       if "fetch" in cmd:
@@ -2296,10 +2298,27 @@ def test_software_updater():
       if "diff" in cmd: return mk_res(0, "a.py\n")
       return mk_res(0, "")
     u5 = comp.SoftwareUpdateManager(
-      repo_dir=repo, is_parked_fn=lambda: parked_flag[0], run_cmd=run_shift_drive, reboot_fn=lambda: reboots_5.append(1),
+      repo_dir=repo, is_parked_fn=lambda: parked_flag[0], run_cmd=run_shift_drive_fetch, reboot_fn=lambda: reboots_5.append(1),
     )
     st5 = u5.check_and_update(manual=True)
-    assert st5["state"] == "pending_reboot" and st5["commit"] == NEW_SHA[:7] and not reboots_5
+    assert st5["state"] == "idle" and "PARK" in st5["error"] and not reboots_5
+    assert not any("merge" in c for c in cmds_5a), "Must not merge after shifting out of Park"
+
+    # 5b. Shift out of PARK after merge (during diff) -> sets pending_reboot, NO reboot
+    parked_flag_b = [True]
+    reboots_5b = []
+    def run_shift_drive_post_merge(cmd, timeout=15):
+      if "rev-parse" in cmd: return mk_res(0, OLD_SHA + "\n")
+      if "ls-remote" in cmd: return mk_res(0, f"{NEW_SHA}\trefs/heads/pacifica-mici\n")
+      if "diff" in cmd:
+        parked_flag_b[0] = False
+        return mk_res(0, "a.py\n")
+      return mk_res(0, "")
+    u5b = comp.SoftwareUpdateManager(
+      repo_dir=repo, is_parked_fn=lambda: parked_flag_b[0], run_cmd=run_shift_drive_post_merge, reboot_fn=lambda: reboots_5b.append(1),
+    )
+    st5b = u5b.check_and_update(manual=True)
+    assert st5b["state"] == "pending_reboot" and st5b["commit"] == NEW_SHA[:7] and not reboots_5b
 
     # 6. HTTP guard tests: 409 when not parked, 403 on cross-site Origin, 415 on non-JSON
     stop_ev = threading.Event()
@@ -2889,10 +2908,14 @@ def test_tomtom_route_speed_limits():
   p_after = _xy_to_ll(140.0, 455.0)  # straight east past apex -> clean restore
   v_55 = 55.0 * MPH_TO_MS
   assert m_map.lookup_upcoming_curve(p_far[0], p_far[1], 0.0, v_55) is None
-  c_mtn = m_map.lookup_upcoming_curve(p_180[0], p_180[1], 0.0, v_55)
+  c_mtn = m_map.lookup_upcoming_curve(p_180[0], p_180[1], 0.0, v_55, v_cruise_ms=v_55)
   assert c_mtn is not None, "expected mountain curve slowdown"
   assert 20.0 <= c_mtn[0] * MS_TO_MPH <= 27.0, f"unexpected curve mph: {c_mtn[0] * MS_TO_MPH}"
-  assert m_map.lookup_upcoming_curve(p_after[0], p_after[1], 90.0, v_55) is None
+  # Mid-curve hysteresis: once slowed right down to target v_curve inside the curve, cap stays latched (zero yo-yo!)
+  p_in_curve = _xy_to_ll(10.0, 415.0)
+  c_mid = m_map.lookup_upcoming_curve(p_in_curve[0], p_in_curve[1], 30.0, c_mtn[0], v_cruise_ms=v_55)
+  assert c_mid is not None and abs(c_mid[0] - c_mtn[0]) < 1.0
+  assert m_map.lookup_upcoming_curve(p_after[0], p_after[1], 90.0, v_55, v_cruise_ms=v_55) is None
 
   # 7b. Highway exit ramp (MOTORWAY_EXIT_RIGHT at point 20) -> 2-tier confirmation required
   exit_json = {
@@ -3132,6 +3155,31 @@ def test_audit_fixes_regressions(env):
     assert o_done.state == "idle"
     assert "sync_sla_active" in lp_src and "physical_cluster_mph" in lp_src
 
+    # 2c. +/-1 mph rounding (+10% on 55 mph -> target 60, VCruiseHelper rounds 97.4 kph -> 61) settles cleanly!
+    cd_rnd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd_rnd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
+    now[0] += 0.6
+    assert cd_rnd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=70, raw_limit_mph=55.0, target_mph=60).state == "counting"
+    now[0] += 3.1
+    assert cd_rnd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=70, raw_limit_mph=55.0, target_mph=60).state == "applying"
+    now[0] += 0.1
+    o_r1 = cd_rnd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=61, physical_cluster_mph=61, raw_limit_mph=55.0, target_mph=60)
+    assert o_r1.state == "applying" and o_r1.sync_sla_active is False
+    now[0] += 0.6
+    o_r2 = cd_rnd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=61, physical_cluster_mph=61, raw_limit_mph=55.0, target_mph=60)
+    assert o_r2.state == "idle" and cd_rnd.suppressed_target_mph is None
+
+    # 2d. Lower speed limit arriving mid-apply immediately aborts stale upward dial without suppressing new limit
+    cd_drop = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd_drop.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, physical_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
+    now[0] += 0.6
+    assert cd_drop.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, physical_cluster_mph=55, raw_limit_mph=65.0, target_mph=70).state == "counting"
+    now[0] += 3.1
+    assert cd_drop.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, physical_cluster_mph=55, raw_limit_mph=65.0, target_mph=70).state == "applying"
+    now[0] += 0.5
+    o_abort = cd_drop.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=62, raw_limit_mph=55.0, target_mph=60)
+    assert o_abort.state == "idle" and cd_drop.suppressed_target_mph is None
+
     # True stall during applying exits cleanly & suppresses same target without double countdown or quiet-mode strike
     cd3 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
     cd3.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
@@ -3326,10 +3374,17 @@ def test_pacifica_auto_distance():
     out = step_n(155, acc_enabled=True, v_ego_ms=70.0 * MPH_TO_MS, current_bars=2)
     assert out.dist_inc is True and out.target_bars == 3
 
-    # 4. Busy deferral: never fires while ICBM / cancel / resume active (even past settle delay)
+    # 4. Busy deferral: never fires while ICBM / cancel / resume active; busy mid-pulse refunds step budget!
     ctrl.reset()
     out = step_n(250, acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, busy=True)
     assert out.dist_inc is False and out.dist_dec is False
+    # Interrupt 4 consecutive pulses mid-flight -> step budget must NOT exhaust
+    for _ in range(4):
+      o_start = ctrl.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, busy=False)
+      assert o_start.dist_inc is True
+      o_int = ctrl.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, busy=True)
+      assert o_int.dist_inc is False
+    assert ctrl.update(acc_enabled=True, v_ego_ms=45.0 * MPH_TO_MS, current_bars=0, busy=False).dist_inc is True
 
     # 5. Tap-to-Pause (< 0.5 s) and Hold-to-Resume (>= 0.5 s), plus ACC disengage reset
     ctrl.reset()
@@ -3379,10 +3434,20 @@ def test_pacifica_auto_distance():
   assert "ACC_DISTANCE_CONFIG_2" in cs_src and "manual_distance_pressed" in cs_src
   cc_src = (REPO_ROOT / "opendbc_repo/opendbc/car/chrysler/carcontroller.py").read_text(encoding="utf-8")
   assert "PacificaAutoDistance" in cc_src and "dist_inc=ad.dist_inc" in cc_src and "[1, 1, 0, None]" in cc_src
-  # Fix #1: ICBM full-cycle busy check and never touching self.last_button_frame inside Auto-Distance block
+  # Fix #1: ICBM full-cycle busy check, shared TX counter guard, pulse-start reset, and never touching self.last_button_frame
   ad_block = cc_src.split("# Dynamic Auto-Follow Distance", 1)[1]
   assert "sendButton != SendButtonState.none" in ad_block and "icbm_active" in ad_block
   assert "self.last_button_frame =" not in ad_block
+  assert "_last_tx_btn_counter" in cc_src and "_ad_pulse_active" in cc_src
+  icbm_src = (REPO_ROOT / "opendbc_repo/opendbc/sunnypilot/car/chrysler/icbm.py").read_text(encoding="utf-8")
+  assert "_icbm_last_btn_counter" in icbm_src and "self.last_button_frame = last_button_frame" not in icbm_src
+  # Zero synchronous /data reads on 100 Hz loops
+  sd_src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text(encoding="utf-8")
+  assert "PacificaAccAssist(poll_disk=False)" in sd_src and "read_ev_ramp_mode()" in sd_src
+  ad_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_auto_distance.py").read_text(encoding="utf-8")
+  assert "read_auto_distance_mode" not in ad_src.split("def update(", 1)[1]
+  cruise_src = (REPO_ROOT / "openpilot/selfdrive/car/cruise.py").read_text(encoding="utf-8")
+  assert "_last_engage_button_t" in cruise_src
 
   # 8b. Companion Auto Gap toggle tile & API endpoint check
   comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")

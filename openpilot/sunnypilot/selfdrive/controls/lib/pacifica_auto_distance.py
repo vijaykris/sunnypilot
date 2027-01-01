@@ -22,6 +22,8 @@ Safety & driver-override guarantees:
 
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -100,12 +102,22 @@ class AutoDistanceOutput:
 class PacificaAutoDistance:
   """Closed-loop Chrysler ACC follow-distance button controller (100 Hz)."""
 
-  def __init__(self, dt: float = DEFAULT_DT_CTRL, mode_path: Path = AUTO_DISTANCE_MODE_PATH) -> None:
+  def __init__(self, dt: float = DEFAULT_DT_CTRL, mode_path: Path = AUTO_DISTANCE_MODE_PATH, bg_poll: bool = True) -> None:
     self.dt = float(dt)
     self._mode_path = Path(mode_path)
-    self._mode_poll_frames = 0
     self.mode = read_auto_distance_mode(self._mode_path)
     self.reset()
+    if bg_poll:
+      t = threading.Thread(target=self._poll_mode_loop, name="pacifica_auto_distance_mode", daemon=True)
+      t.start()
+
+  def _poll_mode_loop(self) -> None:
+    while True:
+      time.sleep(1.0)
+      self.mode = read_auto_distance_mode(self._mode_path)
+
+  def refresh_mode(self) -> None:
+    self.mode = read_auto_distance_mode(self._mode_path)
 
   def reset(self) -> None:
     self.manual_override: bool = False
@@ -151,11 +163,6 @@ class PacificaAutoDistance:
     manual_distance_pressed: bool = False,
     busy: bool = False,
   ) -> AutoDistanceOutput:
-    self._mode_poll_frames += 1
-    if self._mode_poll_frames >= max(1, int(round(1.0 / self.dt))):
-      self._mode_poll_frames = 0
-      self.mode = read_auto_distance_mode(self._mode_path)
-
     if not acc_enabled:
       self.reset()
       return AutoDistanceOutput()
@@ -225,6 +232,7 @@ class PacificaAutoDistance:
         self._pulse_dir = 0
         self._awaiting_feedback = False
         self._bars_before_pulse = None
+        self._steps_in_transition = max(0, self._steps_in_transition - 1)
         return AutoDistanceOutput(target_bars=target)
       self._pulse_rem_s = max(0.0, self._pulse_rem_s - self.dt)
       if self._pulse_rem_s <= 0.0:

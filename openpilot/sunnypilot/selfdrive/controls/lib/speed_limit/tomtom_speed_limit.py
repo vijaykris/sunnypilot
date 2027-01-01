@@ -23,6 +23,7 @@ Exit, Ramp, Overpass, Cross-Street & Express-Lane Safety Locks:
 
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import os
@@ -189,11 +190,19 @@ def _signed_heading_diff_deg(from_hdg: float, to_hdg: float) -> float:
 def _interpolate_seg_point(
   segments: list[tuple[float, float, float, float, float, float | None, float, float]],
   target_m: float,
+  seg_starts: list[float] | None = None,
 ) -> tuple[float, float]:
   if target_m <= segments[0][6]:
     return (segments[0][0], segments[0][1])
   if target_m >= segments[-1][7]:
     return (segments[-1][2], segments[-1][3])
+  if seg_starts is not None:
+    idx = bisect.bisect_right(seg_starts, target_m) - 1
+    if 0 <= idx < len(segments):
+      seg = segments[idx]
+      span = seg[7] - seg[6]
+      t = max(0.0, min(1.0, (target_m - seg[6]) / span)) if span > 1e-6 else 0.0
+      return (seg[0] + t * (seg[2] - seg[0]), seg[1] + t * (seg[3] - seg[1]))
   for seg in segments:
     if seg[6] <= target_m <= seg[7]:
       span = seg[7] - seg[6]
@@ -205,16 +214,17 @@ def _interpolate_seg_point(
 def _compute_route_curve_speeds(
   segments: list[tuple[float, float, float, float, float, float | None, float, float]],
 ) -> list[float | None]:
-  """Precompute 3-point median-smoothed Menger-curvature safe speeds per segment."""
+  """Precompute 3-point median-smoothed Menger-curvature safe speeds per segment (O(N log N))."""
   n = len(segments)
   if n < 3:
     return [None] * n
+  seg_starts = [s[6] for s in segments]
   raw_k: list[float] = [0.0] * n
   for i in range(n):
     cm_mid = 0.5 * (segments[i][6] + segments[i][7])
-    p0 = _interpolate_seg_point(segments, cm_mid - CURVE_CHORD_HALF_M)
+    p0 = _interpolate_seg_point(segments, cm_mid - CURVE_CHORD_HALF_M, seg_starts)
     p1 = (0.5 * (segments[i][0] + segments[i][2]), 0.5 * (segments[i][1] + segments[i][3]))
-    p2 = _interpolate_seg_point(segments, cm_mid + CURVE_CHORD_HALF_M)
+    p2 = _interpolate_seg_point(segments, cm_mid + CURVE_CHORD_HALF_M, seg_starts)
     cos_lat = math.cos(math.radians(p1[0]))
     kx = 111320.0 * cos_lat
     ky = 110540.0
@@ -259,6 +269,8 @@ class TomTomRouteSpeedMap:
     self._last_idx = -1
     self._last_t = 0.0
     self._last_mph: float | None = None
+    self._active_curve_v: float | None = None
+    self._active_curve_end_m: float = -1.0
 
   def _scan_range(
     self,
@@ -413,29 +425,41 @@ class TomTomRouteSpeedMap:
     heading_deg: float,
     v_ego_ms: float,
     *,
+    v_cruise_ms: float = 0.0,
     left_blinker: bool = False,
     right_blinker: bool = False,
   ) -> tuple[float, float] | None:
     """Return (target_v_ms, distance_m) for a confirmed upcoming curve inside its glide window."""
-    if v_ego_ms < CURVE_MIN_SPEED_MS:
+    v_ref_ms = max(float(v_ego_ms), float(v_cruise_ms)) if (0.0 < v_cruise_ms < 60.0) else float(v_ego_ms)
+    if v_ref_ms < CURVE_MIN_SPEED_MS:
+      self._active_curve_v = None
+      self._active_curve_end_m = -1.0
       return None
     _mph, idx, t, _any_d = self._locate(lat, lon, heading_deg, require_mph=False)
     if idx < 0:
+      self._active_curve_v = None
+      self._active_curve_end_m = -1.0
       return None
     segs = self.segments
     car_m = segs[idx][6] + t * (segs[idx][7] - segs[idx][6])
+    curve_latched = self._active_curve_v is not None and car_m <= self._active_curve_end_m
     best_v: float | None = None
     best_d = 0.0
+    best_end_m = -1.0
     n = len(segs)
     for j in range(idx, n):
       seg_start = segs[j][6]
+      seg_end = segs[j][7]
       dist_m = max(0.0, seg_start - car_m)
       if dist_m > CURVE_MAX_LOOKAHEAD_M:
         break
       v_curve = self.curve_speeds[j]
-      if v_curve is None or v_curve > (v_ego_ms - CURVE_MIN_DROP_MS):
+      if v_curve is None:
         continue
-      seg_mid_m = 0.5 * (segs[j][6] + segs[j][7])
+      min_drop = 0.0 if curve_latched else CURVE_MIN_DROP_MS
+      if v_curve > (v_ref_ms - min_drop):
+        continue
+      seg_mid_m = 0.5 * (seg_start + seg_end)
       # 2-tier confirmation: highway exit ramps never slow the main lane unless confirmed
       blocked_by_exit = False
       for zone in self.exit_zones:
@@ -445,17 +469,25 @@ class TomTomRouteSpeedMap:
             break
       if blocked_by_exit:
         continue
-      glide_t = (v_curve - v_ego_ms) / CURVE_DECEL_ACC
+      glide_v = max(float(v_ego_ms), v_curve)
+      glide_t = max(0.0, (v_curve - glide_v) / CURVE_DECEL_ACC)
       glide_d = min(
         CURVE_MAX_LOOKAHEAD_M,
-        v_ego_ms * glide_t + 0.5 * CURVE_DECEL_ACC * glide_t ** 2 + v_curve * CURVE_LEAD_TIME_S,
+        glide_v * glide_t + 0.5 * CURVE_DECEL_ACC * glide_t ** 2 + v_curve * CURVE_LEAD_TIME_S,
       )
       if dist_m <= glide_d:
         if best_v is None or v_curve < best_v:
           best_v = v_curve
           best_d = dist_m
+          best_end_m = max(best_end_m, seg_end)
+        elif v_curve <= best_v + 1.0:
+          best_end_m = max(best_end_m, seg_end)
     if best_v is None:
+      self._active_curve_v = None
+      self._active_curve_end_m = -1.0
       return None
+    self._active_curve_v = best_v
+    self._active_curve_end_m = max(self._active_curve_end_m if curve_latched else -1.0, best_end_m)
     return (round(best_v, 3), round(best_d, 1))
 
 
@@ -900,10 +932,13 @@ class TomTomSpeedLimitClient:
       via_changed = (self._route_dest is not None) and (raw_via != self._dest_raw_via)
       if dest_changed or via_changed:
         had_dest = self._route_dest is not None
-        if had_dest:
+        if dest_changed and had_dest:
           self._route_map = None
           self._off_route_since_mono = 0.0
         if now >= self._route_backoff_until_mono and ((not had_dest) or (now - self._last_route_req_mono) >= ROUTE_REPLAN_COOLDOWN_S):
+          if had_dest:
+            self._route_map = None
+            self._off_route_since_mono = 0.0
           remaining_via = tuple(w for w in raw_via if w not in self._passed_via)
           self._last_route_req_mono = now
           self._route_dest = dest_pt
@@ -940,11 +975,13 @@ class TomTomSpeedLimitClient:
     lon: float,
     heading_deg: float,
     v_ego_ms: float,
+    v_cruise_ms: float = 0.0,
     left_blinker: bool = False,
     right_blinker: bool = False,
   ) -> tuple[float, float] | None:
     """Non-blocking RAM read for a confirmed upcoming curve speed target (m/s, dist_m)."""
-    if not self.api_key or v_ego_ms < CURVE_MIN_SPEED_MS:
+    v_ref_ms = max(float(v_ego_ms), float(v_cruise_ms)) if (0.0 < v_cruise_ms < 60.0) else float(v_ego_ms)
+    if not self.api_key or v_ref_ms < CURVE_MIN_SPEED_MS:
       return None
     with self._lock:
       route_map = self._route_map
@@ -952,6 +989,7 @@ class TomTomSpeedLimitClient:
       return None
     return route_map.lookup_upcoming_curve(
       lat, lon, heading_deg, v_ego_ms,
+      v_cruise_ms=v_cruise_ms,
       left_blinker=left_blinker,
       right_blinker=right_blinker,
     )
