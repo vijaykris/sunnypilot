@@ -1314,6 +1314,9 @@ try {
 } catch (e) {}
 let navEngine = null;
 let lastNavDestKey = '';
+let navFetchingKey = '';
+let navFailKey = '';
+let navFailAt = 0;
 let navState = null;
 let arCamMode = lsGet('pacifica_ar_cam_mode_v2', 'road');
 let cam = (arCamMode === 'wideRoad') ? 'wideRoad' : 'road';
@@ -1454,6 +1457,8 @@ async function submitNav(inputId) {
     const dest = await r.json();
     if (!r.ok) { toast(dest.error || 'Nav failed'); return; }
     lastNavDestKey = '';
+    navFailKey = '';
+    navFailAt = 0;
     await syncNavDestination(dest);
     toggleNavDrawer(false);
     toast(`Routing: ${dest.name}`);
@@ -1467,6 +1472,9 @@ async function endNav() {
   if (navEngine) navEngine.clear();
   navState = null;
   lastNavDestKey = '';
+  navFetchingKey = '';
+  navFailKey = '';
+  navFailAt = 0;
   rvDemoNav = false;
   renderNavUI(null);
   toast('Navigation ended');
@@ -1478,31 +1486,42 @@ async function syncNavDestination(dest) {
       if (navEngine) navEngine.clear();
       navState = null;
       lastNavDestKey = '';
+      navFetchingKey = '';
+      navFailKey = '';
+      navFailAt = 0;
       renderNavUI(null);
     }
     return;
   }
   const key = `${dest.lat || ''},${dest.lon || ''},${dest.query || ''},${dest.name || ''}`;
-  if (key === lastNavDestKey) return;
-  lastNavDestKey = key;
+  if (key === lastNavDestKey || key === navFetchingKey) return;
+  if (key === navFailKey && (Date.now() - navFailAt) < 15000) return;
   const ne = await ensureNavEngine();
   if (!ne) return;
+  if (!live.gps_ok) {
+    renderNavUI({ active: true, dest_name: dest.name || 'Destination', maneuver_arrow: '↑', next_dist_txt: 'GPS?', next_street: dest.name || 'Destination', rem_min: '--', rem_miles: '--', est_arrival_soc: null });
+    return;
+  }
+  navFetchingKey = key;
   try {
     let toLat = dest.lat, toLon = dest.lon, name = dest.name || 'Destination';
     if (toLat == null || toLon == null) {
       const geo = await ne.geocode(dest.query || name);
       toLat = geo.lat; toLon = geo.lon; name = geo.name || name;
     }
-    if (live.gps_ok) {
-      await ne.fetchRoute(live.lat, live.lon, toLat, toLon, name);
-      navState = ne.updatePosition(live.lat, live.lon, live.ev_soc_pct);
-      renderNavUI(navState);
-    } else {
-      renderNavUI({ active: true, dest_name: name, maneuver_arrow: '↑', next_dist_txt: 'GPS?', next_street: name, rem_min: '--', rem_miles: '--', est_arrival_soc: null });
-    }
+    await ne.fetchRoute(live.lat, live.lon, toLat, toLon, name);
+    lastNavDestKey = key;
+    navFailKey = '';
+    navFailAt = 0;
+    navState = ne.updatePosition(live.lat, live.lon, live.ev_soc_pct);
+    renderNavUI(navState);
   } catch (e) {
+    navFailKey = key;
+    navFailAt = Date.now();
     const ns = document.getElementById('navStatus');
     if (ns) ns.textContent = 'Route error: ' + e.message;
+  } finally {
+    if (navFetchingKey === key) navFetchingKey = '';
   }
 }
 
@@ -2900,8 +2919,9 @@ async function startStream() {
   btn.textContent = 'Starting...';
   if (arBtn) arBtn.textContent = 'Starting...';
   syncArStartOverlay();
+  const conn = new RTCPeerConnection({iceServers:[]});
+  const isStale = () => (pc !== conn || document.hidden || streamUserStopped);
   try {
-    const conn = new RTCPeerConnection({iceServers:[]});
     pc = conn;
     conn.addTransceiver('video', {direction:'recvonly'});
     conn.onconnectionstatechange = () => {
@@ -2923,6 +2943,7 @@ async function startStream() {
       }
     };
     conn.ontrack = ev => {
+      if (pc !== conn) return;
       const stream = ev.streams[0];
       vid.srcObject = stream; vid.style.display = 'block';
       const pipVid = document.getElementById('rvPipVideo');
@@ -2934,22 +2955,48 @@ async function startStream() {
       syncArStartOverlay();
     };
     const offer = await conn.createOffer();
+    if (isStale()) { conn.close(); if (pc === conn) { pc = null; streamStarting = false; } return; }
     await conn.setLocalDescription(offer);
+    if (isStale()) { conn.close(); if (pc === conn) { pc = null; streamStarting = false; } return; }
     await waitForIceComplete(conn, 2500);
+    if (isStale()) { conn.close(); if (pc === conn) { pc = null; streamStarting = false; } return; }
     const resp = await fetch('/api/webrtc/start', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
       body: JSON.stringify({sdp: conn.localDescription.sdp, camera: cam})
     });
+    if (isStale()) {
+      conn.close();
+      if (pc === conn) { pc = null; streamStarting = false; }
+      if (!pc) fetch('/api/webrtc/stop', {method:'POST'}).catch(()=>{});
+      return;
+    }
     const ans = await resp.json();
     if (!resp.ok) throw new Error(ans.error || 'webrtcd failed');
+    if (isStale()) {
+      conn.close();
+      if (pc === conn) { pc = null; streamStarting = false; }
+      if (!pc) fetch('/api/webrtc/stop', {method:'POST'}).catch(()=>{});
+      return;
+    }
     await conn.setRemoteDescription({type: ans.type, sdp: ans.sdp});
+    if (isStale()) {
+      conn.close();
+      if (pc === conn) { pc = null; streamStarting = false; }
+      if (!pc) fetch('/api/webrtc/stop', {method:'POST'}).catch(()=>{});
+      return;
+    }
     streamStarting = false;
     btn.textContent = 'Stop';
     btn.className = 'btn stop';
     syncArStartOverlay();
+    if (pingTimer) clearInterval(pingTimer);
     pingTimer = setInterval(() => fetch('/api/webrtc/ping', {method:'POST'}).catch(()=>{}), 10000);
   } catch (e) {
+    if (pc !== conn) {
+      try { conn.close(); } catch (_) {}
+      return;
+    }
     streamStarting = false;
     msg.textContent = 'Stream error: ' + e.message;
     if (streamRetryAttempt >= 2) toast('Cam: ' + e.message);
@@ -3117,7 +3164,7 @@ class TripTracker:
       if kw is not None:
         if kw > self.peak_hv_kw:
           self.peak_hv_kw = kw
-        if kw < -0.5:
+        if kw < -0.5 and gear != "P" and v_mph > 0.5:
           if pad:
             self.pad_s += dt
           else:
@@ -3410,7 +3457,7 @@ class SoftwareUpdateManager:
     merged = False
     try:
       if not self.is_parked():
-        self._set_status(error="Shift to PARK first")
+        self._set_status(state="idle", error="Shift to PARK first")
         return self.status()
 
       try:
@@ -3496,8 +3543,8 @@ class SoftwareUpdateManager:
         merged = False
         self._set_status(state="error", error="diff check failed", message="Diff check failed - rolled back")
         return self.status()
-      _COMPILED_EXTS = (".cc", ".cpp", ".c", ".h", ".hpp", ".capnp")
-      _BUILD_NAMES = ("SConscript", "SConstruct")
+      _COMPILED_EXTS = (".cc", ".cpp", ".c", ".h", ".hpp", ".capnp", ".pyx", ".pxd", ".rs")
+      _BUILD_NAMES = ("SConscript", "SConstruct", "Cargo.toml")
       changed_py = []
       for line in (diff.stdout or "").splitlines():
         rel = line.strip()
@@ -4752,7 +4799,7 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
       pass
     patch: dict[str, Any] = {}
     scene_patch: dict[str, Any] = {}
-    v_ego_ms = 0.0
+    v_ego_ms = float(sm["carState"].vEgo) if sm.recv_frame["carState"] > 0 else 0.0
     try:
       if sm.updated["carState"]:
         cs = sm["carState"]

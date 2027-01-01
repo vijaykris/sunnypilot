@@ -203,6 +203,10 @@ class PacificaAutoDistance:
       self._reenabled_on_hold = False
 
     if self.mode != AUTO_DISTANCE_MODE_ON or self.manual_override or self.feedback_locked:
+      self._pulse_rem_s = 0.0
+      self._pulse_dir = 0
+      self._awaiting_feedback = False
+      self._bars_before_pulse = None
       return AutoDistanceOutput(manual_override=self.manual_override)
 
     if current_bars is None or current_bars not in (0, 1, 2, 3):

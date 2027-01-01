@@ -3767,6 +3767,97 @@ def test_round4_audit_regressions(env):
   assert "AbortSignal.timeout" in nav_js and "_minDistToStepM" in nav_js and "maxScan" in nav_js
 
 
+def test_round5_audit_regressions(env):
+  import subprocess
+  import tempfile
+  import time
+
+  # 1. TomTom route corridor retries after transient calculateRoute failure once backoff expires
+  tt_mod = _load_module(
+    "tomtom_r5_mod",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tomtom_speed_limit.py",
+  )
+  dest_pt = (36.8600, -76.1800)
+  cl = tt_mod.TomTomSpeedLimitClient(enabled=False, nav_dest_fn=lambda: dest_pt)
+  cl.api_key = "test-key"
+  cl._maybe_update_route_state(100.0, 36.8500, -76.2000)
+  assert cl._pending_route_req is not None
+  # Simulate worker popping request and failing with 30 s backoff
+  cl._pending_route_req = None
+  cl._route_fetch_in_flight = False
+  cl._route_backoff_until_mono = 130.0
+  assert cl._route_map is None
+  # During backoff: must NOT re-queue
+  cl._maybe_update_route_state(115.0, 36.8510, -76.1980)
+  assert cl._pending_route_req is None
+  # After backoff + cooldown: MUST re-queue even though destination didn't change!
+  cl._maybe_update_route_state(131.0, 36.8520, -76.1950)
+  assert cl._pending_route_req is not None, "TomTom route fetch must retry after transient failure"
+
+  # 2. SoftwareUpdateManager resets state to "idle" when shifted out of Park after start_async_update()
+  comp_mod = _load_module(
+    "openpilot.sunnypilot.selfdrive.controls.lib.pacifica_companion",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py",
+  )
+  with tempfile.TemporaryDirectory() as td:
+    repo = Path(td)
+    (repo / "prebuilt").write_text("ok")
+    parked = [True]
+    u = comp_mod.SoftwareUpdateManager(
+      repo_dir=repo, is_parked_fn=lambda: parked[0],
+      run_cmd=lambda cmd, timeout=15: subprocess.CompletedProcess([], 0, "", ""),
+      reboot_fn=lambda: None,
+    )
+    u._set_status(state="checking", message="Checking GitHub...")
+    parked[0] = False
+    st = u.check_and_update(manual=True)
+    assert st["state"] == "idle" and st["error"] == "Shift to PARK first", f"Wedged state: {st}"
+
+    # 3. _COMPILED_EXTS rejects .pyx/.rs/Cargo.toml changes
+    OLD_SHA = "1" * 40
+    NEW_SHA = "2" * 40
+    for bad_file in ("openpilot/foo/bar.pyx", "tools/baz/lib.rs", "tools/baz/Cargo.toml"):
+      def _run_bad(cmd, timeout=15, bf=bad_file):
+        if "rev-parse" in cmd: return subprocess.CompletedProcess([], 0, OLD_SHA + "\n", "")
+        if "ls-remote" in cmd: return subprocess.CompletedProcess([], 0, f"{NEW_SHA}\trefs/heads/pacifica-mici\n", "")
+        if "diff" in cmd: return subprocess.CompletedProcess([], 0, bf + "\n", "")
+        return subprocess.CompletedProcess([], 0, "", "")
+      ub = comp_mod.SoftwareUpdateManager(repo_dir=repo, is_parked_fn=lambda: True, run_cmd=_run_bad, reboot_fn=lambda: None)
+      stb = ub.check_and_update(manual=True)
+      assert stb["state"] == "error" and "compiled file changed" in stb["error"], f"Did not block {bad_file}: {stb}"
+
+  # 4. TripTracker ignores Level 2 charging (kw < -0.5 in Park with v_mph == 0)
+  tt = comp_mod.TripTracker()
+  tt.update({"gear": "P", "v_ego_mph": 0.0, "engine_rpm": 0, "hv_kw": -6.6, "brake_pad": False}, now_t=100.0)
+  tt.update({"gear": "P", "v_ego_mph": 0.0, "engine_rpm": 0, "hv_kw": -6.6, "brake_pad": False}, now_t=102.0)
+  assert tt.regen_s == 0.0 and tt.regen_wh == 0.0, f"Charging in Park counted as regen: {tt.regen_wh}"
+  tt.update({"gear": "D", "v_ego_mph": 30.0, "engine_rpm": 0, "hv_kw": -15.0, "brake_pad": False}, now_t=104.0)
+  assert tt.regen_s > 0.0 and tt.regen_wh > 0.0
+
+  # 5. _telemetry_poller preserves v_ego_ms across non-updated carState ticks; syncNavDestination & startStream race guards
+  comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")
+  assert 'v_ego_ms = float(sm["carState"].vEgo) if sm.recv_frame["carState"] > 0 else 0.0' in comp_src
+  assert "let navFetchingKey = '';" in comp_src and "const isStale = () => (pc !== conn || document.hidden || streamUserStopped);" in comp_src
+
+  # 6. PacificaAutoDistance clears mid-pulse state when mode toggles to "off"
+  ad_mod = _load_module(
+    "pacifica_auto_distance_r5",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_auto_distance.py",
+  )
+  ad = ad_mod.PacificaAutoDistance(dt=0.01, bg_poll=False)
+  ad.mode = "on"
+  ad._engaged_s = 5.0
+  ad._band_bar = 2
+  ad._pulse_rem_s = 0.12
+  ad._pulse_dir = 1
+  ad._awaiting_feedback = True
+  ad._bars_before_pulse = 1
+  ad.mode = "off"
+  out = ad.update(acc_enabled=True, v_ego_ms=30.0, current_bars=1)
+  assert out.dist_inc is False and out.dist_dec is False
+  assert ad._pulse_rem_s == 0.0 and ad._pulse_dir == 0 and ad._awaiting_feedback is False and ad._bars_before_pulse is None
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -3789,6 +3880,7 @@ def main():
     lambda _env: test_pacifica_auto_distance(),
     lambda _env: test_ondevice_chassis_health_fft(),
     test_round4_audit_regressions,
+    test_round5_audit_regressions,
   ]
   for fn in tests:
     fn(env)

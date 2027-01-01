@@ -753,6 +753,7 @@ class TomTomSpeedLimitClient:
     self._dest_raw_via: tuple[tuple[float, float], ...] = ()
     self._passed_via: set[tuple[float, float]] = set()
     self._pending_route_req: tuple[float, float, float, float, tuple[tuple[float, float], ...]] | None = None
+    self._route_fetch_in_flight = False
     self._last_nav_poll_mono = -999.0
     self._cached_nav_dest: tuple[float, float, tuple[tuple[float, float], ...]] | None = None
     self._last_route_req_mono = -999.0
@@ -836,6 +837,8 @@ class TomTomSpeedLimitClient:
       with self._lock:
         route_req = self._pending_route_req
         self._pending_route_req = None
+        if route_req is not None:
+          self._route_fetch_in_flight = True
         req = self._pending_req
         self._pending_req = None
 
@@ -864,6 +867,9 @@ class TomTomSpeedLimitClient:
         except Exception:
           with self._lock:
             self._route_backoff_until_mono = time.monotonic() + 30.0
+        finally:
+          with self._lock:
+            self._route_fetch_in_flight = False
 
       if req is None:
         continue
@@ -932,13 +938,18 @@ class TomTomSpeedLimitClient:
         if _dist_m(lat, lon, w[0], w[1]) <= 200.0:
           self._passed_via.add(w)
       via_changed = (self._route_dest is not None) and (raw_via != self._dest_raw_via)
-      if dest_changed or via_changed:
+      need_retry = (
+        self._route_map is None
+        and self._pending_route_req is None
+        and not self._route_fetch_in_flight
+      )
+      if dest_changed or via_changed or need_retry:
         had_dest = self._route_dest is not None
         if dest_changed and had_dest:
           self._route_map = None
           self._off_route_since_mono = 0.0
         if now >= self._route_backoff_until_mono and ((not had_dest) or (now - self._last_route_req_mono) >= ROUTE_REPLAN_COOLDOWN_S):
-          if had_dest:
+          if had_dest and (dest_changed or via_changed):
             self._route_map = None
             self._off_route_since_mono = 0.0
           remaining_via = tuple(w for w in raw_via if w not in self._passed_via)
