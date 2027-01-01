@@ -133,6 +133,8 @@ class LongitudinalPlannerSP:
       raw_lim_mph = (self.resolver.speed_limit * CV.MS_TO_MPH) if self.resolver.speed_limit_valid else 0.0
       target_lim_mph = round(self.resolver.speed_limit_final_last * CV.MS_TO_MPH) if has_speed_limit else 0
       curve_active = bool(self._route_curve_active or self.scc.vision.is_active or self.scc.map.is_active)
+      phys_speed_ms = float(getattr(CS.cruiseState, "speedCluster", 0.0) or getattr(CS.cruiseState, "speed", 0.0) or 0.0)
+      phys_cluster_mph = round(phys_speed_ms * CV.MS_TO_MPH) if phys_speed_ms > 0.0 else round(v_cruise_cluster * CV.MS_TO_MPH)
       cd = self.sla_countdown.update(
         enabled=bool(self.sla.enabled),
         long_enabled=bool(long_enabled),
@@ -140,23 +142,35 @@ class LongitudinalPlannerSP:
         v_cruise_cluster_mph=round(v_cruise_cluster * CV.MS_TO_MPH),
         raw_limit_mph=raw_lim_mph,
         target_mph=target_lim_mph,
+        physical_cluster_mph=phys_cluster_mph,
         blinking=bool(CS.leftBlinker or CS.rightBlinker),
         cancel_btn_pressed=cancel_btn,
         curve_active=curve_active,
       )
-      if cd.suppress_sla or cd.state in ("counting", "applying"):
+      if cd.sync_sla_active and cd.state == "applying" and cd.target_v_ms is not None:
+        # Briefly pulse SLA active so card.py syncs VCruiseHelper.v_cruise_kph to the new target speed
         self.events_sp.remove(EventNameSP.speedLimitPreActive)
         self.sla._plus_hold = 0.0
         self.sla._minus_hold = 0.0
-        if raw_lim_mph >= HIGHWAY_MIN_LIMIT_MPH and self.sla.state in (SpeedLimitAssistState.preActive, SpeedLimitAssistState.active):
-          self.sla.state = SpeedLimitAssistState.inactive
-          self.sla.is_active = False
-      if cd.chime:
-        self.events_sp.add(EventNameSP.e2eChime)
-      if cd.suppress_sla:
-        sla_v_target = V_CRUISE_UNSET
-      if cd.state == "applying" and cd.target_v_ms is not None:
+        self.sla.state = SpeedLimitAssistState.active
+        self.sla.is_active = True
+        self.sla.is_enabled = True
+        sla_v_target = float(cd.target_v_ms)
         effective_cruise = float(cd.target_v_ms)
+      else:
+        if cd.suppress_sla or cd.state in ("counting", "applying"):
+          self.events_sp.remove(EventNameSP.speedLimitPreActive)
+          self.sla._plus_hold = 0.0
+          self.sla._minus_hold = 0.0
+          if raw_lim_mph >= HIGHWAY_MIN_LIMIT_MPH and self.sla.state in (SpeedLimitAssistState.preActive, SpeedLimitAssistState.active):
+            self.sla.state = SpeedLimitAssistState.inactive
+            self.sla.is_active = False
+        if cd.chime:
+          self.events_sp.add(EventNameSP.e2eChime)
+        if cd.suppress_sla:
+          sla_v_target = V_CRUISE_UNSET
+        if cd.state == "applying" and cd.target_v_ms is not None:
+          effective_cruise = float(cd.target_v_ms)
 
     map_v_target = min(self.scc.map.output_v_target, self._route_curve_v_target)
     targets = {

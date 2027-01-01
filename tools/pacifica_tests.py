@@ -3114,6 +3114,24 @@ def test_audit_fixes_regressions(env):
     now[0] += 1.0
     assert cd2.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=65.0, target_mph=70).state == "idle"
 
+    # 2b. Real Pacifica split: v_cruise_cluster syncs to 72 via sync_sla_active while physical dash climbs 60 -> 72
+    cd_split = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd_split.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, physical_cluster_mph=60, raw_limit_mph=65.0, target_mph=72)
+    now[0] += 0.6
+    assert cd_split.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, physical_cluster_mph=60, raw_limit_mph=65.0, target_mph=72).state == "counting"
+    now[0] += 3.1
+    o_start = cd_split.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, physical_cluster_mph=60, raw_limit_mph=65.0, target_mph=72)
+    assert o_start.state == "applying" and o_start.sync_sla_active is True
+    # 50 ms later card.py synced v_cruise_cluster to 72, physical dash is at 62 -> sync pulse ends, stays applying
+    now[0] += 0.1
+    o_mid = cd_split.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=72, physical_cluster_mph=62, raw_limit_mph=65.0, target_mph=72)
+    assert o_mid.state == "applying" and o_mid.sync_sla_active is False and o_mid.suppress_sla is True
+    # Physical dash reaches 72 -> exits cleanly to idle without snapping back!
+    now[0] += 2.0
+    o_done = cd_split.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=72, physical_cluster_mph=72, raw_limit_mph=65.0, target_mph=72)
+    assert o_done.state == "idle"
+    assert "sync_sla_active" in lp_src and "physical_cluster_mph" in lp_src
+
     # True stall during applying exits cleanly & suppresses same target without double countdown or quiet-mode strike
     cd3 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
     cd3.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
@@ -3416,7 +3434,11 @@ def test_pacifica_auto_distance():
   assert comp_mod.write_sla_settings(mode="info", offset_mph=10, params=fp) == ("info", 10)
   assert comp_mod.read_sla_settings_full(params=fp) == ("info", 10, "mph")
   assert fp.data["SpeedLimitMode"] == 1 and fp.data["SpeedLimitOffsetType"] == 1 and fp.data["SpeedLimitValueOffset"] == 10
-  assert "sla_offset_unit" in comp_src and "Offset: +${ov}%" in comp_src
+  # Fix #4 (round 2): Companion can write +10% percentage offset directly too
+  assert comp_mod.write_sla_settings(offset_mph=10, offset_unit="pct", params=fp) == ("info", 10)
+  assert comp_mod.read_sla_settings_full(params=fp) == ("info", 10, "pct")
+  assert fp.data["SpeedLimitOffsetType"] == 2 and fp.data["SpeedLimitValueOffset"] == 10
+  assert "sla_offset_unit" in comp_src and "Offset: +${ov}%" in comp_src and '"/api/garage"' in comp_src
 
   import json as _json
   import threading as _threading
@@ -3461,13 +3483,19 @@ def test_pacifica_auto_distance():
       rt = comp_mod.RoadTripBridge(config_path=cfg_p, on_nav_fn=lambda d: received_nav.append(d))
       assert rt.garage_status() == {"ok": True, "state": "closed", "detail": ""}
       assert rt.garage_action("open")["state"] == "open"
-      # Fix #2: poll_nav works even when mode == "off" and in Park, and deduplicates by id
+      # Fix #2: poll_nav works even when mode == "off" and in Park, deduplicates by id, and persists across reboots!
       assert rt.poll_nav() is True
       assert rt.poll_nav() is False
       assert len(received_nav) == 1 and received_nav[0]["id"] == "nav-42"
+      # Simulate comma four reboot (fresh RoadTripBridge instance) -> stale nav-42 must NOT be re-applied!
+      received_after_reboot = []
+      rt_reboot = comp_mod.RoadTripBridge(config_path=cfg_p, on_nav_fn=lambda d: received_after_reboot.append(d))
+      assert rt_reboot.poll_nav() is False
+      assert received_after_reboot == []
       assert garage_calls == [
         ("GET", "/api/car/garage", "Bearer tok123"),
         ("POST", "/api/car/garage", "open"),
+        ("GET", "/api/car/nav", "Bearer tok123"),
         ("GET", "/api/car/nav", "Bearer tok123"),
         ("GET", "/api/car/nav", "Bearer tok123"),
       ]

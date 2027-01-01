@@ -93,9 +93,10 @@ def write_sla_settings(
   *,
   mode: str | None = None,
   offset_mph: int | None = None,
+  offset_unit: str | None = None,
   params: Any = None,
 ) -> tuple[str, int]:
-  """Persist SpeedLimitMode / offset to sunnypilot Params and return updated (mode, offset)."""
+  """Persist SpeedLimitMode / offset (fixed mph or %) to sunnypilot Params and return updated (mode, offset)."""
   try:
     if params is None:
       from openpilot.common.params import Params
@@ -106,7 +107,11 @@ def write_sla_settings(
         params.put("SpeedLimitMode", int(SLA_MODE_REV[m_key]))
     if offset_mph is not None:
       off_i = int(offset_mph)
-      if off_i in SLA_OFFSET_CHOICES:
+      unit_k = str(offset_unit or "mph").strip().lower()
+      if unit_k == "pct" and 0 <= off_i <= 30:
+        params.put("SpeedLimitOffsetType", 0 if off_i == 0 else 2)
+        params.put("SpeedLimitValueOffset", off_i)
+      elif off_i in SLA_OFFSET_CHOICES:
         params.put("SpeedLimitOffsetType", 0 if off_i == 0 else 1)
         params.put("SpeedLimitValueOffset", off_i)
   except Exception:
@@ -2701,13 +2706,19 @@ async function cycleSlaMode() {
 }
 
 async function cycleSlaOffset() {
-  const order = [0, 5, 10];
-  const cur = Number((live && live.sla_offset_mph) ?? 0);
-  const idx = (live && live.sla_offset_unit === 'pct') ? -1 : order.indexOf(cur);
+  const order = [
+    {v: 0, u: 'mph'},
+    {v: 5, u: 'mph'},
+    {v: 10, u: 'mph'},
+    {v: 10, u: 'pct'},
+  ];
+  const curV = Number((live && live.sla_offset_mph) ?? 0);
+  const curU = (live && live.sla_offset_unit === 'pct' && curV > 0) ? 'pct' : 'mph';
+  const idx = order.findIndex(o => o.v === curV && o.u === curU);
   const next = order[(idx >= 0 ? idx + 1 : 0) % order.length];
-  await fetch('/api/toggles', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({sla_offset_mph: next})});
+  await fetch('/api/toggles', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({sla_offset_mph: next.v, sla_offset_unit: next.u})});
   pollOnce();
-  toast(`SLA Offset -> +${next} mph`);
+  toast(next.u === 'pct' ? `SLA Offset -> +${next.v}%` : `SLA Offset -> +${next.v} mph`);
 }
 
 let garageState = 'unknown';
@@ -2991,6 +3002,8 @@ document.addEventListener('visibilitychange', () => {
   } else {
     resumeLiveUpdates();
     syncArStartOverlay();
+    const mp = document.getElementById('dashMorePanel');
+    if (mp && mp.classList.contains('open')) refreshGarage();
     if ((currentView === 'ar' || currentView === 'split') && !rvDemo && !pc && !streamStarting && !streamUserStopped) {
       streamRetryAttempt = 0;
       setTimeout(() => {
@@ -3585,8 +3598,10 @@ class RoadTripBridge:
     self,
     config_path: Path = RIO_HUB_CONFIG_PATH,
     on_nav_fn: Callable[[dict[str, Any]], None] | None = None,
+    last_nav_id_path: Path | None = None,
   ) -> None:
     self.config_path = Path(config_path)
+    self._last_nav_id_path = Path(last_nav_id_path) if last_nav_id_path is not None else (self.config_path.parent / "pacifica_last_nav_id")
     self._on_nav_fn = on_nav_fn
     self._lock = threading.Lock()
     self._hub_url = ""
@@ -3597,10 +3612,26 @@ class RoadTripBridge:
     self._last_ping_lat: float | None = None
     self._last_ping_lon: float | None = None
     self._last_gear = ""
-    self._last_nav_id = ""
+    self._last_nav_id = self._load_last_nav_id()
     self._last_landmark: dict[str, Any] | None = None
     self._last_error = ""
     self._load_config()
+
+  def _load_last_nav_id(self) -> str:
+    try:
+      if self._last_nav_id_path.is_file():
+        return self._last_nav_id_path.read_text(encoding="utf-8").strip()[:80]
+    except Exception:
+      pass
+    return ""
+
+  def _persist_last_nav_id(self, nid: str) -> None:
+    try:
+      tmp = self._last_nav_id_path.with_suffix(".tmp")
+      tmp.write_text(str(nid).strip() + "\n", encoding="utf-8")
+      tmp.replace(self._last_nav_id_path)
+    except Exception:
+      pass
 
   def _load_config(self) -> None:
     if not self.config_path.is_file():
@@ -3712,11 +3743,13 @@ class RoadTripBridge:
           if nid and nid != self._last_nav_id:
             self._last_nav_id = nid
             nav_to_apply = dict(nd)
-      if nav_to_apply is not None and self._on_nav_fn is not None:
-        try:
-          self._on_nav_fn(nav_to_apply)
-        except Exception:
-          pass
+      if nav_to_apply is not None:
+        self._persist_last_nav_id(str(nav_to_apply.get("id") or ""))
+        if self._on_nav_fn is not None:
+          try:
+            self._on_nav_fn(nav_to_apply)
+          except Exception:
+            pass
     except Exception as exc:
       with self._lock:
         self._last_error = type(exc).__name__
@@ -3766,11 +3799,13 @@ class RoadTripBridge:
       if nid != self._last_nav_id:
         self._last_nav_id = nid
         nav_to_apply = dict(nd)
-    if nav_to_apply is not None and self._on_nav_fn is not None:
-      try:
-        self._on_nav_fn(nav_to_apply)
-      except Exception:
-        pass
+    if nav_to_apply is not None:
+      self._persist_last_nav_id(nid)
+      if self._on_nav_fn is not None:
+        try:
+          self._on_nav_fn(nav_to_apply)
+        except Exception:
+          pass
       return True
     return False
 
@@ -4398,7 +4433,7 @@ def make_handler(state: CompanionState):
       if path != "/api/webrtc/stop" and self._is_cross_site_request():
         self._send_json({"error": "cross-site request blocked"}, 403)
         return
-      if path in ("/api/signs", "/api/toggles", "/api/nav/destination", "/api/nav/maneuver", "/api/webrtc/start", "/api/update", "/api/roadtrip"):
+      if path in ("/api/signs", "/api/toggles", "/api/garage", "/api/nav/destination", "/api/nav/maneuver", "/api/webrtc/start", "/api/update", "/api/roadtrip"):
         ctype = (self.headers.get("Content-Type") or "").lower()
         if not ctype.startswith("application/json"):
           self._send_json({"error": "application/json required"}, 415)
@@ -4478,7 +4513,8 @@ def make_handler(state: CompanionState):
         if "sla_mode" in body or "sla_offset_mph" in body:
           m_arg = str(body["sla_mode"]) if "sla_mode" in body else None
           o_arg = int(body["sla_offset_mph"]) if "sla_offset_mph" in body else None
-          write_sla_settings(mode=m_arg, offset_mph=o_arg)
+          u_arg = str(body["sla_offset_unit"]) if "sla_offset_unit" in body else None
+          write_sla_settings(mode=m_arg, offset_mph=o_arg, offset_unit=u_arg)
           state._sla_cache_val = read_sla_settings_full()
           state._sla_cache_t = time.monotonic()
         sla_m, sla_o, sla_u = state._sla_cache_val

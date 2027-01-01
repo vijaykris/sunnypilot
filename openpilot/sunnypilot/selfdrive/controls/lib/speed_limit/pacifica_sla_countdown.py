@@ -53,6 +53,7 @@ DOUBLE_CANCEL_QUIET_S = 600.0
 APPLY_STALL_S = 5.0
 APPLY_MAX_UP_S = 25.0
 APPLY_MAX_DOWN_S = 10.0
+SYNC_SLA_MAX_S = 1.0
 SHM_WRITE_INTERVAL_S = 0.1
 
 
@@ -61,6 +62,7 @@ class CountdownOutput:
   state: str = "idle"
   target_v_ms: float | None = None
   suppress_sla: bool = False
+  sync_sla_active: bool = False
   chime: bool = False
   from_mph: int = 0
   to_mph: int = 0
@@ -91,6 +93,7 @@ class HighwaySpeedCountdown:
     self.applying_start_t: float = 0.0
     self.applying_last_progress_t: float = 0.0
     self.applying_best_err: int = 999
+    self._vcruise_synced: bool = False
 
     self.suppressed_target_mph: int | None = None
     self.last_cancel_t: float = -999.0
@@ -183,6 +186,7 @@ class HighwaySpeedCountdown:
     self.applying_start_t = 0.0
     self.applying_last_progress_t = 0.0
     self.applying_best_err = 999
+    self._vcruise_synced = False
     self.suppressed_target_mph = None
     self.last_cancel_t = -999.0
     self.cancel_timestamps = []
@@ -203,11 +207,13 @@ class HighwaySpeedCountdown:
     v_cruise_cluster_mph: int,
     raw_limit_mph: float,
     target_mph: int,
+    physical_cluster_mph: int | None = None,
     blinking: bool = False,
     cancel_btn_pressed: bool = False,
     curve_active: bool = False,
   ) -> CountdownOutput:
     now = float(self._clock())
+    dash_mph = int(v_cruise_cluster_mph) if physical_cluster_mph is None else int(physical_cluster_mph)
     latched_btn = self._pending_cancel_btn
     self._pending_cancel_btn = False
     btn_canceled = bool(cancel_btn_pressed or latched_btn)
@@ -259,17 +265,20 @@ class HighwaySpeedCountdown:
       rem_s = COUNTDOWN_DURATION_S - (now - self.countdown_start_t)
       if rem_s <= 0.0:
         self.state = "applying"
-        self.applying_from_mph = self.countdown_from_mph
+        self.applying_from_mph = dash_mph
         self.applying_target_mph = self.countdown_to_mph
         self.applying_start_t = now
         self.applying_last_progress_t = now
-        self.applying_best_err = abs(self.applying_target_mph - self.countdown_from_mph)
+        self.applying_best_err = abs(self.applying_target_mph - dash_mph)
+        self._vcruise_synced = (v_cruise_cluster_mph == self.applying_target_mph)
         self.chime_triggered = False
         self._clear_shm()
+        sync_sla = not self._vcruise_synced
         return CountdownOutput(
           state="applying",
           target_v_ms=float(self.applying_target_mph) * CV.MPH_TO_MS,
-          suppress_sla=False,
+          suppress_sla=(not sync_sla),
+          sync_sla_active=sync_sla,
           from_mph=self.applying_from_mph,
           to_mph=self.applying_target_mph,
           rem_s=0.0,
@@ -288,18 +297,22 @@ class HighwaySpeedCountdown:
 
     # --- State: APPLYING (ICBM dialing cluster to target) ---
     if self.state == "applying":
-      err = abs(self.applying_target_mph - v_cruise_cluster_mph)
+      if v_cruise_cluster_mph == self.applying_target_mph:
+        self._vcruise_synced = True
+      manual_vcruise_edit = self._vcruise_synced and (v_cruise_cluster_mph != self.applying_target_mph)
+      err = abs(self.applying_target_mph - dash_mph)
       if err < self.applying_best_err:
         self.applying_best_err = err
         self.applying_last_progress_t = now
       max_s = APPLY_MAX_UP_S if self.applying_target_mph > self.applying_from_mph else APPLY_MAX_DOWN_S
-      reached = v_cruise_cluster_mph == self.applying_target_mph
+      reached = (dash_mph == self.applying_target_mph) and self._vcruise_synced
       stalled = (now - self.applying_last_progress_t) >= APPLY_STALL_S
       timed_out = (now - self.applying_start_t) >= max_s
       done = reached or not is_highway or stalled or timed_out
       canceled = (
         btn_canceled
         or screen_canceled
+        or manual_vcruise_edit
         or (long_override and self.applying_target_mph < self.applying_from_mph)
       )
       if canceled:
@@ -312,10 +325,12 @@ class HighwaySpeedCountdown:
         self.state = "idle"
         self._clear_shm()
         return CountdownOutput(state="idle", target_v_ms=None, suppress_sla=bool(is_highway and not reached))
+      sync_sla = (not self._vcruise_synced) and ((now - self.applying_start_t) <= SYNC_SLA_MAX_S)
       return CountdownOutput(
         state="applying",
         target_v_ms=float(self.applying_target_mph) * CV.MPH_TO_MS,
-        suppress_sla=True,
+        suppress_sla=(not sync_sla),
+        sync_sla_active=sync_sla,
         from_mph=self.applying_from_mph,
         to_mph=self.applying_target_mph,
         rem_s=0.0,
