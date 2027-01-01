@@ -44,6 +44,8 @@ NAV_POLL_INTERVAL_S = 3.0
 ROUTE_REPLAN_OFF_M = 65.0
 ROUTE_REPLAN_HOLD_S = 8.0
 ROUTE_REPLAN_COOLDOWN_S = 30.0
+MAX_ABANDON_REPLANS = 3
+ABANDON_AWAY_DELTA_M = 400.0
 ROUTE_DEST_ARRIVED_M = 150.0
 ROUTE_DEST_CHANGE_M = 100.0
 ROUTE_AHEAD_MAX_M = 550.0
@@ -722,6 +724,9 @@ class TomTomSpeedLimitClient:
     self._last_route_req_mono = -999.0
     self._route_backoff_until_mono = 0.0
     self._off_route_since_mono = 0.0
+    self._abandoned_dest: tuple[float, float] | None = None
+    self._off_route_replans: int = 0
+    self._off_route_last_dest_m: float = 0.0
 
     # Cached last verified reverse-geocode response: (mono_t, lat, lon, heading, osm_road_name, raw_json)
     self._cached: tuple[float, float, float, float, str, dict[str, Any]] | None = None
@@ -869,6 +874,12 @@ class TomTomSpeedLimitClient:
         self._passed_via = set()
         self._pending_route_req = None
         self._off_route_since_mono = 0.0
+        self._abandoned_dest = None
+        self._off_route_replans = 0
+        self._off_route_last_dest_m = 0.0
+        return (None, None, ())
+
+      if self._abandoned_dest is not None and _dist_m(dest[0], dest[1], self._abandoned_dest[0], self._abandoned_dest[1]) <= ROUTE_DEST_CHANGE_M:
         return (None, None, ())
 
       dest_pt = (dest[0], dest[1])
@@ -879,6 +890,9 @@ class TomTomSpeedLimitClient:
       )
       if dest_changed:
         self._passed_via = set()
+        self._abandoned_dest = None
+        self._off_route_replans = 0
+        self._off_route_last_dest_m = 0.0
       # Record approached intermediate stops monotonically without wiping/replanning an active on-route map
       for w in raw_via:
         if _dist_m(lat, lon, w[0], w[1]) <= 200.0:
@@ -967,12 +981,15 @@ class TomTomSpeedLimitClient:
       if route_mph is not None:
         with self._lock:
           self._off_route_since_mono = 0.0
+          self._off_route_replans = 0
+          self._off_route_last_dest_m = 0.0
         if blinker_on and osm_mph > 0.0 and route_mph > osm_mph:
           return None
         if osm_mph > 0.0 and (route_mph - osm_mph) > MAX_OVERRIDE_DELTA_MPH and (v_ego_ms * MS_TO_MPH) < 45.0:
           return None
         return float(route_mph)
-      if off_m > ROUTE_REPLAN_OFF_M and route_dest is not None and _dist_m(lat, lon, route_dest[0], route_dest[1]) > 300.0:
+      dest_dist_m = _dist_m(lat, lon, route_dest[0], route_dest[1]) if route_dest is not None else 0.0
+      if off_m > ROUTE_REPLAN_OFF_M and route_dest is not None and dest_dist_m > 300.0:
         with self._lock:
           if self._off_route_since_mono <= 0.0:
             self._off_route_since_mono = now
@@ -981,15 +998,29 @@ class TomTomSpeedLimitClient:
             and now >= self._route_backoff_until_mono
             and (now - self._last_route_req_mono) >= ROUTE_REPLAN_COOLDOWN_S
           ):
-            self._last_route_req_mono = now
-            self._off_route_since_mono = 0.0
-            remaining_via = tuple(
-              w for w in route_via
-              if w not in self._passed_via and _dist_m(lat, lon, w[0], w[1]) > 250.0
-            )
-            self._route_via = remaining_via
-            self._pending_route_req = (lat, lon, route_dest[0], route_dest[1], remaining_via)
-            self._event.set()
+            if self._off_route_last_dest_m > 0.0 and dest_dist_m > self._off_route_last_dest_m + ABANDON_AWAY_DELTA_M:
+              self._off_route_replans += 1
+            elif self._off_route_last_dest_m == 0.0:
+              self._off_route_replans = 1
+            self._off_route_last_dest_m = dest_dist_m
+            if self._off_route_replans >= MAX_ABANDON_REPLANS:
+              self._abandoned_dest = route_dest
+              self._route_map = None
+              self._route_dest = None
+              self._route_via = ()
+              self._dest_raw_via = ()
+              self._pending_route_req = None
+              self._off_route_since_mono = 0.0
+            else:
+              self._last_route_req_mono = now
+              self._off_route_since_mono = 0.0
+              remaining_via = tuple(
+                w for w in route_via
+                if w not in self._passed_via and _dist_m(lat, lon, w[0], w[1]) > 250.0
+              )
+              self._route_via = remaining_via
+              self._pending_route_req = (lat, lon, route_dest[0], route_dest[1], remaining_via)
+              self._event.set()
 
     if not road_clean and (v_ego_ms * MS_TO_MPH) < MIN_LOCAL_EGO_MPH:
       return None

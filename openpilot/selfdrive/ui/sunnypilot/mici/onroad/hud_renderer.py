@@ -180,40 +180,51 @@ class HudRendererSP(HudRenderer):
     rl.draw_rectangle_rounded(card, 0.14, 10, rl.Color(10, 15, 28, 236))
     rl.draw_rectangle_rounded_lines_ex(card, 0.14, 10, 4.0, accent)
 
+    pad_x = 14.0 if card.width < 320.0 else 22.0
+    hdr_sz_px = 16 if card.width < 320.0 else 20
     hdr = "SPEED LIMIT ADJUST"
-    hdr_sz = measure_text_cached(self._font_semi_bold, hdr, 20)
-    rl.draw_text_ex(self._font_semi_bold, hdr, rl.Vector2(card.x + 22.0, card.y + 18.0), 20, 0, accent)
+    rl.draw_text_ex(self._font_semi_bold, hdr, rl.Vector2(card.x + pad_x, card.y + 18.0), hdr_sz_px, 0, accent)
 
     # Countdown circle on the right
-    badge_r = min(46.0, card.height * 0.24)
-    badge_cx = card.x + card.width - badge_r - 24.0
+    badge_r = min(46.0, card.height * 0.24, card.width * 0.14)
+    badge_cx = card.x + card.width - badge_r - pad_x
     badge_cy = card.y + card.height * 0.48
     rl.draw_circle(int(badge_cx), int(badge_cy), badge_r, rl.Color(accent.r, accent.g, accent.b, 48))
     rl.draw_ring(rl.Vector2(badge_cx, badge_cy), max(1.0, badge_r - 3.5), badge_r, 0, 360, 32, accent)
+    num_font = max(30, min(56, int(round(badge_r * 1.2))))
     num_txt = str(max(1, int(math.ceil(rem_s))))
-    nsz = measure_text_cached(self._font_bold, num_txt, 56)
-    rl.draw_text_ex(self._font_bold, num_txt, rl.Vector2(badge_cx - nsz.x / 2.0, badge_cy - nsz.y / 2.0), 56, 0, rl.Color(255, 255, 255, 255))
+    nsz = measure_text_cached(self._font_bold, num_txt, num_font)
+    rl.draw_text_ex(self._font_bold, num_txt, rl.Vector2(badge_cx - nsz.x / 2.0, badge_cy - nsz.y / 2.0), num_font, 0, rl.Color(255, 255, 255, 255))
 
-    # Big "70 -> 60 mph" (or km/h when metric) readout on the left
+    # Big "70 -> 60 mph" (or km/h when metric) readout on the left, scaled for narrow nav layout
     disp_from = int(round(from_mph * CV.MPH_TO_KPH)) if ui_state.is_metric else from_mph
     disp_to = int(round(to_mph * CV.MPH_TO_KPH)) if ui_state.is_metric else to_mph
     spd_txt = f"{disp_from} -> {disp_to}"
-    ssz = measure_text_cached(self._font_bold, spd_txt, 58)
-    rl.draw_text_ex(self._font_bold, spd_txt, rl.Vector2(card.x + 22.0, badge_cy - ssz.y / 2.0 - 8.0), 58, 0, rl.Color(248, 250, 252, 255))
+    max_spd_w = max(60.0, (badge_cx - badge_r - 10.0) - (card.x + pad_x))
+    spd_font = 58
+    ssz = measure_text_cached(self._font_bold, spd_txt, spd_font)
+    while spd_font > 24 and ssz.x > max_spd_w:
+      spd_font -= 4
+      ssz = measure_text_cached(self._font_bold, spd_txt, spd_font)
+    rl.draw_text_ex(self._font_bold, spd_txt, rl.Vector2(card.x + pad_x, badge_cy - ssz.y / 2.0 - 8.0), spd_font, 0, rl.Color(248, 250, 252, 255))
+    unit_font = 18 if card.width < 320.0 else 24
     unit_txt = "km/h" if ui_state.is_metric else "mph"
-    rl.draw_text_ex(self._font_medium, unit_txt, rl.Vector2(card.x + 24.0, badge_cy + ssz.y / 2.0 - 10.0), 24, 0, rl.Color(148, 163, 184, 255))
+    rl.draw_text_ex(self._font_medium, unit_txt, rl.Vector2(card.x + pad_x + 2.0, badge_cy + ssz.y / 2.0 - 10.0), unit_font, 0, rl.Color(148, 163, 184, 255))
 
     # Shrinking progress bar
     frac = max(0.0, min(1.0, rem_s / total_s))
-    bar_x = card.x + 22.0
-    bar_w = max(40.0, card.width - 44.0)
+    bar_x = card.x + pad_x
+    bar_w = max(40.0, card.width - 2.0 * pad_x)
     bar_y = card.y + card.height - 54.0
     rl.draw_rectangle_rounded(rl.Rectangle(bar_x, bar_y, bar_w, 10.0), 1.0, 4, rl.Color(51, 65, 85, 220))
     if frac > 0.01:
       rl.draw_rectangle_rounded(rl.Rectangle(bar_x, bar_y, bar_w * frac, 10.0), 1.0, 4, accent)
 
     ftr = "SET / GAS / TAP TO CANCEL"
-    rl.draw_text_ex(self._font_semi_bold, ftr, rl.Vector2(card.x + 22.0, card.y + card.height - 34.0), 18, 0, rl.Color(203, 213, 225, 240))
+    ftr_font = 18
+    while ftr_font > 12 and measure_text_cached(self._font_semi_bold, ftr, ftr_font).x > (card.width - 2.0 * pad_x):
+      ftr_font -= 2
+    rl.draw_text_ex(self._font_semi_bold, ftr, rl.Vector2(card.x + pad_x, card.y + card.height - 34.0), ftr_font, 0, rl.Color(203, 213, 225, 240))
 
   def _draw_hybrid_hud_pill(self, rect: rl.Rectangle) -> None:
     self._hybrid_pill_right_x = 0.0

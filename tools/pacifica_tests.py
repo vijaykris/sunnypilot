@@ -3199,6 +3199,51 @@ def test_audit_fixes_regressions(env):
     rm2, _rd2, _rv2 = c_tt._maybe_update_route_state(18.0, 37.0124, -78.00)
     assert rm2 is sentinel_map and c_tt._pending_route_req is None
 
+    # 9. HUD narrow-card responsive layout check
+    assert "card.width * 0.14" in hud_src and "max_spd_w" in hud_src and "ftr_font" in hud_src
+
+    # 10. TomTomSpeedLimitClient auto-drops abandoned route after 3 off-route replans driving further away
+    ab_dest = [(37.10, -78.00, ())]
+    ab_now = [1000.0]
+    orig_mono_ab = tt_mod.time.monotonic
+    tt_mod.time.monotonic = lambda: ab_now[0]
+    try:
+      c_ab = tt_mod.TomTomSpeedLimitClient(key_path=kf, enabled=False, nav_dest_fn=lambda: ab_dest[0])
+      c_ab.api_key = "test-key"
+      c_ab._route_dest = (37.10, -78.00)
+      c_ab._cached_nav_dest = (37.10, -78.00, ())
+      c_ab._last_nav_poll_mono = ab_now[0]
+      c_ab._last_route_req_mono = ab_now[0] - 60.0
+      c_ab._route_map = tt_mod.TomTomRouteSpeedMap(
+        [(37.00, -78.00, 37.10, -78.00, 0.0, 55.0, 0.0, 11054.0)],
+        37.10, -78.00,
+      )
+      # Off-route moving further away from 37.10: 3 consecutive replan cycles -> abandoned!
+      for step_i, lat_away in enumerate((37.05, 37.03, 37.01)):
+        ab_now[0] += 40.0
+        c_ab.lookup_mph(lat=lat_away, lon=-78.02, heading_deg=180.0, road_name="Local Rd", osm_mph=45.0, v_ego_ms=18.0)
+        ab_now[0] += 10.0
+        c_ab.lookup_mph(lat=lat_away - 0.002, lon=-78.02, heading_deg=180.0, road_name="Local Rd", osm_mph=45.0, v_ego_ms=18.0)
+        if step_i < 2:
+          assert c_ab._abandoned_dest is None and c_ab._pending_route_req is not None
+          c_ab._pending_route_req = None
+        else:
+          assert c_ab._abandoned_dest == (37.10, -78.00)
+          assert c_ab._route_map is None and c_ab._pending_route_req is None
+
+      # Same abandoned dest stays ignored on subsequent polls
+      ab_now[0] += 60.0
+      rm_ab, _rd_ab, _rv_ab = c_ab._maybe_update_route_state(ab_now[0], 36.99, -78.02)
+      assert rm_ab is None and c_ab._pending_route_req is None
+
+      # Starting a brand-new destination cleanly re-arms routing!
+      ab_dest[0] = (37.25, -78.00, ())
+      ab_now[0] += 10.0
+      c_ab._maybe_update_route_state(ab_now[0], 36.99, -78.02)
+      assert c_ab._abandoned_dest is None and c_ab._pending_route_req is not None
+    finally:
+      tt_mod.time.monotonic = orig_mono_ab
+
 
 def main():
   env = _install_stubs()
