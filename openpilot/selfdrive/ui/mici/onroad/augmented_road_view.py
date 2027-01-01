@@ -219,6 +219,8 @@ class AugmentedRoadView(CameraView):
       self._offroad_sublabel.set_text("to use sunnypilot")
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
+    if hasattr(self._hud_renderer, "try_cancel_sla_countdown") and self._hud_renderer.try_cancel_sla_countdown():
+      return
     # Don't trigger click callback if bookmark was triggered
     if not self._bookmark_icon.interacting():
       super()._handle_mouse_release(mouse_pos)

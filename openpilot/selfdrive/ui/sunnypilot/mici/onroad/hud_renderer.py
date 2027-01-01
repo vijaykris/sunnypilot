@@ -20,6 +20,10 @@ from openpilot.sunnypilot.selfdrive.controls.lib.pacifica_acc_assist import (
   read_hybrid_hud_mode,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode as SpeedLimitMode
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.pacifica_sla_countdown import (
+  SLA_CANCEL_SHM_PATH,
+  SLA_COUNTDOWN_SHM_PATH,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides import lookup_personal_sign_mph
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
@@ -54,6 +58,9 @@ class HudRendererSP(HudRenderer):
     self._sl_sla_active: bool = False
     self._sl_is_personal: bool = False
     self._sl_personal_poll_t: float = 0.0
+
+    self._sla_countdown: dict | None = None
+    self._sla_countdown_poll_t: float = 0.0
 
   def _update_state(self) -> None:
     super()._update_state()
@@ -131,6 +138,80 @@ class HudRendererSP(HudRenderer):
       except Exception:
         is_personal = False
       self._sl_is_personal = is_personal
+
+    if (now - self._sla_countdown_poll_t) >= 0.1:
+      self._sla_countdown_poll_t = now
+      try:
+        raw_cd = json.loads(SLA_COUNTDOWN_SHM_PATH.read_text(encoding="utf-8"))
+        ts_cd = float(raw_cd.get("t", -999.0))
+        rem_cd = float(raw_cd.get("rem_s", 0.0))
+        if (now - ts_cd) <= 0.6 and rem_cd > 0.0:
+          self._sla_countdown = raw_cd
+        else:
+          self._sla_countdown = None
+      except Exception:
+        self._sla_countdown = None
+
+  def try_cancel_sla_countdown(self) -> bool:
+    if self._sla_countdown is None:
+      return False
+    try:
+      tmp = SLA_CANCEL_SHM_PATH.with_suffix(".tmp")
+      tmp.write_text(f"{time.monotonic():.3f}\n", encoding="utf-8")
+      tmp.replace(SLA_CANCEL_SHM_PATH)
+    except Exception:
+      pass
+    self._sla_countdown = None
+    return True
+
+  def _draw_sla_countdown_overlay(self, rect: rl.Rectangle) -> None:
+    cd = self._sla_countdown
+    if cd is None:
+      return
+    from_mph = int(cd.get("from_mph", 0))
+    to_mph = int(cd.get("to_mph", 0))
+    rem_s = max(0.0, float(cd.get("rem_s", 0.0)))
+    total_s = max(0.1, float(cd.get("total_s", 3.0)))
+    is_drop = to_mph < from_mph
+    accent = rl.Color(245, 158, 11, 255) if is_drop else rl.Color(34, 197, 94, 255)
+
+    m = 10.0
+    card = rl.Rectangle(rect.x + m, rect.y + m, max(120.0, rect.width - 2.0 * m), max(120.0, rect.height - 2.0 * m))
+    rl.draw_rectangle_rounded(card, 0.14, 10, rl.Color(10, 15, 28, 236))
+    rl.draw_rectangle_rounded_lines_ex(card, 0.14, 10, 4.0, accent)
+
+    hdr = "SPEED LIMIT ADJUST"
+    hdr_sz = measure_text_cached(self._font_semi_bold, hdr, 20)
+    rl.draw_text_ex(self._font_semi_bold, hdr, rl.Vector2(card.x + 22.0, card.y + 18.0), 20, 0, accent)
+
+    # Countdown circle on the right
+    badge_r = min(46.0, card.height * 0.24)
+    badge_cx = card.x + card.width - badge_r - 24.0
+    badge_cy = card.y + card.height * 0.48
+    rl.draw_circle(int(badge_cx), int(badge_cy), badge_r, rl.Color(accent.r, accent.g, accent.b, 48))
+    rl.draw_circle_lines(int(badge_cx), int(badge_cy), badge_r, accent)
+    num_txt = str(max(1, int(math.ceil(rem_s))))
+    nsz = measure_text_cached(self._font_bold, num_txt, 56)
+    rl.draw_text_ex(self._font_bold, num_txt, rl.Vector2(badge_cx - nsz.x / 2.0, badge_cy - nsz.y / 2.0), 56, 0, rl.Color(255, 255, 255, 255))
+
+    # Big "70 -> 60 mph" readout on the left
+    spd_txt = f"{from_mph} -> {to_mph}"
+    ssz = measure_text_cached(self._font_bold, spd_txt, 58)
+    rl.draw_text_ex(self._font_bold, spd_txt, rl.Vector2(card.x + 22.0, badge_cy - ssz.y / 2.0 - 8.0), 58, 0, rl.Color(248, 250, 252, 255))
+    unit_txt = "km/h" if ui_state.is_metric else "mph"
+    rl.draw_text_ex(self._font_medium, unit_txt, rl.Vector2(card.x + 24.0, badge_cy + ssz.y / 2.0 - 10.0), 24, 0, rl.Color(148, 163, 184, 255))
+
+    # Shrinking progress bar
+    frac = max(0.0, min(1.0, rem_s / total_s))
+    bar_x = card.x + 22.0
+    bar_w = max(40.0, card.width - 44.0)
+    bar_y = card.y + card.height - 54.0
+    rl.draw_rectangle_rounded(rl.Rectangle(bar_x, bar_y, bar_w, 10.0), 1.0, 4, rl.Color(51, 65, 85, 220))
+    if frac > 0.01:
+      rl.draw_rectangle_rounded(rl.Rectangle(bar_x, bar_y, bar_w * frac, 10.0), 1.0, 4, accent)
+
+    ftr = "SET / GAS / TAP TO CANCEL"
+    rl.draw_text_ex(self._font_semi_bold, ftr, rl.Vector2(card.x + 22.0, card.y + card.height - 34.0), 18, 0, rl.Color(203, 213, 225, 240))
 
   def _draw_hybrid_hud_pill(self, rect: rl.Rectangle) -> None:
     self._hybrid_pill_right_x = 0.0
@@ -229,3 +310,4 @@ class HudRendererSP(HudRenderer):
     super()._render(rect)
     self.blind_spot_indicators.render(rect)
     self._draw_hybrid_hud_pill(rect)
+    self._draw_sla_countdown_overlay(rect)

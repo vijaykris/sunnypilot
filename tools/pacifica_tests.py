@@ -2930,6 +2930,119 @@ def test_tomtom_route_speed_limits():
     assert "sectionType=speedLimit" in url3 and "sectionType=motorway" in url3 and "instructionsType=coded" in url3
 
 
+def test_highway_sla_countdown():
+  import json
+  import tempfile
+  cd_mod = _load_module(
+    "pacifica_sla_countdown_mod",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/pacifica_sla_countdown.py",
+  )
+
+  # 1. Pure-ASCII check on mici HUD renderer
+  hud_path = REPO_ROOT / "openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py"
+  hud_src = hud_path.read_text(encoding="utf-8")
+  assert all(ord(c) < 128 for c in hud_src), "hud_renderer.py must remain pure ASCII"
+  assert "try_cancel_sla_countdown" in hud_src and "SPEED LIMIT ADJUST" in hud_src
+
+  arv_src = (REPO_ROOT / "openpilot/selfdrive/ui/mici/onroad/augmented_road_view.py").read_text(encoding="utf-8")
+  assert "try_cancel_sla_countdown" in arv_src
+
+  with tempfile.TemporaryDirectory() as td:
+    td_p = Path(td)
+    shm_cd = td_p / "cd.json"
+    shm_cancel = td_p / "cancel"
+    now = [100.0]
+    cd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+
+    # Local street (< 50 mph) never triggers
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=45, raw_limit_mph=45.0, target_mph=50)
+    assert out.state == "idle" and not out.chime
+
+    # Fresh highway session at 70 mph -> drop 70 -> 60 starts after 0.5 s stability debounce with single chime
+    cd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
+    assert out.state == "idle" and out.suppress_sla is True
+    now[0] += 0.6
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
+    assert out.state == "counting" and out.chime is True and out.suppress_sla is True
+    assert out.from_mph == 70 and out.to_mph == 60
+    assert shm_cd.is_file()
+    saved = json.loads(shm_cd.read_text(encoding="utf-8"))
+    assert saved["from_mph"] == 70 and saved["to_mph"] == 60
+
+    # Mid-countdown holds speed without re-chiming
+    now[0] += 1.5
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
+    assert out.state == "counting" and out.chime is False and out.suppress_sla is True
+
+    # At 0 s -> transitions to applying exact 60 mph target, clears SHM
+    now[0] += 1.6
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
+    assert out.state == "applying" and round(out.target_v_ms * MS_TO_MPH) == 60
+    assert not shm_cd.is_file()
+
+    # Cluster reaches 60 mph -> idle cleanly
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, raw_limit_mph=55.0, target_mph=60)
+    assert out.state == "idle"
+
+    # Cancel via SET+ button suppresses same zone indefinitely
+    now[0] += 6.0
+    cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, raw_limit_mph=65.0, target_mph=70)
+    now[0] += 0.6
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, raw_limit_mph=65.0, target_mph=70)
+    assert out.state == "counting"
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, raw_limit_mph=65.0, target_mph=70, cancel_btn_pressed=True)
+    assert out.state == "idle" and out.suppress_sla is True and not shm_cd.is_file()
+
+    # Even 10 minutes later, same 70 zone stays silent!
+    now[0] += 600.0
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, raw_limit_mph=65.0, target_mph=70)
+    assert out.state == "idle" and out.suppress_sla is True
+
+    # New different highway zone (75 mph) requires >= 3 s steady (1 s flicker ignored!)
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, raw_limit_mph=70.0, target_mph=75)
+    assert out.state == "idle"
+    now[0] += 1.0
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, raw_limit_mph=70.0, target_mph=75)
+    assert out.state == "idle"
+    now[0] += 2.2
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, raw_limit_mph=70.0, target_mph=75)
+    assert out.state == "counting" and out.to_mph == 75
+
+    # Gas pedal cancels slowdown immediately
+    cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
+    cd_gas = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd_gas.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
+    now[0] += 0.6
+    assert cd_gas.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60).state == "counting"
+    out = cd_gas.update(enabled=True, long_enabled=True, long_override=True, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
+    assert out.state == "idle" and out.suppress_sla is True
+
+    # Screen-tap cancel via SLA_CANCEL_SHM_PATH + 2nd cancel within 5 min -> 10 min quiet mode
+    now[0] += 20.0
+    cd_gas.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=60.0, target_mph=65)
+    now[0] += 3.2
+    assert cd_gas.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=60.0, target_mph=65).state == "counting"
+    import os
+    shm_cancel.write_text(f"{now[0]}\n", encoding="utf-8")
+    os.utime(shm_cancel, (now[0] + 10.0, now[0] + 10.0))
+    out = cd_gas.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=60.0, target_mph=65)
+    assert out.state == "idle" and cd_gas.quiet_until_t > now[0] + 500.0
+
+    # Quiet mode blocks a brand-new zone until disengaged & re-engaged
+    now[0] += 30.0
+    cd_gas.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=50.0, target_mph=55)
+    now[0] += 4.0
+    assert cd_gas.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=50.0, target_mph=55).state == "idle"
+
+    # Disengage resets cancel memory + quiet mode cleanly
+    cd_gas.update(enabled=True, long_enabled=False, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=50.0, target_mph=55)
+    assert cd_gas.suppressed_target_mph is None and cd_gas.quiet_until_t == 0.0
+    cd_gas.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=50.0, target_mph=55)
+    now[0] += 0.6
+    assert cd_gas.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=50.0, target_mph=55).state == "counting"
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -2947,6 +3060,7 @@ def main():
     lambda _env: test_software_updater(),
     lambda _env: test_roadtrip_bridge(),
     lambda _env: test_tomtom_route_speed_limits(),
+    lambda _env: test_highway_sla_countdown(),
     lambda _env: test_ondevice_chassis_health_fft(),
   ]
   for fn in tests:

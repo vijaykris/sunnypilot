@@ -16,11 +16,15 @@ from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAle
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.pacifica_sla_countdown import HighwaySpeedCountdown
 from openpilot.sunnypilot.selfdrive.controls.lib.stop_hold import StopHold
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
+ButtonType = structs.CarState.ButtonEvent.Type
+EventNameSP = custom.OnroadEventSP.EventName
+_CANCEL_BUTTON_TYPES = (ButtonType.accelCruise, ButtonType.decelCruise, ButtonType.resumeCruise)
 
 
 class NoCurveSpeed:
@@ -40,6 +44,7 @@ class LongitudinalPlannerSP:
     self.scc = SmartCruiseControl()
     self.resolver = SpeedLimitResolver()
     self.sla = SpeedLimitAssist(CP, CP_SP)
+    self.sla_countdown = HighwaySpeedCountdown()
     self.generation = int(model_bundle.generation) if (model_bundle := get_active_bundle()) else None
     self.source = LongitudinalPlanSource.cruise
     self.e2e_alerts_helper = E2EAlertsHelper()
@@ -104,12 +109,39 @@ class LongitudinalPlannerSP:
     self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
                     self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)
 
+    # Opt-out 3-2-1 highway speed-limit countdown (non-PCM stock ACC + ICBM)
+    effective_cruise = v_cruise
+    sla_v_target = self.sla.output_v_target
+    if not self.sla.pcm_op_long:
+      cancel_btn = any(
+        ev.type in _CANCEL_BUTTON_TYPES
+        for ev in (getattr(CS, "buttonEvents", None) or ())
+      )
+      raw_lim_mph = (self.resolver.speed_limit * CV.MS_TO_MPH) if self.resolver.speed_limit_valid else 0.0
+      target_lim_mph = round(self.resolver.speed_limit_final_last * CV.MS_TO_MPH) if has_speed_limit else 0
+      cd = self.sla_countdown.update(
+        enabled=bool(self.sla.enabled),
+        long_enabled=bool(long_enabled),
+        long_override=bool(long_override),
+        v_cruise_cluster_mph=round(v_cruise_cluster * CV.MS_TO_MPH),
+        raw_limit_mph=raw_lim_mph,
+        target_mph=target_lim_mph,
+        blinking=bool(CS.leftBlinker or CS.rightBlinker),
+        cancel_btn_pressed=cancel_btn,
+      )
+      if cd.chime:
+        self.events_sp.add(EventNameSP.speedLimitPreActive)
+      if cd.suppress_sla:
+        sla_v_target = V_CRUISE_UNSET
+      if cd.state == "applying" and cd.target_v_ms is not None:
+        effective_cruise = float(cd.target_v_ms)
+
     map_v_target = min(self.scc.map.output_v_target, self._route_curve_v_target)
     targets = {
-      LongitudinalPlanSource.cruise: (v_cruise, a_ego),
+      LongitudinalPlanSource.cruise: (effective_cruise, a_ego),
       LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
       LongitudinalPlanSource.sccMap: (map_v_target, self.scc.map.output_a_target),
-      LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
+      LongitudinalPlanSource.speedLimitAssist: (sla_v_target, self.sla.output_a_target),
     }
 
     self.source = min(targets, key=lambda k: targets[k][0])
