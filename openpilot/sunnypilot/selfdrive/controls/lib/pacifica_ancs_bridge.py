@@ -133,6 +133,10 @@ async def run_bridge(device_addr: str, companion_url: str = "http://127.0.0.1:80
   async with BleakClient(device_addr) as client:
     def on_data_source(_sender: Any, data: bytearray) -> None:
       pending_buf.extend(data)
+      if pending_buf and pending_buf[0] != CMD_GET_NOTIFICATION_ATTRIBUTES:
+        pending_buf.clear()
+        resp_done.set()
+        return
       parsed = parse_ancs_data_source_packet(bytes(pending_buf))
       if parsed is None:
         if len(pending_buf) > 2048:

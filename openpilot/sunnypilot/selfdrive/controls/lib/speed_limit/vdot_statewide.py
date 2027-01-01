@@ -350,8 +350,18 @@ class StatewideVDOTIndex:
 
     cy = int(math.floor(lat / GRID_CELL_DEG))
     cx = int(math.floor(lon / GRID_CELL_DEG))
+    candidates = []
+    seen_ids: set[int] = set()
     with self._lock:
-      candidates = self._grid.get((cy, cx))
+      for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+          cell = self._grid.get((cy + dy, cx + dx))
+          if cell:
+            for seg in cell:
+              sid = id(seg)
+              if sid not in seen_ids:
+                seen_ids.add(sid)
+                candidates.append(seg)
     if not candidates:
       return None
 

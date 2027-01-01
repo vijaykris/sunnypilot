@@ -644,6 +644,8 @@ def test_vdot_speed_limit_overrides(env):
 
   # Aligned on I-64 mainline -> overrides wrong OSM 65 to 55
   assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=272.0, road_name="I 64", osm_mph=65.0) == 55.0
+  # Across 0.05 deg grid cell border (36.89995 is in cell below 36.90000, ~5.5 m away) -> still matches via 3x3!
+  assert idx.lookup_mph(lat=36.89995, lon=-76.2500, heading_deg=272.0, road_name="I 64", osm_mph=65.0) == 55.0
   # Unnamed exit ramp (blank roadName) -> stands down!
   assert idx.lookup_mph(lat=36.90005, lon=-76.2500, heading_deg=272.0, road_name="", osm_mph=55.0) is None
   # Slow exit ramp (OSM < 45 mph) -> stands down!
@@ -3610,6 +3612,9 @@ def test_pacifica_auto_distance():
       rt_reboot = comp_mod.RoadTripBridge(config_path=cfg_p, on_nav_fn=lambda d: received_after_reboot.append(d))
       assert rt_reboot.poll_nav() is False
       assert received_after_reboot == []
+      # Deleting config file clears cached credentials in memory
+      cfg_p.unlink()
+      assert rt_reboot.is_configured() is False
       assert garage_calls == [
         ("GET", "/api/car/garage", "Bearer tok123"),
         ("POST", "/api/car/garage", "open"),
@@ -3618,7 +3623,16 @@ def test_pacifica_auto_distance():
         ("GET", "/api/car/nav", "Bearer tok123"),
       ]
       loop_src = comp_src.split("def start_background_loop(", 2)[2]
+      assert loop_src.index("self._load_config()") < loop_src.index("self.poll_nav()")
       assert loop_src.index("self.poll_nav()") < loop_src.index('if mode == "off":')
+      # Idle poller reads hybrid_shm_path, TripTracker does not shave 2s idle dt, get_live doesn't extend WebRTC watchdog
+      assert "idle_patch.update(_read_hybrid_shm_patch())" in comp_src
+      assert "dt = min(3.5," in comp_src
+      live_block = comp_src.split("def get_live(", 1)[1].split("def get_timeline(", 1)[0]
+      assert "_webrtc_last_ping" not in live_block
+      # Blinker mid-glide preserves already-latched predictive speed-limit drop
+      slr_src_r3 = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py").read_text(encoding="utf-8")
+      assert "blinker_on=(blinker_on and not glide_latched)" in slr_src_r3
   finally:
     srv.shutdown()
     srv.server_close()

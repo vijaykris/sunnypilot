@@ -958,9 +958,10 @@ class TomTomSpeedLimitClient:
     heading_deg: float,
     road_name: str,
     blinker_on: bool = False,
+    allow_blinker: bool = False,
   ) -> tuple[float, float] | None:
     """Non-blocking RAM read for an upcoming persistent speed-limit drop along the active TomTom route."""
-    if not self.api_key or blinker_on:
+    if not self.api_key or (blinker_on and not allow_blinker):
       return None
     if _has_excluded_token((road_name or "").strip()):
       return None

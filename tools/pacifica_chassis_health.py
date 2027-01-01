@@ -186,14 +186,23 @@ def _open_rlog_events(path: Path) -> Iterable[Any]:
 def scan_realdata(realdata_dir: Path, max_segments: int = 12) -> ChassisHealthReport:
   candidates: list[Path] = []
   if realdata_dir.is_dir():
-    for seg_dir in sorted(realdata_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+    def _safe_mtime(p: Path) -> float:
+      try:
+        return p.stat().st_mtime
+      except OSError:
+        return -1.0
+
+    for seg_dir in sorted(realdata_dir.iterdir(), key=_safe_mtime, reverse=True):
       if not seg_dir.is_dir():
         continue
       for fname in ("rlog.zst", "rlog", "qlog.zst", "qlog"):
         f = seg_dir / fname
-        if f.is_file() and f.stat().st_size > 50_000:
-          candidates.append(f)
-          break
+        try:
+          if f.is_file() and f.stat().st_size > 50_000:
+            candidates.append(f)
+            break
+        except OSError:
+          continue
       if len(candidates) >= max_segments:
         break
 

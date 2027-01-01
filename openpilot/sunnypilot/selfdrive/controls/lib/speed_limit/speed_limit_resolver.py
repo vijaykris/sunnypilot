@@ -181,12 +181,14 @@ class SpeedLimitResolver:
     route_ahead_ms = 0.
     route_ahead_dist = 0.
     if speed_limit > 0. and self._tomtom_client is not None and hasattr(self._tomtom_client, "lookup_ahead_drop_mph"):
+      # Keep an already-latched predictive glide active if driver signals a lane change mid-glide
+      glide_latched = self._route_glide_latched_limit > 0.
       drop = self._tomtom_client.lookup_ahead_drop_mph(
         lat=float(gps_data.latitude),
         lon=float(gps_data.longitude),
         heading_deg=heading_deg,
         road_name=road_name,
-        blinker_on=blinker_on,
+        blinker_on=(blinker_on and not glide_latched),
       )
       if drop is not None:
         route_ahead_ms = float(drop[0]) * CV.MPH_TO_MS

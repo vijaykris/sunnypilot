@@ -139,7 +139,7 @@ DEFAULT_WIDE_FOCAL = 567.0
 DEFAULT_CAM_HEIGHT_M = 1.22
 MAX_JSON_BODY_BYTES = 65536
 MAX_SSE_CLIENTS = 4
-_FILE_IO_LOCK = threading.Lock()
+_FILE_IO_LOCK = threading.RLock()
 
 
 def _mat3_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
@@ -471,51 +471,53 @@ def upsert_sign(
   hdg_f = round(float(heading_deg) % 360.0, 1) if heading_deg is not None else None
   now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
-  rows = load_sign_map(path)
-  for r in rows:
-    try:
-      dist = _haversine_m(lat_f, lon_f, float(r["lat"]), float(r["lon"]))
-    except Exception:
-      continue
-    r_hdg = r.get("heading_deg")
-    hdg_ok = (hdg_f is None or r_hdg is None or _angular_diff_deg(hdg_f, float(r_hdg)) <= SIGN_DEDUP_HDG_DEG)
-    if dist <= SIGN_DEDUP_DIST_M and hdg_ok:
-      r["speed_mph"] = mph
-      r["lat"] = round(lat_f, 6)
-      r["lon"] = round(lon_f, 6)
-      if hdg_f is not None:
-        r["heading_deg"] = hdg_f
-      if road_name:
-        r["road_name"] = road_name
-      r["source"] = source
-      r["updated_at"] = now_iso
-      r["seen_count"] = int(r.get("seen_count", 1)) + 1
-      _save_sign_map(rows, path)
-      return r
+  with _FILE_IO_LOCK:
+    rows = load_sign_map(path)
+    for r in rows:
+      try:
+        dist = _haversine_m(lat_f, lon_f, float(r["lat"]), float(r["lon"]))
+      except Exception:
+        continue
+      r_hdg = r.get("heading_deg")
+      hdg_ok = (hdg_f is None or r_hdg is None or _angular_diff_deg(hdg_f, float(r_hdg)) <= SIGN_DEDUP_HDG_DEG)
+      if dist <= SIGN_DEDUP_DIST_M and hdg_ok:
+        r["speed_mph"] = mph
+        r["lat"] = round(lat_f, 6)
+        r["lon"] = round(lon_f, 6)
+        if hdg_f is not None:
+          r["heading_deg"] = hdg_f
+        if road_name:
+          r["road_name"] = road_name
+        r["source"] = source
+        r["updated_at"] = now_iso
+        r["seen_count"] = int(r.get("seen_count", 1)) + 1
+        _save_sign_map(rows, path)
+        return r
 
-  entry: dict[str, Any] = {
-    "id": uuid.uuid4().hex[:10],
-    "speed_mph": mph,
-    "lat": round(lat_f, 6),
-    "lon": round(lon_f, 6),
-    "heading_deg": hdg_f,
-    "road_name": road_name,
-    "source": source,
-    "seen_count": 1,
-    "updated_at": now_iso,
-  }
-  rows.append(entry)
-  _save_sign_map(rows, path)
-  return entry
+    entry: dict[str, Any] = {
+      "id": uuid.uuid4().hex[:10],
+      "speed_mph": mph,
+      "lat": round(lat_f, 6),
+      "lon": round(lon_f, 6),
+      "heading_deg": hdg_f,
+      "road_name": road_name,
+      "source": source,
+      "seen_count": 1,
+      "updated_at": now_iso,
+    }
+    rows.append(entry)
+    _save_sign_map(rows, path)
+    return entry
 
 
 def delete_sign(sign_id: str, path: Path = DEFAULT_SIGN_MAP_PATH) -> bool:
-  rows = load_sign_map(path)
-  new_rows = [r for r in rows if str(r.get("id", "")) != sign_id]
-  if len(new_rows) == len(rows):
-    return False
-  _save_sign_map(new_rows, path)
-  return True
+  with _FILE_IO_LOCK:
+    rows = load_sign_map(path)
+    new_rows = [r for r in rows if str(r.get("id", "")) != sign_id]
+    if len(new_rows) == len(rows):
+      return False
+    _save_sign_map(new_rows, path)
+    return True
 
 
 MANIFEST_JSON = json.dumps({
@@ -3086,7 +3088,7 @@ class TripTracker:
       if self._last_t is None:
         self._last_t = t
         return None
-      dt = min(1.5, max(0.0, t - self._last_t))
+      dt = min(3.5, max(0.0, t - self._last_t))
       self._last_t = t
       v_mph = float(snap.get("v_ego_mph") or 0.0)
       gear = str(snap.get("gear") or "P").upper()
@@ -3702,6 +3704,7 @@ class RoadTripBridge:
     m = str(mode or "").strip().lower()
     if m not in ROADTRIP_MODES:
       raise ValueError("invalid mode")
+    self._load_config()
     with self._lock:
       self._mode = m
       hub_url, token, proxy = self._hub_url, self._token, self._proxy
@@ -3716,6 +3719,8 @@ class RoadTripBridge:
         except Exception:
           pass
         tmp.replace(self.config_path)
+        with self._lock:
+          self._config_mtime_ns = self.config_path.stat().st_mtime_ns
       except Exception:
         pass
     return self.status()
@@ -3854,6 +3859,7 @@ class RoadTripBridge:
         stop_event.wait(15.0)
         if stop_event.is_set():
           break
+        self._load_config()
         with self._lock:
           configured = bool(self._hub_url and self._token)
           mode = self._mode
@@ -4124,8 +4130,6 @@ class CompanionState:
       self.touch_client("live")
     with self._lock:
       snap = dict(self._snapshot)
-      if self._webrtc_active:
-        self._webrtc_last_ping = time.monotonic()
     if self._telemetry_fn is not None:
       try:
         snap.update(self._telemetry_fn())
@@ -4678,6 +4682,26 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
     "wide_f": DEFAULT_WIDE_FOCAL, "wide_w": DEFAULT_CAM_WIDTH, "wide_h": DEFAULT_CAM_HEIGHT,
     "resolved": False,
   }
+  def _read_hybrid_shm_patch() -> dict[str, Any]:
+    try:
+      hud = json.loads(state.hybrid_shm_path.read_text(encoding="utf-8"))
+      if (time.monotonic() - float(hud.get("t", -999.0))) <= 1.5:
+        return {
+          "hv_kw": float(hud.get("kw", 0.0)),
+          "ev_soc_pct": hud.get("soc"),
+          "engine_rpm": int(hud.get("rpm", 0)),
+          "brake_pad": bool(hud.get("pad", False)),
+          "ev_ramp_active": bool(hud.get("ev_ramp", False)),
+          "assist_reason": str(hud.get("assist_reason", "") or ""),
+        }
+    except Exception:
+      pass
+    return {
+      "hv_kw": None,
+      "ev_ramp_active": False,
+      "assist_reason": "",
+    }
+
   calib_seen_once = False
   while not stop_event.is_set():
     mode, sleep_s = state.desired_poll_mode()
@@ -4710,6 +4734,7 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
           lmd = sm["liveMapDataSP"]
           idle_patch["road_name"] = str(getattr(lmd, "roadName", "") or "")
           idle_patch["osm_speed_limit_mph"] = round(float(lmd.speedLimit) * CV.MS_TO_MPH) if lmd.speedLimitValid else 0
+        idle_patch.update(_read_hybrid_shm_patch())
         if idle_patch:
           state.update_snapshot(idle_patch)
         state.check_webrtc_watchdog()
@@ -4916,23 +4941,7 @@ def _telemetry_poller(state: CompanionState, stop_event: threading.Event) -> Non
       except Exception:
         pass
 
-    try:
-      hud = json.loads(state.hybrid_shm_path.read_text(encoding="utf-8"))
-      if (time.monotonic() - float(hud.get("t", -999.0))) <= 1.5:
-        patch["hv_kw"] = float(hud.get("kw", 0.0))
-        patch["ev_soc_pct"] = hud.get("soc")
-        patch["engine_rpm"] = int(hud.get("rpm", 0))
-        patch["brake_pad"] = bool(hud.get("pad", False))
-        patch["ev_ramp_active"] = bool(hud.get("ev_ramp", False))
-        patch["assist_reason"] = str(hud.get("assist_reason", "") or "")
-      else:
-        patch["hv_kw"] = None
-        patch["ev_ramp_active"] = False
-        patch["assist_reason"] = ""
-    except Exception:
-      patch["hv_kw"] = None
-      patch["ev_ramp_active"] = False
-      patch["assist_reason"] = ""
+    patch.update(_read_hybrid_shm_patch())
 
     if patch or scene_patch:
       state.update_snapshot(patch, scene_patch or None)
