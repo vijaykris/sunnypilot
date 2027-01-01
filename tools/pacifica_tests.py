@@ -4142,6 +4142,35 @@ def test_local_sla_and_engage_speed_limit_adoption(env):
   assert "self.limit_solutions[SpeedLimitSource.map] = next_speed_limit" not in slr_src
 
 
+def test_v6_bookmark_forcedecel_and_cancel_burst_safety(env):
+  import types
+
+  # 1. Companion auto V6-start bookmark does NOT publish cereal userBookmark, and manual bookmark sets valid=True
+  comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")
+  assert 'msg = messaging.new_message("userBookmark", valid=True)' in comp_src
+  assert 'self.add_bookmark(note=f"v6_start:{v6_ev[\'cause\']}", publish_cereal=False)' in comp_src
+
+  # 2. selfdrived ignores userBookmark validity so a bookmark can never trigger a permanent commIssue
+  sd_src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text(encoding="utf-8")
+  assert "ignore_valid=ignore + ['userBookmark']" in sd_src
+
+  # 3. LongitudinalPlannerSP holds v_cruise_cluster on stock-ACC forceDecel (never passes v_cruise=0.0 into ICBM)
+  lp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py").read_text(encoding="utf-8")
+  assert "if not self.openpilot_longitudinal and v_cruise <= 0.0 and v_cruise_cluster > 0.0:" in lp_src
+
+  # 4. ICBM refuses to command decrease when LP_SP.vTarget == 0.0 (e.g. forceDecel / uninitialized)
+  icbm_ctrl_src = (
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/controller.py"
+  ).read_text(encoding="utf-8")
+  assert "if LP_SP.vTarget < (self.v_cruise_min * ms_conv * 0.5):" in icbm_ctrl_src
+
+  # 5. Chrysler CarController gates cancel on CAN counter guard and caps continuous cancel bursts
+  cc_src = (REPO_ROOT / "opendbc_repo/opendbc/car/chrysler/carcontroller.py").read_text(encoding="utf-8")
+  assert "self._cancel_burst_count >= 8" in cc_src
+  assert "self.frame >= self._cancel_backoff_until_frame" in cc_src
+  assert "and CS.button_counter != self._last_tx_btn_counter" in cc_src
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -4168,6 +4197,7 @@ def main():
     test_round6_audit_regressions,
     test_round7_audit_regressions,
     test_local_sla_and_engage_speed_limit_adoption,
+    test_v6_bookmark_forcedecel_and_cancel_burst_safety,
   ]
   for fn in tests:
     fn(env)

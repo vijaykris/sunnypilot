@@ -72,6 +72,10 @@ class LongitudinalPlannerSP:
     CS = sm['carState']
     v_cruise_cluster_kph = min(CS.vCruiseCluster, V_CRUISE_MAX)
     v_cruise_cluster = v_cruise_cluster_kph * CV.KPH_TO_MS
+    # On stock-ACC + ICBM cars, controlsState.forceDecel (3 s soft-disable alert) sets v_cruise=0.0,
+    # which would cause ICBM to spam ACC_Decel down to 20 mph on the highway. Hold cluster speed instead.
+    if not self.openpilot_longitudinal and v_cruise <= 0.0 and v_cruise_cluster > 0.0:
+      v_cruise = v_cruise_cluster
 
     long_enabled = sm['carControl'].enabled
     long_override = sm['carControl'].cruiseControl.override

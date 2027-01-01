@@ -41,6 +41,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self._last_tx_btn_counter = -1
     self._ad_btn_frame = 0
     self._ad_pulse_active = False
+    self._cancel_burst_count = 0
+    self._cancel_backoff_until_frame = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, CC, CC_SP, CS)
@@ -49,16 +51,28 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
 
     lkas_active = CC.latActive and self.lkas_control_bit_prev
 
+    if not CC.cruiseControl.cancel:
+      self._cancel_burst_count = 0
+      self._cancel_backoff_until_frame = 0
+
     # cruise buttons (cancel/resume always take priority and record TX counter)
     if (self.frame - self.last_button_frame) * DT_CTRL > 0.05:
       das_bus = 2 if self.CP.carFingerprint in RAM_CARS else 0
 
-      # ACC cancellation
-      if CC.cruiseControl.cancel:
+      # ACC cancellation (respect CAN counter guard & cap continuous burst so Chrysler ACC never faults)
+      if (
+        CC.cruiseControl.cancel
+        and CS.button_counter != self._last_tx_btn_counter
+        and self.frame >= self._cancel_backoff_until_frame
+      ):
         self.last_button_frame = self.frame
         self._last_tx_btn_counter = CS.button_counter
         btn_sent_this_frame = True
         can_sends.append(chryslercan.create_cruise_buttons(self.packer, CS.cruise_btns, CS.button_counter + 1, das_bus, cancel=True))
+        self._cancel_burst_count += 1
+        if self._cancel_burst_count >= 8:
+          self._cancel_burst_count = 0
+          self._cancel_backoff_until_frame = self.frame + 200  # 2.0 s cooldown if Chrysler refuses cancel
 
       # ACC resume from standstill (respect shared CAN counter guard to avoid duplicate TX)
       elif CC.cruiseControl.resume and CS.button_counter != self._last_tx_btn_counter:

@@ -55,13 +55,17 @@ class IntelligentCruiseButtonManagement:
     speed_conv = CV.MS_TO_KPH if self.is_metric else CV.MS_TO_MPH
     ms_conv = CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS
 
-    self.v_target_ms_last = apply_hysteresis(LP_SP.vTarget, self.v_target_ms_last, HYST_GAP * ms_conv)
-
-    self.v_target = round(self.v_target_ms_last * speed_conv)
     self.v_cruise_min = get_minimum_set_speed(self.is_metric)
+    self.v_cruise_cluster = round(CS.cruiseState.speedCluster * speed_conv)
+    # Never let a zero/uninitialized vTarget (e.g. forceDecel during soft-disable) spam ACC_Decel to 20 mph
+    if LP_SP.vTarget < (self.v_cruise_min * ms_conv * 0.5):
+      self.v_target_ms_last = float(CS.cruiseState.speedCluster)
+      self.v_target = self.v_cruise_cluster
+      return
+    self.v_target_ms_last = apply_hysteresis(LP_SP.vTarget, self.v_target_ms_last, HYST_GAP * ms_conv)
+    self.v_target = round(self.v_target_ms_last * speed_conv)
     if not self.is_metric and speed_cap_mph is not None:
       self.v_target = min(self.v_target, max(self.v_cruise_min, int(speed_cap_mph)))
-    self.v_cruise_cluster = round(CS.cruiseState.speedCluster * speed_conv)
 
   def update_state_machine(self) -> custom.IntelligentCruiseButtonManagement.SendButtonState:
     self.pre_active_timer = max(0, self.pre_active_timer - 1)

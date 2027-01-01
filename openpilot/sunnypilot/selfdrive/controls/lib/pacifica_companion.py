@@ -4123,7 +4123,7 @@ class CompanionState:
         return ("live", 0.5)
     return ("idle", 2.0)
 
-  def add_bookmark(self, note: str = "manual") -> dict[str, Any]:
+  def add_bookmark(self, note: str = "manual", *, publish_cereal: bool = True) -> dict[str, Any]:
     with self._lock:
       snap = dict(self._snapshot)
     entry: dict[str, Any] = {
@@ -4154,12 +4154,12 @@ class CompanionState:
       pass
     if self._bookmark_fn is not None:
       self._bookmark_fn(entry)
-    else:
+    elif publish_cereal:
       try:
         import openpilot.cereal.messaging as messaging
         if self._bookmark_pm is None:
           self._bookmark_pm = messaging.PubMaster(["userBookmark"])
-        msg = messaging.new_message("userBookmark")
+        msg = messaging.new_message("userBookmark", valid=True)
         self._bookmark_pm.send("userBookmark", msg)
       except Exception:
         pass
@@ -4326,7 +4326,7 @@ class CompanionState:
     self.timeline.update(snap_copy, trip_miles=float(self.trip.summary()["trip_miles"]))
     if v6_ev is not None:
       try:
-        self.add_bookmark(note=f"v6_start:{v6_ev['cause']}")
+        self.add_bookmark(note=f"v6_start:{v6_ev['cause']}", publish_cereal=False)
       except Exception:
         pass
 
