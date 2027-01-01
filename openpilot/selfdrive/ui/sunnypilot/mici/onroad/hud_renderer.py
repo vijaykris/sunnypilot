@@ -147,6 +147,8 @@ class HudRendererSP(HudRenderer):
         rem_cd = float(raw_cd.get("rem_s", 0.0))
         if (now - ts_cd) <= 0.6 and rem_cd > 0.0:
           self._sla_countdown = raw_cd
+          # Wake mici screen from OnroadScreenOff (0% brightness) so driver always sees 3-2-1 overlay
+          ui_state.reset_onroad_sleep_timer()
         else:
           self._sla_countdown = None
       except Exception:

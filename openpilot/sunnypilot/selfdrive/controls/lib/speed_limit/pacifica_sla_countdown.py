@@ -212,6 +212,7 @@ class HighwaySpeedCountdown:
     raw_limit_mph: float,
     target_mph: int,
     physical_cluster_mph: int | None = None,
+    v_ego_mph: float | None = None,
     blinking: bool = False,
     cancel_btn_pressed: bool = False,
     curve_active: bool = False,
@@ -391,6 +392,42 @@ class HighwaySpeedCountdown:
       or now < self.quiet_until_t
       or (is_highway and delta >= MIN_DELTA_MPH)
     )
+
+    # Instant upward jump when driver is already accelerating past old cruise on gas (e.g. expressway merge 25 -> 61 mph)
+    accel_merge_up = (
+      is_highway
+      and valid_cluster
+      and target_mph > v_cruise_cluster_mph
+      and delta >= MIN_DELTA_MPH
+      and not curve_active
+      and now >= self.quiet_until_t
+      and (self.suppressed_target_mph is None or target_mph != self.suppressed_target_mph)
+      and (now - self.last_manual_change_t) >= MANUAL_CRUISE_HOLD_S
+      and (now - self.last_cancel_t) >= POST_CANCEL_COOLDOWN_S
+      and (long_override or (v_ego_mph is not None and float(v_ego_mph) >= v_cruise_cluster_mph + 3.0))
+    )
+    if accel_merge_up:
+      self.state = "applying"
+      self.applying_from_mph = dash_mph
+      self.applying_target_mph = int(target_mph)
+      self.applying_start_t = now
+      self.applying_last_progress_t = now
+      self.applying_best_err = abs(self.applying_target_mph - dash_mph)
+      self._vcruise_synced = abs(v_cruise_cluster_mph - self.applying_target_mph) <= 1
+      self._vcruise_synced_mph = int(v_cruise_cluster_mph) if self._vcruise_synced else None
+      self._dash_close_since_t = -1.0
+      self.chime_triggered = False
+      self._clear_shm()
+      sync_sla = not self._vcruise_synced
+      return CountdownOutput(
+        state="applying",
+        target_v_ms=float(self.applying_target_mph) * CV.MPH_TO_MS,
+        suppress_sla=(not sync_sla),
+        sync_sla_active=sync_sla,
+        from_mph=self.applying_from_mph,
+        to_mph=self.applying_target_mph,
+        rem_s=0.0,
+      )
 
     stable_req = STABLE_AFTER_CANCEL_S if self.last_cancel_t > 0.0 else STABLE_NORMAL_S
     can_start = (

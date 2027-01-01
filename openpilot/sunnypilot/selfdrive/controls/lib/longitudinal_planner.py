@@ -147,6 +147,7 @@ class LongitudinalPlannerSP:
         raw_limit_mph=raw_lim_mph,
         target_mph=target_lim_mph,
         physical_cluster_mph=phys_cluster_mph,
+        v_ego_mph=float(v_ego * CV.MS_TO_MPH),
         blinking=bool(CS.leftBlinker or CS.rightBlinker),
         cancel_btn_pressed=cancel_btn,
         curve_active=curve_active,

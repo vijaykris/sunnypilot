@@ -193,6 +193,17 @@ class SpeedLimitResolver:
       if drop is not None:
         route_ahead_ms = float(drop[0]) * CV.MPH_TO_MS
         route_ahead_dist = float(drop[1])
+      elif hasattr(self._tomtom_client, "lookup_ahead_rise_mph"):
+        rise = self._tomtom_client.lookup_ahead_rise_mph(
+          lat=float(gps_data.latitude),
+          lon=float(gps_data.longitude),
+          heading_deg=heading_deg,
+          road_name=road_name,
+          blinker_on=blinker_on,
+        )
+        if rise is not None:
+          route_ahead_ms = float(rise[0]) * CV.MPH_TO_MS
+          route_ahead_dist = float(rise[1])
     next_speed_limit = map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.
 
     self._calculate_map_data_limits(
@@ -220,7 +231,7 @@ class SpeedLimitResolver:
     self.limit_solutions[SpeedLimitSource.map] = speed_limit
     self.distance_solutions[SpeedLimitSource.map] = 0.
 
-    # Predictive speed-drop glide along active TomTom route (smooth regen decel, latched to prevent ping-pong)
+    # Predictive speed-limit pre-trigger along active TomTom route (~3.5 s before sign so 3-2-1 finishes AT the sign!)
     if route_ahead_limit > 0. and speed_limit > 0. and route_ahead_limit < speed_limit:
       already_latched = (
         self._route_glide_latched_limit > 0.
@@ -236,13 +247,21 @@ class SpeedLimitResolver:
         glide_time = (route_ahead_limit - self.v_ego) / ROUTE_GLIDE_DECEL_ACC
         glide_dist = min(
           ROUTE_GLIDE_MAX_DIST_M,
-          self.v_ego * glide_time + 0.5 * ROUTE_GLIDE_DECEL_ACC * glide_time ** 2,
+          max(self.v_ego * 3.5, self.v_ego * glide_time + 0.5 * ROUTE_GLIDE_DECEL_ACC * glide_time ** 2),
         )
         if route_ahead_distance <= glide_dist:
           self._route_glide_latched_limit = route_ahead_limit
           self.limit_solutions[SpeedLimitSource.map] = route_ahead_limit
           self.distance_solutions[SpeedLimitSource.map] = route_ahead_distance
           return
+    elif route_ahead_limit > speed_limit and speed_limit > 0. and self.v_ego >= 5.0:
+      # Start 3-2-1 countdown ~3.5 s before entering a higher-speed road (e.g. expressway merge)
+      pre_rise_dist = min(180.0, max(35.0, self.v_ego * 3.5))
+      if route_ahead_distance <= pre_rise_dist:
+        self._route_glide_latched_limit = 0.
+        self.limit_solutions[SpeedLimitSource.map] = route_ahead_limit
+        self.distance_solutions[SpeedLimitSource.map] = route_ahead_distance
+        return
     self._route_glide_latched_limit = 0.
     # Intentionally do NOT apply unfiltered OSM map_data.speedLimitAhead here:
     # OSM ahead tags bypass TomTom/VDOT/Personal verification and can inject bad/exit-ramp drops

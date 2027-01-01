@@ -397,6 +397,44 @@ class TomTomRouteSpeedMap:
           return (float(cand_mph), round(max(0.0, ahead_m), 1))
     return None
 
+  def lookup_upcoming_rise(
+    self,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    max_lookahead_m: float = 180.0,
+    min_rise_mph: float = ROUTE_AHEAD_MIN_DROP_MPH,
+    min_persist_m: float = ROUTE_AHEAD_MIN_PERSIST_M,
+  ) -> tuple[float, float] | None:
+    """Return (higher_mph, distance_m) for a qualifying persistent speed-limit rise ahead on-route."""
+    cur_mph, idx, t, _any_d = self._locate(lat, lon, heading_deg)
+    if cur_mph is None or idx < 0:
+      return None
+    segs = self.segments
+    cm0 = segs[idx][6]
+    cm1 = segs[idx][7]
+    car_m = cm0 + t * (cm1 - cm0)
+    n = len(segs)
+    for j in range(idx + 1, n):
+      seg_start = segs[j][6]
+      ahead_m = seg_start - car_m
+      if ahead_m > max_lookahead_m:
+        break
+      cand_mph = segs[j][5]
+      if cand_mph is None or cand_mph < (cur_mph + min_rise_mph):
+        continue
+      persist_m = 0.0
+      k = j
+      while k < n:
+        kmph = segs[k][5]
+        if kmph is None or kmph < cand_mph:
+          break
+        persist_m += segs[k][7] - segs[k][6]
+        if persist_m >= min_persist_m:
+          return (float(cand_mph), round(max(0.0, ahead_m), 1))
+        k += 1
+    return None
+
   def _exit_zone_confirmed(
     self,
     car_m: float,
@@ -981,6 +1019,26 @@ class TomTomSpeedLimitClient:
     if route_map is None:
       return None
     return route_map.lookup_upcoming_drop(lat, lon, heading_deg)
+
+  def lookup_ahead_rise_mph(
+    self,
+    *,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    road_name: str,
+    blinker_on: bool = False,
+  ) -> tuple[float, float] | None:
+    """Non-blocking RAM read for an upcoming persistent speed-limit rise (~3.5 s ahead) on active TomTom route."""
+    if not self.api_key or blinker_on:
+      return None
+    if _has_excluded_token((road_name or "").strip()):
+      return None
+    with self._lock:
+      route_map = self._route_map
+    if route_map is None:
+      return None
+    return route_map.lookup_upcoming_rise(lat, lon, heading_deg)
 
   def lookup_upcoming_curve_ms(
     self,

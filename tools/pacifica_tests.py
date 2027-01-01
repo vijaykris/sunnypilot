@@ -4170,6 +4170,64 @@ def test_v6_bookmark_forcedecel_and_cancel_burst_safety(env):
   assert "self.frame >= self._cancel_backoff_until_frame" in cc_src
   assert "and CS.button_counter != self._last_tx_btn_counter" in cc_src
 
+  # 6. mici HUD wakes screen from OnroadScreenOff when 3-2-1 countdown is active (and stays pure ASCII)
+  hud_src = (REPO_ROOT / "openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py").read_text(encoding="utf-8")
+  assert all(ord(c) < 128 for c in hud_src), "hud_renderer.py must remain pure ASCII"
+  assert "ui_state.reset_onroad_sleep_timer()" in hud_src
+
+  # 7. Expressway merge (25 -> 61 mph while accelerating on gas / vEgo > vCruise+3) applies IMMEDIATELY (no 3.5 s lag)
+  import tempfile
+  cd_mod = _load_module(
+    "pacifica_sla_cd_merge",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/pacifica_sla_countdown.py",
+  )
+  with tempfile.TemporaryDirectory() as td:
+    now = [300.0]
+    cd = cd_mod.HighwaySpeedCountdown(
+      countdown_path=Path(td) / "cd.json",
+      cancel_path=Path(td) / "cancel",
+      clock_fn=lambda: now[0],
+    )
+    out = cd.update(
+      enabled=True, long_enabled=True, long_override=True,
+      v_cruise_cluster_mph=25, physical_cluster_mph=25, v_ego_mph=47.6,
+      raw_limit_mph=55.0, target_mph=61, blinking=True,
+    )
+    assert out.state == "applying" and out.sync_sla_active is True and round(out.target_v_ms * MS_TO_MPH) == 61
+    # Curve active still blocks upward merge jump
+    cd_c = cd_mod.HighwaySpeedCountdown(
+      countdown_path=Path(td) / "cd2.json",
+      cancel_path=Path(td) / "cancel2",
+      clock_fn=lambda: now[0],
+    )
+    out_c = cd_c.update(
+      enabled=True, long_enabled=True, long_override=True,
+      v_cruise_cluster_mph=25, physical_cluster_mph=25, v_ego_mph=40.0,
+      raw_limit_mph=55.0, target_mph=61, curve_active=True,
+    )
+    assert out_c.state == "idle"
+
+  # 8. TomTom route-corridor pre-rise lookahead triggers ~3.5 s before entering faster speed zone
+  tt_mod = _load_module(
+    "tomtom_rise_mod",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tomtom_speed_limit.py",
+  )
+  # Build a straight north route: 100 m @ 35 mph followed by 250 m @ 55 mph
+  pts = [{"latitude": 36.8500 + i * 0.00045, "longitude": -76.2000} for i in range(8)]
+  fake_route = {
+    "routes": [{
+      "legs": [{"points": pts}],
+      "sections": [
+        {"sectionType": "SPEED_LIMIT", "startPointIndex": 0, "endPointIndex": 2, "maxSpeedLimitInKmh": 56},
+        {"sectionType": "SPEED_LIMIT", "startPointIndex": 2, "endPointIndex": 7, "maxSpeedLimitInKmh": 89},
+      ],
+    }]
+  }
+  rmap = tt_mod.parse_tomtom_route_speed_limits(fake_route, pts[-1]["latitude"], pts[-1]["longitude"])
+  assert rmap is not None
+  rise = rmap.lookup_upcoming_rise(pts[0]["latitude"], pts[0]["longitude"], 0.0)
+  assert rise is not None and rise[0] == 55.0 and 50.0 <= rise[1] <= 120.0, f"Unexpected pre-rise: {rise}"
+
 
 def main():
   env = _install_stubs()
