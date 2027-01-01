@@ -1526,9 +1526,12 @@ export class RealityView {
     const d = this.sceneData || {};
     const th = THEMES[this.themeName];
 
-    const vMph = Number(d.v_ego_mph || 0);
+    const rawV = Number(d.v_ego_mph);
+    const vMph = Number.isFinite(rawV) ? Math.max(0, rawV) : 0;
+    if (!Number.isFinite(this.smoothVEgo)) this.smoothVEgo = vMph;
     this.smoothVEgo = lerp(this.smoothVEgo, vMph, clamp(dt * 6.0, 0, 1));
     const vMs = this.smoothVEgo * 0.44704;
+    if (!Number.isFinite(this.scrollDist)) this.scrollDist = 0;
     this.scrollDist += vMs * dt;
     const ageS = this.demoMode ? 0 : (this.lastSceneTs > 0 ? clamp((nowMs - this.lastSceneTs) / 1000.0, 0, 0.25) : 0);
 
@@ -1616,7 +1619,8 @@ export class RealityView {
 
     const leads = Array.isArray(d.leads) ? d.leads : [];
     const tracks = Array.isArray(d.tracks) ? d.tracks : [];
-    const primaryLead = leads.find(l => l.primary) || leads[0] || null;
+    const primaryIdx = leads.length ? Math.max(0, leads.findIndex(l => l.primary)) : -1;
+    const primaryLead = primaryIdx >= 0 ? leads[primaryIdx] : null;
     const maxPathFwd = primaryLead ? clamp(Number(primaryLead.x) - 3.6, 8.0, 96.0) : 78.0;
     updateRibbonVertices(
       this.pathGeo, 56, 1, pathCenter,
@@ -1628,7 +1632,13 @@ export class RealityView {
     const aTarget = d.a_target != null ? Number(d.a_target) : 0;
     const assistReason = String(d.assist_reason || '');
     const isParked = String(d.gear || 'P').toUpperCase() === 'P';
-    const isStopping = !isParked && Boolean(d.should_stop || assistReason === 'red_light_stop' || assistReason === 'queue_slow');
+    const isStopping = !isParked && Boolean(
+      d.should_stop
+      || assistReason === 'red_light_stop'
+      || assistReason === 'red_light_coast'
+      || assistReason === 'lead_vanished_stop'
+      || assistReason === 'queue_slow'
+    );
     const isBraking = isStopping || aTarget < -0.6 || (primaryLead && Number(primaryLead.a || 0) < -1.8);
     const isEvAccel = !isBraking && aTarget > 0.35 && rpm < 400;
     const tgtCore = isBraking ? (isStopping ? th.pathStop : th.pathWarn) : (isEvAccel ? th.pathAccel : th.pathCore);
@@ -1788,6 +1798,7 @@ export class RealityView {
     this.camera.lookAt(this.cameraTarget);
 
     this.renderer.render(this.scene, this.camera);
-    this._updateLeadTag(primaryLead, this.leadPool[0], this.smoothVEgo);
+    const primaryMesh = (primaryIdx >= 0 && this.leadPool[primaryIdx]) ? this.leadPool[primaryIdx] : this.leadPool[0];
+    this._updateLeadTag(primaryLead, primaryMesh, this.smoothVEgo);
   }
 }

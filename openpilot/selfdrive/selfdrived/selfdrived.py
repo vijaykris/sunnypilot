@@ -118,6 +118,8 @@ class SelfdriveD:
     self._can_hyd_brake: int = 0
     self._can_hyd_ts: float = 0.0
     self._hybrid_hud_write_t: float = 0.0
+    self._assist_reason_latch: str = ""
+    self._assist_reason_latch_until: float = 0.0
     self._can_engine_rpm: int = 0
     self._can_rpm_ts: float = 0.0
 
@@ -258,6 +260,13 @@ class SelfdriveD:
     if self.startup_event is not None:
       self.events.add(self.startup_event)
       self.startup_event = None
+
+    # Keep non-conflated Chrysler CAN socket drained during init/passive so boot never dumps a multi-second backlog
+    if self.can_sock is not None and (not self.initialized or self.CP.passive):
+      try:
+        messaging.drain_sock_raw(self.can_sock)
+      except Exception:
+        pass
 
     # Don't add any more events if not initialized
     if not self.initialized:
@@ -638,8 +647,10 @@ class SelfdriveD:
                 self._can_hyd_brake = int(m.dat[1])
                 self._can_hyd_ts = now_t
               elif m.address == 0x108 and len(m.dat) >= 2:
-                self._can_engine_rpm = int.from_bytes(m.dat[0:2], "big")
-                self._can_rpm_ts = now_t
+                raw_rpm = int.from_bytes(m.dat[0:2], "big")
+                if raw_rpm < 0xFFFE and raw_rpm <= 9000:
+                  self._can_engine_rpm = raw_rpm
+                  self._can_rpm_ts = now_t
         except Exception:
           pass
         if self._can_hv_kw is not None and (now_t - self._can_hv_kw_ts) <= 0.6:
@@ -673,7 +684,17 @@ class SelfdriveD:
         lead_yrel=float(lead.yRel) if lead is not None else 0.0,
         lead_prob=float(lead.modelProb) if lead is not None else 0.0,
       )
-      if hv_kw is not None and (now_t - self._hybrid_hud_write_t) >= 0.2:
+      cur_reason = str(acc_assist.reason or "")
+      force_hud_write = False
+      if cur_reason in ("red_light_coast", "lead_vanished_stop"):
+        if self._assist_reason_latch != cur_reason:
+          force_hud_write = True
+        self._assist_reason_latch = cur_reason
+        self._assist_reason_latch_until = now_t + 1.8
+      elif now_t >= self._assist_reason_latch_until:
+        self._assist_reason_latch = ""
+      hud_reason = cur_reason or self._assist_reason_latch
+      if hv_kw is not None and (force_hud_write or (now_t - self._hybrid_hud_write_t) >= 0.2):
         self._hybrid_hud_write_t = now_t
         try:
           payload = {
@@ -683,7 +704,7 @@ class SelfdriveD:
             "rpm": self._can_engine_rpm,
             "pad": bool(self._can_hyd_brake > 0 and (now_t - self._can_hyd_ts) <= 0.6),
             "ev_ramp": bool(acc_assist.popup_target_mph is not None),
-            "assist_reason": str(acc_assist.reason or ""),
+            "assist_reason": hud_reason,
           }
           tmp_path = HYBRID_HUD_SHM_PATH.with_suffix(".tmp")
           tmp_path.write_text(json.dumps(payload), encoding="utf-8")

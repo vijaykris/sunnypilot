@@ -1776,7 +1776,7 @@ def test_pacifica_companion_and_personal_signs():
 
       sd_src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text(encoding="utf-8")
       assert '"ev_ramp": bool(acc_assist.popup_target_mph is not None)' in sd_src
-      assert '"assist_reason": str(acc_assist.reason or "")' in sd_src
+      assert '"assist_reason": hud_reason' in sd_src
 
       for tok in ("longitudinalPlan", "selfdriveStateSP"):
         assert f'"{tok}"' in comp_src, f"pacifica_companion.py missing {tok}"
@@ -3858,6 +3858,122 @@ def test_round5_audit_regressions(env):
   assert ad._pulse_rem_s == 0.0 and ad._pulse_dir == 0 and ad._awaiting_feedback is False and ad._bars_before_pulse is None
 
 
+def test_round6_audit_regressions(env):
+  import os
+  import subprocess
+  import tempfile
+
+  # 1. selfdrived drains can_sock via drain_sock_raw during init/passive, filters 0x108 FCA SNA (0xFFFF), and latches assist_reason
+  sd_src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text(encoding="utf-8")
+  assert "messaging.drain_sock_raw(self.can_sock)" in sd_src
+  assert sd_src.index("messaging.drain_sock_raw(self.can_sock)") < sd_src.index("if not self.initialized:")
+  assert "if raw_rpm < 0xFFFE and raw_rpm <= 9000:" in sd_src
+  assert 'if cur_reason in ("red_light_coast", "lead_vanished_stop"):' in sd_src
+  assert "self._assist_reason_latch_until = now_t + 1.8" in sd_src
+
+  # 2. SoftwareUpdateManager invalidates /data/safe_staging/finalized/.overlay_consistent on fast-forward
+  comp_mod = _load_module(
+    "openpilot.sunnypilot.selfdrive.controls.lib.pacifica_companion",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py",
+  )
+  OLD_SHA = "1" * 40
+  NEW_SHA = "2" * 40
+  with tempfile.TemporaryDirectory() as td:
+    td_p = Path(td)
+    repo = td_p / "repo"
+    repo.mkdir()
+    (repo / "prebuilt").write_text("ok")
+    (repo / "a.py").write_text("x = 1\n")
+    staging = td_p / "staging"
+    fin = staging / "finalized"
+    fin.mkdir(parents=True)
+    cons_flag = fin / ".overlay_consistent"
+    cons_flag.write_text("")
+    old_env = os.environ.get("UPDATER_STAGING_ROOT")
+    os.environ["UPDATER_STAGING_ROOT"] = str(staging)
+    try:
+      def _run_ok(cmd, timeout=15):
+        if "rev-parse" in cmd: return subprocess.CompletedProcess([], 0, OLD_SHA + "\n", "")
+        if "ls-remote" in cmd: return subprocess.CompletedProcess([], 0, f"{NEW_SHA}\trefs/heads/pacifica-mici\n", "")
+        if "diff" in cmd: return subprocess.CompletedProcess([], 0, "a.py\n", "")
+        return subprocess.CompletedProcess([], 0, "", "")
+      reboots = []
+      u = comp_mod.SoftwareUpdateManager(repo_dir=repo, is_parked_fn=lambda: True, run_cmd=_run_ok, reboot_fn=lambda: reboots.append(1))
+      st = u.check_and_update(manual=True)
+      assert st["state"] == "rebooting" and len(reboots) == 1
+      assert not cons_flag.exists(), "Stale finalized .overlay_consistent must be invalidated after Companion merge"
+    finally:
+      if old_env is None:
+        os.environ.pop("UPDATER_STAGING_ROOT", None)
+      else:
+        os.environ["UPDATER_STAGING_ROOT"] = old_env
+
+  # 3. Feature interference chaos: HighwaySpeedCountdown upward transition hands off cleanly to EV Smooth Ramp once vCruise syncs
+  cd_mod = _load_module(
+    "pacifica_sla_cd_r6",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/pacifica_sla_countdown.py",
+  )
+  with tempfile.TemporaryDirectory() as td:
+    now = [200.0]
+    cd = cd_mod.HighwaySpeedCountdown(
+      countdown_path=Path(td) / "cd.json",
+      cancel_path=Path(td) / "cancel",
+      clock_fn=lambda: now[0],
+    )
+    # 55 -> 70 mph highway increase
+    cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, physical_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
+    now[0] += 0.6
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, physical_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
+    assert out.state == "counting"
+    now[0] += 3.1
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, physical_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
+    assert out.state == "applying" and out.sync_sla_active is True
+    # VCruiseHelper latches 70 mph while EV Smooth Ramp deliberately holds physical dash at 60 mph in Zone 2 for 8 s (> APPLY_STALL_S)!
+    now[0] += 0.2
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=60, raw_limit_mph=65.0, target_mph=70)
+    assert out.state == "applying" and out.sync_sla_active is False
+    now[0] += 8.0
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=60, raw_limit_mph=65.0, target_mph=70)
+    assert out.state == "applying" and cd.suppressed_target_mph is None, f"EV Ramp Zone 2 hold falsely stalled/suppressed: {out}, sup={cd.suppressed_target_mph}"
+    # Even if held past APPLY_MAX_UP_S (25 s), exits cleanly to idle WITHOUT suppressing 70 mph or re-triggering countdown
+    now[0] += 20.0
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=60, raw_limit_mph=65.0, target_mph=70)
+    assert out.state == "idle" and cd.suppressed_target_mph is None and out.suppress_sla is False
+    now[0] += 5.0
+    out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=60, raw_limit_mph=65.0, target_mph=70)
+    assert out.state == "idle" and cd.suppressed_target_mph is None
+
+  # 4. Pre-NTP clock-jump safety in vdot_statewide.py
+  vdot_mod = _load_module(
+    "vdot_statewide_r6",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/vdot_statewide.py",
+  )
+  with tempfile.TemporaryDirectory() as td:
+    idx = vdot_mod.StatewideVDOTIndex(cache_path=Path(td) / "missing.json.gz", auto_refresh=False)
+    sample_seg = [55, "I-64", "64", 1, [[3685000, -7620000], [3686000, -7620000]]]
+    idx.load_segments([sample_seg], updated_at=1_750_000_000)
+    orig_time = vdot_mod.time.time
+    try:
+      # Boot before NTP (epoch 1970) -> loaded cache must NOT look stale
+      vdot_mod.time.time = lambda: 1000.0
+      assert idx.is_stale() is False
+      # Once NTP syncs to 2027, a cache previously stamped with bogus 1970 epoch MUST look stale
+      idx._updated_at = 500
+      vdot_mod.time.time = lambda: 1_800_000_000.0
+      assert idx.is_stale() is True
+    finally:
+      vdot_mod.time.time = orig_time
+
+  # 5. 3D/AR stop-bar assist_reason strings, NaN guards, and primaryIdx lead-tag anchor
+  rv_js = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/static/reality_view.js").read_text(encoding="utf-8")
+  ar_js = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/static/ar_view.js").read_text(encoding="utf-8")
+  for js_txt in (rv_js, ar_js):
+    assert "assistReason === 'red_light_coast'" in js_txt
+    assert "assistReason === 'lead_vanished_stop'" in js_txt
+    assert "Number.isFinite(rawV)" in js_txt
+  assert "this.leadPool[primaryIdx]" in rv_js
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -3881,6 +3997,7 @@ def main():
     lambda _env: test_ondevice_chassis_health_fft(),
     test_round4_audit_regressions,
     test_round5_audit_regressions,
+    test_round6_audit_regressions,
   ]
   for fn in tests:
     fn(env)

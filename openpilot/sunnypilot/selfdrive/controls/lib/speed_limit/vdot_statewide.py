@@ -39,6 +39,7 @@ VDOT_QUERY_URL = (
 )
 DEFAULT_CACHE_PATH = Path("/data/vdot_va_speed_limits.json.gz")
 REFRESH_MAX_AGE_S = 30 * 86400  # 30 days
+MIN_VALID_EPOCH_S = 1_700_000_000  # ~Nov 2023 sanity floor for pre-NTP RTC boots
 GRID_CELL_DEG = 0.05            # ~5.5 km x 4.4 km spatial hash buckets
 
 # Virginia bounding box
@@ -217,9 +218,10 @@ def download_statewide_vdot_cache(
     if len(feats) == 0 or offset > 50_000:
       break
 
+  now_wall = int(time.time())
   payload = {
     "version": 1,
-    "updated_at": int(time.time()),
+    "updated_at": now_wall if now_wall >= MIN_VALID_EPOCH_S else 0,
     "segment_count": len(segments),
     "segments": segments,
   }
@@ -267,9 +269,10 @@ class StatewideVDOTIndex:
 
   def load_segments(self, segments: list[list[Any]], updated_at: int = 0) -> None:
     grid = self._build_grid(segments)
+    now_wall = int(time.time())
     with self._lock:
       self._grid = grid
-      self._updated_at = updated_at or int(time.time())
+      self._updated_at = updated_at if updated_at > 0 else (now_wall if now_wall >= MIN_VALID_EPOCH_S else 0)
       self._loaded = len(grid) > 0
 
   def _load_from_disk(self) -> bool:
@@ -287,9 +290,14 @@ class StatewideVDOTIndex:
     return False
 
   def is_stale(self) -> bool:
-    if not self._loaded or self._updated_at <= 0:
+    if not self._loaded:
       return True
-    return (time.time() - self._updated_at) > REFRESH_MAX_AGE_S
+    now_wall = time.time()
+    if now_wall < MIN_VALID_EPOCH_S:
+      return False
+    if self._updated_at < MIN_VALID_EPOCH_S:
+      return True
+    return (now_wall - self._updated_at) > REFRESH_MAX_AGE_S
 
   def ensure_fresh_async(self) -> None:
     if self._refresh_started or not self.is_stale():

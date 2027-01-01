@@ -3450,6 +3450,17 @@ class SoftwareUpdateManager:
     except Exception:
       pass
 
+  def _system_updater_busy(self) -> bool:
+    try:
+      from openpilot.common.params import Params
+      ust = Params().get("UpdaterState")
+      if isinstance(ust, (bytes, str)):
+        ust_s = ust.decode("utf-8", errors="ignore").strip().lower() if isinstance(ust, bytes) else ust.strip().lower()
+        return bool(ust_s and ust_s != "idle")
+    except Exception:
+      pass
+    return False
+
   def check_and_update(self, manual: bool = False) -> dict[str, Any]:
     if not self._update_lock.acquire(blocking=False):
       return self.status()
@@ -3460,16 +3471,9 @@ class SoftwareUpdateManager:
         self._set_status(state="idle", error="Shift to PARK first")
         return self.status()
 
-      try:
-        from openpilot.common.params import Params
-        ust = Params().get("UpdaterState")
-        if isinstance(ust, (bytes, str)):
-          ust_s = ust.decode("utf-8", errors="ignore").strip().lower() if isinstance(ust, bytes) else ust.strip().lower()
-          if ust_s and ust_s != "idle":
-            self._set_status(state="idle", message="System updater busy")
-            return self.status()
-      except Exception:
-        pass
+      if self._system_updater_busy():
+        self._set_status(state="idle", message="System updater busy")
+        return self.status()
 
       self._set_status(state="checking", error="", message="Checking GitHub...")
       rev = self._run_cmd(["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], timeout=10)
@@ -3517,6 +3521,9 @@ class SoftwareUpdateManager:
 
       if not self.is_parked():
         self._set_status(state="idle", error="Shift to PARK first", message="Aborted merge - shifted out of Park")
+        return self.status()
+      if self._system_updater_busy():
+        self._set_status(state="idle", message="System updater busy")
         return self.status()
 
       merge = self._run_cmd(
@@ -3570,6 +3577,11 @@ class SoftwareUpdateManager:
 
       try:
         (self.repo_dir / ".overlay_init").unlink(missing_ok=True)
+      except Exception:
+        pass
+      try:
+        staging_root = os.getenv("UPDATER_STAGING_ROOT", "/data/safe_staging")
+        (Path(staging_root) / "finalized" / ".overlay_consistent").unlink(missing_ok=True)
       except Exception:
         pass
       try:

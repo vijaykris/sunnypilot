@@ -638,7 +638,9 @@ export class ARView {
     const cover = this._makeProjector(d.calib);
     const proj = cover.project;
 
-    const vMs = Number(d.v_ego_mph || 0) * 0.44704;
+    const rawV = Number(d.v_ego_mph);
+    const vMs = (Number.isFinite(rawV) ? Math.max(0, rawV) : 0) * 0.44704;
+    if (!Number.isFinite(this.scrollDist)) this.scrollDist = 0;
     this.scrollDist += vMs * dt;
 
     const hasLiveVideo = this.videoEl && this.videoEl.readyState >= 2 && this.videoEl.videoWidth > 0;
@@ -715,7 +717,13 @@ export class ARView {
     const aTarget = d.a_target != null ? Number(d.a_target) : 0;
     const rpm = Number(d.engine_rpm || 0);
     const assistReason = String(d.assist_reason || '');
-    const isStopping = !isParked && Boolean(d.should_stop || assistReason === 'red_light_stop' || assistReason === 'queue_slow');
+    const isStopping = !isParked && Boolean(
+      d.should_stop
+      || assistReason === 'red_light_stop'
+      || assistReason === 'red_light_coast'
+      || assistReason === 'lead_vanished_stop'
+      || assistReason === 'queue_slow'
+    );
     const warn = !isParked && (isStopping || aTarget < -0.6 || (primaryLead && Number(primaryLead.a || 0) < -1.8));
     const evAccel = !isParked && !warn && aTarget > 0.35 && rpm < 400;
     const pBot = proj(4, 0, hM);
