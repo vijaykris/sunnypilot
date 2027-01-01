@@ -4137,9 +4137,9 @@ def test_local_sla_and_engage_speed_limit_adoption(env):
     hx.update_v_cruise(make_cs(22, **kw), enabled=True, is_metric=False)
     assert to_mph(hx) == 25, f"{case_name} should fall back to 25 mph, got {to_mph(hx)}"
 
-  # 5. SpeedLimitResolver guards OSM < 25 mph speedLimitAhead typo on >= 30 mph roads
+  # 5. SpeedLimitResolver never uses unfiltered OSM speedLimitAhead (only route-locked TomTom ahead drops)
   slr_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py").read_text(encoding="utf-8")
-  assert "not (speed_limit >= 29.5 * CV.MPH_TO_MS and next_speed_limit < 24.5 * CV.MPH_TO_MS)" in slr_src
+  assert "self.limit_solutions[SpeedLimitSource.map] = next_speed_limit" not in slr_src
 
 
 def main():

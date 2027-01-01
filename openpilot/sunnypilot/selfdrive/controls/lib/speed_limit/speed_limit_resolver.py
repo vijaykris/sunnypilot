@@ -244,24 +244,10 @@ class SpeedLimitResolver:
           self.distance_solutions[SpeedLimitSource.map] = route_ahead_distance
           return
     self._route_glide_latched_limit = 0.
-
-    # FIXME-SP: this is not working as expected
-    # Ignore noisy OSM speedLimitAhead when a TomTom route corridor is active, or on bogus <25 mph OSM tags (e.g. 25 km/h typo)
-    tomtom_route_active = bool(
-      self._tomtom_client is not None and getattr(self._tomtom_client, "_route_map", None) is not None
-    )
-    osm_ahead_sane = (
-      not tomtom_route_active
-      and 0. < next_speed_limit < self.v_ego
-      and not (speed_limit >= 29.5 * CV.MPH_TO_MS and next_speed_limit < 24.5 * CV.MPH_TO_MS)
-    )
-    if osm_ahead_sane:
-      adapt_time = (next_speed_limit - self.v_ego) / LIMIT_ADAPT_ACC
-      adapt_distance = self.v_ego * adapt_time + 0.5 * LIMIT_ADAPT_ACC * adapt_time ** 2
-
-      if distance_to_speed_limit_ahead <= adapt_distance:
-        self.limit_solutions[SpeedLimitSource.map] = next_speed_limit
-        self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
+    # Intentionally do NOT apply unfiltered OSM map_data.speedLimitAhead here:
+    # OSM ahead tags bypass TomTom/VDOT/Personal verification and can inject bad/exit-ramp drops
+    # (e.g. 55 -> 25 mph or 25 km/h typos). Predictive ahead drops come exclusively from
+    # route-locked TomTom Routing above when an Apple Maps route is active.
 
   def _get_source_solution_according_to_policy(self) -> custom.LongitudinalPlanSP.SpeedLimit.Source:
     sources_for_policy = self._policy_to_sources_map[Policy(self.policy)]
