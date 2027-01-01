@@ -148,14 +148,59 @@ def _parse_lat_lon_pair(raw: str) -> tuple[float, float] | None:
   return None
 
 
+def parse_carplay_ocr(text: str) -> dict[str, Any] | None:
+  """Extract destination/street label, ETA, and optional speed limit from CarPlay Maps OCR."""
+  lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+  if not lines:
+    return None
+  eta_parts: list[str] = []
+  speed_limit_mph = 0
+  candidates: list[str] = []
+  noise_re = re.compile(r"^(end|end route|share eta|arrivals|overview|audio|search|cancel|go|reroute|mute|\d{1,2}:\d{2}(\s*[ap]m)?|5g|lte|wi-fi|carplay)$", re.IGNORECASE)
+  eta_re = re.compile(r"\b(\d+\s*(?:min|hr|hrs|hour|hours)|\d+(?:\.\d+)?\s*(?:mi|ft))\b", re.IGNORECASE)
+  sl_re = re.compile(r"^(?:speed\s*limit\s*)?(20|25|30|35|40|45|50|55|60|65|70|75|80)$", re.IGNORECASE)
+  for ln in lines:
+    m_sl = sl_re.match(ln)
+    if m_sl:
+      speed_limit_mph = int(m_sl.group(1))
+      continue
+    if noise_re.match(ln):
+      continue
+    if eta_re.search(ln) and len(ln) <= 28:
+      eta_parts.append(ln)
+      continue
+    if len(ln) >= 3 and any(ch.isalpha() for ch in ln):
+      candidates.append(ln)
+  if not candidates:
+    return None
+  # Prefer street/place lines with letters+numbers or multi-word names
+  candidates.sort(key=lambda s: (1 if (" " in s or any(c.isdigit() for c in s)) else 0, min(len(s), 42)), reverse=True)
+  best_label = candidates[0][:80]
+  return {
+    "active": True,
+    "lat": None,
+    "lon": None,
+    "name": best_label,
+    "query": best_label,
+    "eta_txt": " · ".join(eta_parts[:2])[:48],
+    "ocr_speed_limit_mph": speed_limit_mph,
+    "source": "carplay_ocr",
+  }
+
+
 def parse_maps_destination(payload: dict[str, Any]) -> dict[str, Any]:
-  """Parse Apple Maps / Google Maps share links, direct lat/lon, or plain place queries."""
+  """Parse Apple Maps / Google Maps share links, CarPlay OCR text, direct lat/lon, or plain queries."""
   if "lat" in payload and "lon" in payload and payload["lat"] not in (None, "") and payload["lon"] not in (None, ""):
     lat, lon = float(payload["lat"]), float(payload["lon"])
     if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
       raise ValueError("invalid lat/lon")
     name = str(payload.get("name") or payload.get("q") or f"{lat:.4f}, {lon:.4f}").strip()
     return {"active": True, "lat": round(lat, 6), "lon": round(lon, 6), "name": name[:80], "query": ""}
+
+  if payload.get("ocr_text"):
+    parsed_ocr = parse_carplay_ocr(str(payload["ocr_text"]))
+    if parsed_ocr is not None:
+      return parsed_ocr
 
   raw = str(payload.get("url") or payload.get("query") or payload.get("address") or payload.get("name") or "").strip()
   if not raw:
@@ -3327,8 +3372,13 @@ class RoadTripBridge:
   status APIs). Zero network activity when unconfigured or mode == 'off'.
   """
 
-  def __init__(self, config_path: Path = RIO_HUB_CONFIG_PATH) -> None:
+  def __init__(
+    self,
+    config_path: Path = RIO_HUB_CONFIG_PATH,
+    on_nav_fn: Callable[[dict[str, Any]], None] | None = None,
+  ) -> None:
     self.config_path = Path(config_path)
+    self._on_nav_fn = on_nav_fn
     self._lock = threading.Lock()
     self._hub_url = ""
     self._token = ""
@@ -3338,6 +3388,7 @@ class RoadTripBridge:
     self._last_ping_lat: float | None = None
     self._last_ping_lon: float | None = None
     self._last_gear = ""
+    self._last_nav_id = ""
     self._last_landmark: dict[str, Any] | None = None
     self._last_error = ""
     self._load_config()
@@ -3445,6 +3496,18 @@ class RoadTripBridge:
             "dist_mi": lm.get("dist_mi"),
             "side": str(lm.get("side") or "ahead"),
           }
+        nav_to_apply: dict[str, Any] | None = None
+        if isinstance(res, dict) and isinstance(res.get("nav_dest"), dict):
+          nd = res["nav_dest"]
+          nid = str(nd.get("id") or "")
+          if nid and nid != self._last_nav_id:
+            self._last_nav_id = nid
+            nav_to_apply = dict(nd)
+      if nav_to_apply is not None and self._on_nav_fn is not None:
+        try:
+          self._on_nav_fn(nav_to_apply)
+        except Exception:
+          pass
     except Exception as exc:
       with self._lock:
         self._last_error = type(exc).__name__
@@ -3528,7 +3591,7 @@ class CompanionState:
     self.trip = TripTracker()
     self.timeline = SpeedTimeline()
     self.updater = updater if updater is not None else SoftwareUpdateManager(is_parked_fn=self.is_safely_parked)
-    self.roadtrip = roadtrip if roadtrip is not None else RoadTripBridge()
+    self.roadtrip = roadtrip if roadtrip is not None else RoadTripBridge(on_nav_fn=self._apply_remote_nav)
     self._nav_dest: dict[str, Any] | None = None
     self._live_maneuver: dict[str, Any] | None = None
     self._live_maneuver_t: float = 0.0
@@ -3757,6 +3820,20 @@ class CompanionState:
     with self._lock:
       self._nav_dest = dict(dest)
       return dict(self._nav_dest)
+
+  def _apply_remote_nav(self, nav: dict[str, Any]) -> None:
+    dest = parse_maps_destination(nav)
+    self.set_nav_dest(dest)
+    if dest.get("lat") is not None and dest.get("lon") is not None:
+      try:
+        from openpilot.common.params import Params
+        Params().put("NavDestination", json.dumps({
+          "latitude": float(dest["lat"]),
+          "longitude": float(dest["lon"]),
+          "place_name": str(dest.get("name") or ""),
+        }))
+      except Exception:
+        pass
 
   def get_nav_dest(self) -> dict[str, Any]:
     with self._lock:

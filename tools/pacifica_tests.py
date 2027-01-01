@@ -2419,10 +2419,57 @@ def test_roadtrip_bridge():
         assert post({"Content-Type": "text/plain"}, b"mode=always")[0] == 415
         code, body = post({"Content-Type": "application/json"}, b'{"mode":"always"}')
         assert code == 200 and body["mode"] == "always"
+
+        # 4. CarPlay OCR parsing via POST /api/nav/destination
+        ocr_sample = "45\n1.2 mi\nLaskin Rd\n14 min\n2.8 mi\n12:42 PM\nEnd"
+        parsed_ocr = comp.parse_carplay_ocr(ocr_sample)
+        assert parsed_ocr is not None and parsed_ocr["name"] == "Laskin Rd"
+        assert parsed_ocr["ocr_speed_limit_mph"] == 45 and "14 min" in parsed_ocr["eta_txt"]
+        req_ocr = urllib.request.Request(
+          f"http://127.0.0.1:{cport}/api/nav/destination",
+          method="POST",
+          headers={"Content-Type": "application/json"},
+          data=json.dumps({"ocr_text": ocr_sample}).encode("utf-8"),
+        )
+        with urllib.request.urlopen(req_ocr) as resp_ocr:
+          ocr_res = json.loads(resp_ocr.read().decode("utf-8"))
+          assert resp_ocr.status == 201 and ocr_res["name"] == "Laskin Rd"
       finally:
         stop_ev.set()
         srv.shutdown()
         srv.server_close()
+
+      # 5. Remote hub nav_dest pull-through on send_ping()
+      applied = []
+      class _HubNavHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_POST(self):
+          n = int(self.headers.get("Content-Length", "0"))
+          self.rfile.read(n)
+          b = json.dumps({
+            "ok": True, "alerted": False, "reason": "cooldown",
+            "nav_dest": {"id": "nav-999", "name": "Shenandoah NP", "lat": 38.529, "lon": -78.435},
+          }).encode("utf-8")
+          self.send_response(200)
+          self.send_header("Content-Type", "application/json")
+          self.send_header("Content-Length", str(len(b)))
+          self.end_headers()
+          self.wfile.write(b)
+      hub2 = HTTPServer(("127.0.0.1", 0), _HubNavHandler)
+      th_h2 = threading.Thread(target=hub2.serve_forever, daemon=True)
+      th_h2.start()
+      try:
+        cfg2 = td_p / "hub2.json"
+        cfg2.write_text(json.dumps({"hub_url": f"http://127.0.0.1:{hub2.server_address[1]}", "token": secret_tok, "mode": "roadtrip"}), encoding="utf-8")
+        rt2 = comp.RoadTripBridge(config_path=cfg2, on_nav_fn=lambda d: applied.append(d))
+        rt2.send_ping({"gps_ok": True, "lat": 37.82, "lon": -79.40, "heading_deg": 45.0, "v_ego_mph": 68.0, "gear": "D"})
+        assert len(applied) == 1 and applied[0]["name"] == "Shenandoah NP"
+        # Same nav id does not re-trigger
+        rt2.send_ping({"gps_ok": True, "lat": 37.83, "lon": -79.39, "heading_deg": 45.0, "v_ego_mph": 68.0, "gear": "D"})
+        assert len(applied) == 1
+      finally:
+        hub2.shutdown()
+        hub2.server_close()
     finally:
       hub.shutdown()
       hub.server_close()
