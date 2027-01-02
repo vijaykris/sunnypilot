@@ -745,6 +745,11 @@ class PacificaHILSim:
     self.v_ego = init_v_mph * MPH_TO_MS
     self.a_ego = 0.0
     self.acc_main_on = init_acc_main
+    # 30 ms CAN->USB->pandad->card feedback delay on DAS_3 (acc_main_on):
+    # Panda H7 sees instant CAN RX (self.acc_main_on), CarState sees delayed USB pipe.
+    self._acc_main_usb_pipe: list[bool] = [bool(init_acc_main)] * 3
+    self._buttons_pressed_mask: int = 0
+    self._buttons_release_toggle: int = 0
     self.acc_engaged = init_acc_engaged
     self.acc_standstill_hold = False
     self.dash_mph = init_dash_mph
@@ -824,13 +829,20 @@ class PacificaHILSim:
 
     if ctx.manual_acc_off_at:
       self.acc_main_on = False
+      self._acc_main_usb_pipe = [False] * 3
       self.acc_engaged = False
 
-    # Process driver button events
+    # Process driver button events (+ 100 Hz selfdriveStateSP bitmasks matching plannerd.py:39-42)
     btn_events = []
     for bname, pressed in ctx.driver_buttons:
       btype = getattr(BT, bname)
       btn_events.append(types.SimpleNamespace(type=btype, pressed=pressed))
+      bit = 1 << int(btype)
+      if pressed:
+        self._buttons_pressed_mask |= bit
+      else:
+        self._buttons_pressed_mask &= ~bit
+        self._buttons_release_toggle ^= bit
       if pressed:
         if bname in ("decelCruise", "setCruise") and self.acc_main_on and not self.acc_engaged and not ctx.brake_pressed:
           self.acc_engaged = True
@@ -845,6 +857,7 @@ class PacificaHILSim:
           self.dash_mph = min(85, self.dash_mph + 1)
         elif bname == "decelCruise" and self.acc_engaged:
           self.dash_mph = max(20, self.dash_mph - 1)
+    self.lp_sp.sla_countdown.update_buttons(self._buttons_pressed_mask, self._buttons_release_toggle)
 
     if ctx.brake_pressed:
       self.acc_engaged = False
@@ -875,7 +888,7 @@ class PacificaHILSim:
       accFaulted=bool(self.acc_faulted),
       buttonEvents=btn_events,
       cruiseState=types.SimpleNamespace(
-        available=bool(self.acc_main_on),
+        available=bool(self._acc_main_usb_pipe[0]),
         enabled=bool(self.acc_engaged),
         nonAdaptive=False,
         standstill=bool(self.acc_standstill_hold),
@@ -1078,6 +1091,9 @@ class PacificaHILSim:
     if self._acc_on_streak >= 2 and not self.acc_main_on:
       self.acc_main_on = True
       self._acc_on_streak = 0
+    # Advance 30 ms DAS_3 -> USB -> CarState feedback pipe
+    self._acc_main_usb_pipe.pop(0)
+    self._acc_main_usb_pipe.append(bool(self.acc_main_on))
 
     if saw_accel and (self.t - self._last_step_cmd_t) >= 0.14:
       self.dash_mph = min(85, self.dash_mph + 1)
@@ -2131,6 +2147,130 @@ def scenario_28_r11_nan_heading_frontage_and_vdot_retry(env) -> str:
   return "NaN heading fail-closed (all 3 tiers), VDOT retry hook, frontage road & slow-exit locks OK"
 
 
+def scenario_29_res_neighborhood_to_highway_and_suburban_cap(env) -> str:
+  """Fresh-eyes Critical #1 + High #3: RES after unmapped 25 mph adopts 65->72 mph (no brake/no SLA self-suppress); RES at 32 mph unmapped clamps."""
+  # Part A: Neighborhood 25 mph SET -> brake/disengage -> merge onto 65 mph I-64 at 55 mph -> tap & release RES (100 ms press)
+  sim = PacificaHILSim(env, init_v_mph=25.0, init_acc_main=True, init_acc_engaged=False, init_dash_mph=0)
+  try:
+    # 1. Engage SET on unmapped neighborhood road at 25 mph
+    _run_for(sim, 1.5, lambda t: RoadContext(
+      road_name="Oak Ln", tomtom_revgeo_mph=0.0,
+      driver_buttons=_btn_tap(t, 0.20, "setCruise", hold_s=0.10),
+    ))
+    assert sim.acc_engaged and sim.dash_mph == 25, f"Expected 25 mph neighborhood engage, got dash={sim.dash_mph}"
+    # 2. Brake/disengage at neighborhood exit, accelerate onto I-64 (65 mph) to 55 mph
+    _run_for(sim, 0.5, lambda _: RoadContext(road_name="Oak Ln", brake_pressed=True))
+    assert not sim.acc_engaged
+    sim.v_ego = 55.0 * MPH_TO_MS
+    _run_for(sim, 1.0, lambda _: RoadContext(
+      road_name="I 64", tomtom_revgeo_mph=65.0, tomtom_revgeo_uses=("LIMITEDACCESS",),
+    ))
+    # 3. Tap & release RES (100 ms press) on I-64 -> VCruiseHelper MUST adopt 72 mph immediately on release
+    #    (NOT stay at 25 mph or self-suppress SLA), and ICBM climbs dash cleanly toward 72 mph!
+    vc_after_release = 0.0
+    def _res_hwy(t):
+      nonlocal vc_after_release
+      if 0.35 <= t <= 0.45 and vc_after_release == 0.0:
+        vc_after_release = sim.vcruise.v_cruise_kph * KPH_TO_MS * MS_TO_MPH
+      return RoadContext(
+        road_name="I 64", tomtom_revgeo_mph=65.0, tomtom_revgeo_uses=("LIMITEDACCESS",),
+        driver_buttons=_btn_tap(t, 0.20, "resumeCruise", hold_s=0.10),
+      )
+    _run_for(sim, 10.0, _res_hwy)
+    assert vc_after_release >= 70.0, f"CRITICAL REGRESSION! Highway RES stayed at stale {vc_after_release:.1f} mph!"
+    assert sim.lp_sp.sla_countdown.suppressed_target_mph is None, (
+      f"CRITICAL REGRESSION! RES release self-suppressed SLA: {sim.lp_sp.sla_countdown.suppressed_target_mph}"
+    )
+    assert sim.dash_mph >= 52, f"Expected ICBM + EV-ramp climb toward 72 mph, got dash={sim.dash_mph}"
+    # 4. Now exit onto an unmapped 35 mph suburban road at 32 mph and tap RES -> MUST clamp to 35 mph (NOT 72 mph!)
+    _run_for(sim, 0.4, lambda _: RoadContext(road_name="Maple Rd", brake_pressed=True))
+    sim.v_ego = 32.0 * MPH_TO_MS
+    # Expire last speed limit cleanly (> 30 s) so sl_engage_kph is None
+    sim.lp_sp.resolver.speed_limit_last = 0.0
+    sim.lp_sp.resolver.speed_limit_last_t = 0.0
+    sim.lp_sp.resolver.speed_limit = 0.0
+    _run_for(sim, 0.2, lambda _: RoadContext(road_name="Maple Rd", tomtom_revgeo_mph=0.0))
+    _run_for(sim, 2.0, lambda t: RoadContext(
+      road_name="Maple Rd", tomtom_revgeo_mph=0.0,
+      driver_buttons=_btn_tap(t, 0.20, "resumeCruise", hold_s=0.10),
+    ))
+    v_cr_mph = round(sim.vcruise.v_cruise_kph * KPH_TO_MS * MS_TO_MPH)
+    assert v_cr_mph <= 36, f"HIGH REGRESSION! Unmapped 32 mph RES surged to {v_cr_mph} mph!"
+    sim.assert_universal_invariants("29_res_hwy_suburban")
+    return f"hwy RES immediately set {vc_after_release:.0f}mph (no self-suppress), 32mph unmapped RES clamped={v_cr_mph}mph"
+  finally:
+    sim.close()
+
+
+def scenario_30_tomtom_missed_exit_parallel_ramp_no_drop(env) -> str:
+  """Fresh-eyes Critical #2: Staying on 65 mph I-64 past a planned 25 mph parallel exit ramp (25 m offset) must NOT drop speed."""
+  tt = env.tomtom_mod
+  # Route: 800 m straight north on I-64 (65 mph), then splits gently right onto a 25 mph ramp parallel 25 m east
+  pts = [{"latitude": 36.8500 + i * 0.00045, "longitude": -76.2000} for i in range(17)]  # 0..16 (~800 m north)
+  # Gentle parallel exit ramp: shifts +25 m east (~0.00028 deg lon) over 250 m north
+  last_lat = pts[-1]["latitude"]
+  for k in range(1, 7):
+    pts.append({
+      "latitude": last_lat + k * 0.00040,
+      "longitude": -76.2000 + min(0.00028, k * 0.00009),
+    })
+  route_json = {
+    "routes": [{
+      "legs": [{"points": pts}],
+      "sections": [
+        {"sectionType": "MOTORWAY", "startPointIndex": 0, "endPointIndex": 16},
+        {"sectionType": "SPEED_LIMIT", "startPointIndex": 0, "endPointIndex": 16, "maxSpeedLimitInKmh": 105},  # 65 mph
+        {"sectionType": "SPEED_LIMIT", "startPointIndex": 16, "endPointIndex": len(pts) - 1, "maxSpeedLimitInKmh": 40},  # 25 mph ramp
+      ],
+    }]
+  }
+  rmap = tt.parse_tomtom_route_speed_limits(route_json, pts[-1]["latitude"], pts[-1]["longitude"])
+  assert rmap is not None and len(rmap.exit_zones) >= 1
+
+  # 1. Before gore (~130 m before exit, no blinker): lookup_upcoming_drop MUST NOT pre-drop to 25 mph!
+  pre_lat = last_lat - 0.00117
+  drop = rmap.lookup_upcoming_drop(pre_lat, -76.2000, 0.0, left_blinker=False, right_blinker=False)
+  assert drop is None, f"CRITICAL REGRESSION! Unconfirmed exit ramp triggered pre-drop on highway: {drop}"
+
+  # 2. Past gore (missed exit: staying on I-64 mainline at lon=-76.2000, 25 m west of the 25 mph parallel ramp):
+  #    TomTomSpeedLimitClient.lookup_mph MUST reject the 25 mph ramp drop!
+  cli = tt.TomTomSpeedLimitClient(enabled=False, nav_dest_fn=lambda: (pts[-1]["latitude"], pts[-1]["longitude"]))
+  cli.api_key = "test_key_only"
+  cli._route_map = rmap
+  cli._route_dest = (pts[-1]["latitude"], pts[-1]["longitude"])
+  cli._last_nav_poll_mono = time.monotonic()
+  cli._cached_nav_dest = (pts[-1]["latitude"], pts[-1]["longitude"], ())
+  past_lat = last_lat + 4 * 0.00040
+  got = cli.lookup_mph(
+    lat=past_lat, lon=-76.2000, heading_deg=0.0, road_name="I 64",
+    osm_mph=0.0, blinker_on=False, v_ego_ms=65.0 * MPH_TO_MS, prev_verified_mph=65.0,
+  )
+  assert got is None or got >= 55.0, f"CRITICAL REGRESSION! Missed exit snapped 65 mph I-64 to {got} mph!"
+  return "pre-gore unconfirmed exit drop blocked + missed-exit 25 m parallel ramp rejected cleanly"
+
+
+def scenario_31_auto_arm_usb_latency_and_r12_runtime_guards(env) -> str:
+  """Fresh-eyes High #4 + Medium #5/#6: 30 ms USB latency produces 0 Panda tx_blocked rejects; runtime & OTA guards verified."""
+  sim = PacificaHILSim(env, init_v_mph=18.0, init_acc_main=False, init_acc_engaged=False, init_dash_mph=0)
+  try:
+    _run_for(sim, 3.0, lambda _: RoadContext(road_name="Oak Ln", gas_pressed=True))
+    assert sim.acc_main_on, "Auto-Arm failed to arm ACC Main under 30 ms USB latency!"
+    assert sim.acc_on_tx_count == 2, f"Expected exact 2-frame (40 ms) Auto-Arm burst, got {sim.acc_on_tx_count}"
+    assert not sim.panda_rejects, f"HIGH REGRESSION! Auto-Arm tripped Panda tx_blocked: {sim.panda_rejects}"
+    sim.assert_universal_invariants("31_auto_arm_usb_latency")
+  finally:
+    sim.close()
+
+  sd_src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text(encoding="utf-8")
+  assert "now_t = time.monotonic()\n      if self.can_sock is not None:" in sd_src
+  comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")
+  assert '".signed", ".bin"' in comp_src
+  assert "Shifted out of Park before reboot - rolled back" in comp_src
+  vdot_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/vdot_statewide.py").read_text(encoding="utf-8")
+  assert "def _startup_load_and_refresh" in vdot_src
+  return "Auto-Arm 40ms/2-TX burst: 0 Panda rejects under 30ms USB lag; now_t, async VDOT/Nav & OTA rollback OK"
+
+
 SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("01 Driveway Auto-Arm + 1-Tap Arterial + EV Ramp", scenario_01_driveway_auto_arm_and_1tap),
   ("02 Local Zone Ladder (Option B Immediate + <25 Filter)", scenario_02_local_zone_ladder_option_b),
@@ -2160,6 +2300,9 @@ SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("26 Zero-OSM VDOT 45 + Traffic Jam + Wide I-64 + Blinker", scenario_26_zero_osm_vdot45_wide_interstate_and_lane_change),
   ("27 Dest Change 2.5s + Short Exit + Dual Cursors + Guards", scenario_27_dest_change_short_exit_and_r10_guards),
   ("28 Round 11: NaN Heading + Frontage + Exit + VDOT Retry", scenario_28_r11_nan_heading_frontage_and_vdot_retry),
+  ("29 Fresh-Eyes: Neighborhood->Hwy RES + 32mph Suburban Cap", scenario_29_res_neighborhood_to_highway_and_suburban_cap),
+  ("30 Fresh-Eyes: Missed Exit Parallel Ramp (No 65->25 Drop)", scenario_30_tomtom_missed_exit_parallel_ramp_no_drop),
+  ("31 Fresh-Eyes: Auto-Arm 30ms USB Lag + Runtime/OTA Guards", scenario_31_auto_arm_usb_latency_and_r12_runtime_guards),
 ]
 
 

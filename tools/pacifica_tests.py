@@ -2312,10 +2312,12 @@ def test_software_updater():
     assert st5["state"] == "idle" and "PARK" in st5["error"] and not reboots_5
     assert not any("merge" in c for c in cmds_5a), "Must not merge after shifting out of Park"
 
-    # 5b. Shift out of PARK after merge (during diff) -> sets pending_reboot, NO reboot
+    # 5b. Shift out of PARK after merge (during diff) -> rolls back cleanly instead of mutating live daemons, NO reboot
     parked_flag_b = [True]
     reboots_5b = []
+    cmds_5b = []
     def run_shift_drive_post_merge(cmd, timeout=15):
+      cmds_5b.append(" ".join(cmd))
       if "rev-parse" in cmd: return mk_res(0, OLD_SHA + "\n")
       if "ls-remote" in cmd: return mk_res(0, f"{NEW_SHA}\trefs/heads/pacifica-mici\n")
       if "diff" in cmd:
@@ -2326,7 +2328,8 @@ def test_software_updater():
       repo_dir=repo, is_parked_fn=lambda: parked_flag_b[0], run_cmd=run_shift_drive_post_merge, reboot_fn=lambda: reboots_5b.append(1),
     )
     st5b = u5b.check_and_update(manual=True)
-    assert st5b["state"] == "pending_reboot" and st5b["commit"] == NEW_SHA[:7] and not reboots_5b
+    assert st5b["state"] == "idle" and "PARK" in st5b["error"] and not reboots_5b
+    assert any(f"reset --hard {OLD_SHA}" in c for c in cmds_5b), "Must roll back if shifted out of Park before reboot"
 
     # 6. HTTP guard tests: 409 when not parked, 403 on cross-site Origin, 415 on non-JSON
     stop_ev = threading.Event()
@@ -2642,6 +2645,9 @@ def test_tomtom_route_speed_limits():
       dest_holder[0] = None
       fake_now[0] += 5.0
       client.lookup_mph(lat=37.005, lon=-78.00, heading_deg=0.0, road_name="US 29", osm_mph=55.0, v_ego_ms=25.0)
+      deadline = orig_monotonic() + 1.5
+      while client._route_map is not None and orig_monotonic() < deadline:
+        time.sleep(0.01)
       assert client._route_map is None
     finally:
       tt.time.monotonic = orig_monotonic
@@ -4458,7 +4464,7 @@ def test_auto_arm_acc_main(env):
       CC, CC_SP, CS = _make_cc_cs(gear="drive", btn_ctr=((200 + i) // 2) % 16)
       _, sends = ctrl.update(CC, CC_SP, CS, 0)
       acc_on_sends.extend([s for s in sends if s[0] == "CRUISE_BUTTONS" and s[2].get("ACC_OnOff")])
-    assert len(acc_on_sends) >= 3, f"Expected ACC_OnOff pulse after 2.0 s in Drive, got {acc_on_sends}"
+    assert len(acc_on_sends) == 2, f"Expected exact 2-frame ACC_OnOff pulse after 2.0 s in Drive, got {acc_on_sends}"
 
     # Once Chrysler acknowledges cruiseState.available=True, stop permanently — even if driver later turns ACC OFF!
     CC, CC_SP, CS = _make_cc_cs(gear="drive", available=True, btn_ctr=1)

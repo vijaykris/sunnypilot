@@ -632,8 +632,8 @@ class SelfdriveD:
         if gps.hasFix and len(gps.vNED) == 3 and 0.0 < gps.verticalAccuracy < 5.0 and abs(gps.vNED[2]) < 5.0:
           climb_mps = max(0.0, -float(gps.vNED[2]))
       hv_kw = None
+      now_t = time.monotonic()
       if self.can_sock is not None:
-        now_t = time.monotonic()
         try:
           for can_msg in messaging.drain_sock(self.can_sock):
             for m in can_msg.can:

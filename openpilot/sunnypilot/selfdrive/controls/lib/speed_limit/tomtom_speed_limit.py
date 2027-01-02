@@ -371,6 +371,8 @@ class TomTomRouteSpeedMap:
     max_lookahead_m: float = ROUTE_AHEAD_MAX_M,
     min_drop_mph: float = ROUTE_AHEAD_MIN_DROP_MPH,
     min_persist_m: float = ROUTE_AHEAD_MIN_PERSIST_M,
+    left_blinker: bool = False,
+    right_blinker: bool = False,
   ) -> tuple[float, float] | None:
     """Return (lower_mph, distance_m) for a qualifying persistent speed-limit drop ahead on-route."""
     cur_mph, idx, t, _any_d = self._locate(lat, lon, heading_deg)
@@ -388,6 +390,16 @@ class TomTomRouteSpeedMap:
         break
       cand_mph = segs[j][5]
       if cand_mph is None or cand_mph > (cur_mph - min_drop_mph):
+        continue
+      # 2-tier confirmation: never trigger a predictive drop into a highway exit ramp unless committed
+      seg_mid_m = 0.5 * (seg_start + segs[j][7])
+      blocked_by_exit = False
+      for zone in self.exit_zones:
+        if zone[1] <= seg_mid_m <= zone[2]:
+          if not self._exit_zone_confirmed(car_m, heading_deg, zone, left_blinker, right_blinker):
+            blocked_by_exit = True
+            break
+      if blocked_by_exit:
         continue
       # Verify the lower speed limit persists for >= min_persist_m (ignore tiny glitches)
       persist_m = 0.0
@@ -823,6 +835,7 @@ class TomTomSpeedLimitClient:
     self._route_fetch_in_flight = False
     self._last_nav_poll_mono = -999.0
     self._cached_nav_dest: tuple[float, float, tuple[tuple[float, float], ...]] | None = None
+    self._last_lookup_pos: tuple[float, float] | None = None
     self._last_route_req_mono = -999.0
     self._route_backoff_until_mono = 0.0
     self._off_route_since_mono = 0.0
@@ -833,9 +846,12 @@ class TomTomSpeedLimitClient:
     # Cached last verified reverse-geocode response: (mono_t, lat, lon, heading, osm_road_name, raw_json)
     self._cached: tuple[float, float, float, float, str, dict[str, Any]] | None = None
 
+    self._worker_started = False
     if self.api_key:
+      self._worker_started = True
       t = threading.Thread(target=self._worker, name="tomtom_speed_limit", daemon=True)
       t.start()
+      self._event.set()
 
   @property
   def available(self) -> bool:
@@ -899,8 +915,26 @@ class TomTomSpeedLimitClient:
 
   def _worker(self) -> None:
     while True:
-      self._event.wait(timeout=5.0)
+      self._event.wait(timeout=NAV_POLL_INTERVAL_S)
       self._event.clear()
+      # Refresh NavDestination off the 20 Hz plannerd thread so /data/params I/O never stalls planning
+      now_w = time.monotonic()
+      poll_nav = False
+      with self._lock:
+        if (now_w - self._last_nav_poll_mono) >= NAV_POLL_INTERVAL_S:
+          self._last_nav_poll_mono = now_w
+          poll_nav = True
+      if poll_nav:
+        try:
+          dest = _normalize_nav_dest(self._nav_dest_fn())
+        except Exception:
+          dest = None
+        with self._lock:
+          self._cached_nav_dest = dest
+          lpos = self._last_lookup_pos
+        if lpos is not None:
+          self._maybe_update_route_state(now_w, lpos[0], lpos[1])
+
       with self._lock:
         route_req = self._pending_route_req
         self._pending_route_req = None
@@ -958,11 +992,20 @@ class TomTomSpeedLimitClient:
     lon: float,
   ) -> tuple[TomTomRouteSpeedMap | None, tuple[float, float] | None, tuple[tuple[float, float], ...]]:
     poll_nav = False
+    wake_worker = False
     with self._lock:
+      self._last_lookup_pos = (lat, lon)
+      # When background worker is active (_worker_started=True), _worker() refreshes _cached_nav_dest off-thread.
+      # Only poll inline when enabled=False (deterministic unit tests without worker thread).
       if (now - self._last_nav_poll_mono) >= NAV_POLL_INTERVAL_S:
-        self._last_nav_poll_mono = now
-        poll_nav = True
+        if getattr(self, "_worker_started", False):
+          wake_worker = True
+        else:
+          self._last_nav_poll_mono = now
+          poll_nav = True
       dest = self._cached_nav_dest
+    if wake_worker:
+      self._event.set()
 
     if poll_nav:
       try:
@@ -1039,6 +1082,8 @@ class TomTomSpeedLimitClient:
     road_name: str,
     blinker_on: bool = False,
     allow_blinker: bool = False,
+    left_blinker: bool = False,
+    right_blinker: bool = False,
   ) -> tuple[float, float] | None:
     """Non-blocking RAM read for an upcoming persistent speed-limit drop along the active TomTom route."""
     if not self.api_key or (blinker_on and not allow_blinker):
@@ -1049,7 +1094,9 @@ class TomTomSpeedLimitClient:
       route_map = self._route_map
     if route_map is None:
       return None
-    return route_map.lookup_upcoming_drop(lat, lon, heading_deg)
+    return route_map.lookup_upcoming_drop(
+      lat, lon, heading_deg, left_blinker=left_blinker, right_blinker=right_blinker,
+    )
 
   def lookup_ahead_rise_mph(
     self,
@@ -1131,6 +1178,18 @@ class TomTomSpeedLimitClient:
     route_map, route_dest, route_via = self._maybe_update_route_state(now, lat, lon)
     if route_map is not None:
       route_mph, off_m = route_map.lookup(lat, lon, heading_deg)
+      if route_mph is not None:
+        v_ego_mph = v_ego_ms * MS_TO_MPH
+        # Missed-exit / parallel-ramp safety guard: reject steep downward route drops (> 20 mph below
+        # ref_mph or < 35 mph while cruising > 50 mph) when off centerline (> 12 m) or still on an
+        # interstate without blinker commitment, falling through to off-route replan + revgeo/VDOT.
+        is_interstate_name = bool(re.search(r"\b(I|INTERSTATE)[\s\-]*\d+", road_clean, re.IGNORECASE))
+        steep_drop = (
+          (ref_mph > 0.0 and (ref_mph - route_mph) > MAX_OVERRIDE_DELTA_MPH)
+          or (v_ego_mph > 50.0 and route_mph < 35.0)
+        )
+        if steep_drop and (off_m > 12.0 or (is_interstate_name and not blinker_on and v_ego_mph > 45.0)):
+          route_mph = None
       if route_mph is not None:
         with self._lock:
           self._off_route_since_mono = 0.0

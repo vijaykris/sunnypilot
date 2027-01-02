@@ -96,18 +96,27 @@ class VCruiseHelper(VCruiseHelperSP):
           if self._last_engage_button == ButtonType.resumeCruise:
             new_road = (
               cur_road_lim_mph is not None
-              and self._last_non_pcm_road_limit_mph is not None
-              and abs(cur_road_lim_mph - self._last_non_pcm_road_limit_mph) >= 5
+              and (
+                self._last_non_pcm_road_limit_mph is None
+                or abs(cur_road_lim_mph - self._last_non_pcm_road_limit_mph) >= 5
+              )
             )
-            # Safety guard on unmapped side streets (left a mapped highway -> no live speed limit):
-            # never let RES snap back to a stale highway set speed (> 45 mph) when driving slowly (< 30 mph).
+            # Safety guard on unmapped side/suburban streets (left a mapped highway -> no live speed limit):
+            # never let RES snap back to a stale highway set speed (> 45 mph) when much slower (< 45 mph, >= 15 mph gap).
+            v_ego_mph = CS.vEgo * CV.MS_TO_MPH
+            last_v_cruise_mph = (
+              (self._last_non_pcm_v_cruise_kph * CV.KPH_TO_MS * CV.MS_TO_MPH)
+              if self._last_non_pcm_v_cruise_kph is not None
+              else 0.0
+            )
             stale_highway_on_side_street = (
               self.sla_assist_mode
               and sl_engage_kph is None
               and self._last_non_pcm_road_limit_mph is not None
               and self._last_non_pcm_v_cruise_kph is not None
-              and (self._last_non_pcm_v_cruise_kph * CV.KPH_TO_MS * CV.MS_TO_MPH) > 45.0
-              and (CS.vEgo * CV.MS_TO_MPH) < 30.0
+              and last_v_cruise_mph > 45.0
+              and v_ego_mph < 45.0
+              and (last_v_cruise_mph - v_ego_mph) >= 15.0
             )
             if sl_engage_kph is not None and (self._last_non_pcm_v_cruise_kph is None or new_road):
               self.v_cruise_kph = sl_engage_kph
@@ -150,6 +159,8 @@ class VCruiseHelper(VCruiseHelperSP):
           self._last_non_pcm_v_cruise_kph = self.v_cruise_kph
           if self.live_speed_limit_valid and self.live_speed_limit_ms >= (24.5 * CV.MPH_TO_MS):
             self._last_non_pcm_road_limit_mph = round(self.live_speed_limit_ms * CV.MS_TO_MPH)
+          elif not self.live_speed_limit_valid:
+            self._last_non_pcm_road_limit_mph = None
         self.v_cruise_cluster_kph = self.v_cruise_kph
       else:
         self._non_pcm_enabled_prev = False

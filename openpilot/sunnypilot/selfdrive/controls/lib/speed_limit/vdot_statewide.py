@@ -247,9 +247,16 @@ class StatewideVDOTIndex:
     self._refresh_started: bool = False
     self._next_refresh_retry_mono: float = 0.0
 
-    self._load_from_disk()
     if auto_refresh:
-      self.ensure_fresh_async()
+      # Load gzip cache & check staleness off the plannerd startup thread so boot eMMC I/O never stalls plannerd
+      t = threading.Thread(target=self._startup_load_and_refresh, name="vdot_statewide_boot", daemon=True)
+      t.start()
+    else:
+      self._load_from_disk()
+
+  def _startup_load_and_refresh(self) -> None:
+    self._load_from_disk()
+    self.ensure_fresh_async()
 
   @property
   def loaded(self) -> bool:

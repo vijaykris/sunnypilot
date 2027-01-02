@@ -163,9 +163,13 @@ class SpeedLimitResolver:
     # Intentionally ignore raw OSM map_data.speedLimit (crowd-sourced OSM speed tags are unreliable).
     # Keep only offline map_data.roadName for road-name locking in Personal Signs -> TomTom -> VDOT.
     blinker_on = False
+    left_blinker = False
+    right_blinker = False
     try:
       cs = sm['carState']
-      blinker_on = bool(cs.leftBlinker or cs.rightBlinker)
+      left_blinker = bool(cs.leftBlinker)
+      right_blinker = bool(cs.rightBlinker)
+      blinker_on = left_blinker or right_blinker
     except Exception:
       pass
     road_name = str(getattr(map_data, "roadName", "") or "")
@@ -192,13 +196,19 @@ class SpeedLimitResolver:
     if self._tomtom_client is not None and hasattr(self._tomtom_client, "lookup_ahead_drop_mph"):
       # Keep an already-latched predictive glide active if driver signals a lane change mid-glide
       glide_latched = self._route_glide_latched_limit > 0.
-      drop = self._tomtom_client.lookup_ahead_drop_mph(
+      drop_kw = dict(
         lat=float(gps_data.latitude),
         lon=float(gps_data.longitude),
         heading_deg=heading_deg,
         road_name=road_name,
         blinker_on=(blinker_on and not glide_latched),
       )
+      try:
+        drop = self._tomtom_client.lookup_ahead_drop_mph(
+          **drop_kw, left_blinker=left_blinker, right_blinker=right_blinker,
+        )
+      except TypeError:
+        drop = self._tomtom_client.lookup_ahead_drop_mph(**drop_kw)
       if drop is not None:
         route_ahead_ms = float(drop[0]) * CV.MPH_TO_MS
         route_ahead_dist = float(drop[1])

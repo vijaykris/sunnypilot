@@ -115,6 +115,7 @@ class HighwaySpeedCountdown:
     self._cancel_btn_mask: int = int(_CANCEL_BUTTON_BITS)
     self._release_toggle_prev: int = 0
     self._pressed_prev: int = 0
+    self._engage_held_mask: int = 0
     self._pending_cancel_btn: bool = False
     self.last_cancel_token: tuple[int, str] = self._read_cancel_token()
     self.last_shm_write_t: float = -999.0
@@ -128,7 +129,15 @@ class HighwaySpeedCountdown:
     released = rt ^ self._release_toggle_prev
     self._pressed_prev = bp
     self._release_toggle_prev = rt
-    if self._cancel_btn_mask and ((pressed_rise | released) & self._cancel_btn_mask):
+    if not self.prev_long_enabled:
+      # Track buttons held while disengaged (e.g., RES/SET engage press) so their subsequent
+      # release right after engaging never self-suppresses immediate SLA.
+      self._engage_held_mask = bp
+      return
+    non_engage_release = released & (~self._engage_held_mask)
+    if released:
+      self._engage_held_mask &= ~released
+    if self._cancel_btn_mask and ((pressed_rise | non_engage_release) & self._cancel_btn_mask):
       self._pending_cancel_btn = True
 
   def _read_cancel_token(self) -> tuple[int, str]:
@@ -260,6 +269,7 @@ class HighwaySpeedCountdown:
       self._engage_t = now
     self.prev_long_enabled = True
     cluster_changed = self.prev_cluster_mph is not None and v_cruise_cluster_mph != self.prev_cluster_mph
+    engage_grace = (now - self._engage_t) < 0.6
     post_apply_or_engage_grace = (
       (now - self._last_apply_exit_t) < 1.0
       or (now - self._engage_t) < 1.0
@@ -278,12 +288,15 @@ class HighwaySpeedCountdown:
 
     # In immediate mode (countdown_duration_s == 0), a genuine manual speed edit in idle suppresses
     # re-applying the SAME speed zone indefinitely so we never fight the driver's manual trim.
-    # Ignore cluster_changed during the 1.0 s grace window after engaging or exiting applying so
-    # internal VCruiseHelper syncs never self-suppress a newly arriving speed zone.
-    manual_trim_in_idle = bool(btn_canceled or (cluster_changed and not post_apply_or_engage_grace))
+    # Ignore engage-button release (< 0.6 s after engage) and internal VCruiseHelper cluster syncs
+    # during the 1.0 s grace window after engaging or exiting applying.
+    manual_trim_in_idle = bool(
+      (btn_canceled and not engage_grace)
+      or (cluster_changed and not post_apply_or_engage_grace)
+    )
     if self.countdown_duration_s <= 0.0 and self.state == "idle" and is_highway and manual_trim_in_idle:
       self.suppressed_target_mph = int(target_mph)
-      if btn_canceled:
+      if btn_canceled and not engage_grace:
         self.last_manual_change_t = now
 
     # --- State: COUNTING (3-2-1 opt-out countdown) ---

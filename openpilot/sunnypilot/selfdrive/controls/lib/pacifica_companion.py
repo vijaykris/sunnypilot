@@ -3564,7 +3564,7 @@ class SoftwareUpdateManager:
         merged = False
         self._set_status(state="error", error="diff check failed", message="Diff check failed - rolled back")
         return self.status()
-      _COMPILED_EXTS = (".cc", ".cpp", ".c", ".h", ".hpp", ".capnp", ".pyx", ".pxd", ".rs")
+      _COMPILED_EXTS = (".cc", ".cpp", ".c", ".h", ".hpp", ".capnp", ".pyx", ".pxd", ".rs", ".signed", ".bin")
       _BUILD_NAMES = ("SConscript", "SConstruct", "Cargo.toml")
       changed_py = []
       for line in (diff.stdout or "").splitlines():
@@ -3616,10 +3616,12 @@ class SoftwareUpdateManager:
         )
         self._reboot_fn()
       else:
+        self._rollback(old_sha)
+        merged = False
         self._set_status(
-          state="pending_reboot",
-          commit=remote_sha[:7],
-          message=f"Updated to {remote_sha[:7]} - applies next boot",
+          state="idle",
+          error="Shift to PARK first",
+          message="Shifted out of Park before reboot - rolled back",
         )
       return self.status()
     except Exception as e:

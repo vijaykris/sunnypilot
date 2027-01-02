@@ -133,7 +133,7 @@ class LongitudinalPlannerSP:
     sla_v_target = self.sla.output_v_target
     if not self.sla.pcm_op_long:
       cancel_btn = any(
-        ev.type in _CANCEL_BUTTON_TYPES
+        bool(getattr(ev, "pressed", True)) and ev.type in _CANCEL_BUTTON_TYPES
         for ev in (getattr(CS, "buttonEvents", None) or ())
       )
       raw_lim_mph = (self.resolver.speed_limit * CV.MS_TO_MPH) if self.resolver.speed_limit_valid else 0.0

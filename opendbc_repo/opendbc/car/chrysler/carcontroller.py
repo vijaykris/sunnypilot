@@ -48,6 +48,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self._acc_arm_drive_frames = 0
     self._acc_arm_attempts = 0
     self._acc_arm_pulse_frames = 0
+    self._acc_arm_pulse_tx_left = 0
     self._acc_arm_cooldown_frames = 0
     self._acc_arm_btn_frame = 0
     self._acc_arm_last_tx_frame = -100
@@ -185,9 +186,11 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       if CS.out.cruiseState.available or CS.out.cruiseState.enabled or CS.out.cruiseState.nonAdaptive or manual_main_btn:
         self._acc_auto_arm_done = True
         self._acc_arm_pulse_frames = 0
+        self._acc_arm_pulse_tx_left = 0
       elif CS.out.accFaulted or CS.out.gearShifter != structs.CarState.GearShifter.drive:
         self._acc_arm_drive_frames = 0
         self._acc_arm_pulse_frames = 0
+        self._acc_arm_pulse_tx_left = 0
         if self._acc_arm_attempts >= 2:
           self._acc_auto_arm_done = True
       else:
@@ -198,18 +201,22 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         busy_arm = bool(btn_sent_this_frame or driver_btn or CC.cruiseControl.cancel or CC.cruiseControl.resume)
         if self._acc_arm_pulse_frames > 0:
           self._acc_arm_pulse_frames -= 1
-          if not busy_arm and CS.button_counter != self._last_tx_btn_counter:
+          if not busy_arm and self._acc_arm_pulse_tx_left > 0 and CS.button_counter != self._last_tx_btn_counter:
             self._last_tx_btn_counter = CS.button_counter
             btn_offset = [1, 1, 0, None][self._acc_arm_btn_frame % 4]
             self._acc_arm_btn_frame += 1
             if btn_offset is not None:
               btn_sent_this_frame = True
               self._acc_arm_last_tx_frame = self.frame
+              self._acc_arm_pulse_tx_left -= 1
               can_sends.append(chryslercan.create_cruise_buttons(
                 self.packer, CS.cruise_btns, CS.button_counter + btn_offset, 0,
                 acc_on=True,
               ))
+              if self._acc_arm_pulse_tx_left <= 0:
+                self._acc_arm_pulse_frames = 0
           if self._acc_arm_pulse_frames == 0:
+            self._acc_arm_pulse_tx_left = 0
             if self._acc_arm_attempts >= 2:
               self._acc_auto_arm_done = True
             else:
@@ -221,7 +228,10 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
           and not busy_arm
         ):
           self._acc_arm_attempts += 1
-          self._acc_arm_pulse_frames = 15  # 150 ms pulse (~3 CAN ticks)
+          # Emit exactly 2 consecutive 50 Hz 0x23B ACC_OnOff frames (phase-independent!) so DASM
+          # latches cleanly with zero Panda H7 !acc_main_on tx_blocked rejects under 20-35 ms USB lag.
+          self._acc_arm_pulse_frames = 8
+          self._acc_arm_pulse_tx_left = 2
           self._acc_arm_btn_frame = 0
 
     self.frame += 1
