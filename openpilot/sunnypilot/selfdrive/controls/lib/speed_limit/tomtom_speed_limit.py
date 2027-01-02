@@ -749,8 +749,14 @@ def parse_tomtom_response(
     else:
       osm_core = _core_road_tokens(road_stripped)
       tt_core = _core_road_tokens(tt_combined)
-      if not (osm_core and (osm_core & tt_core)):
-        return None
+      if osm_core or tt_core:
+        if not (osm_core and (osm_core & tt_core)):
+          return None
+      else:
+        osm_all = set(_TOKEN_RE.findall(road_stripped.lower()))
+        tt_all = set(_TOKEN_RE.findall(tt_combined.lower()))
+        if not (osm_all and osm_all == tt_all):
+          return None
 
   # 7. Sanity jump cap & blinker upward guard
   if not untagged_mode:
