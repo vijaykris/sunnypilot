@@ -1189,10 +1189,23 @@ def test_pacifica_acc_assist(env):
       v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=38,
       lead_present=True, lead_drel=20.0, lead_vlead=30.0 * MPH_TO_MS, model_v_x=vx_stop, model_x=px_stop,
     ))
-  r_lstop = a2b.update_step(**base_kw(
+  # 1-frame radar flicker must NOT immediately cancel ACC (holds speed via anti-surge cap instead)
+  r_flicker = a2b.update_step(**base_kw(
     v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=38,
     lead_present=False, lead_drel=999.0, model_v_x=vx_stop, model_x=px_stop,
   ))
+  assert not r_flicker.cancel_acc and r_flicker.cluster_speed_cap_mph == 30, (
+    f"1-frame radar dropout should hold anti-surge without immediate cancel: {r_flicker}"
+  )
+  # Sustained vanished lead + stop predicted (>= 0.18 s) fires lead_vanished_stop cancel cleanly
+  r_lstop = r_flicker
+  for _ in range(20):
+    r_lstop = a2b.update_step(**base_kw(
+      v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=38,
+      lead_present=False, lead_drel=999.0, model_v_x=vx_stop, model_x=px_stop,
+    ))
+    if r_lstop.cancel_acc:
+      break
   assert r_lstop.cancel_acc and r_lstop.soft_chime and r_lstop.reason == "lead_vanished_stop"
 
   # 3. Red-Light / Stop-Sign Coast-Cancel (surface streets only, never highway > 56 mph)

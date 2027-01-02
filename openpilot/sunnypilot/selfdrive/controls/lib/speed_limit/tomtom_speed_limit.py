@@ -373,6 +373,7 @@ class TomTomRouteSpeedMap:
     min_persist_m: float = ROUTE_AHEAD_MIN_PERSIST_M,
     left_blinker: bool = False,
     right_blinker: bool = False,
+    allow_blinker: bool = False,
   ) -> tuple[float, float] | None:
     """Return (lower_mph, distance_m) for a qualifying persistent speed-limit drop ahead on-route."""
     cur_mph, idx, t, _any_d = self._locate(lat, lon, heading_deg)
@@ -391,15 +392,20 @@ class TomTomRouteSpeedMap:
       cand_mph = segs[j][5]
       if cand_mph is None or cand_mph > (cur_mph - min_drop_mph):
         continue
-      # 2-tier confirmation: never trigger a predictive drop into a highway exit ramp unless committed
+      # 2-tier confirmation: highway exit ramps require confirmation (blinker/heading/past-split);
+      # non-exit-zone drops wait while signaling a lane change unless a glide is already latched.
       seg_mid_m = 0.5 * (seg_start + segs[j][7])
+      in_exit_zone = False
       blocked_by_exit = False
       for zone in self.exit_zones:
         if zone[1] <= seg_mid_m <= zone[2]:
+          in_exit_zone = True
           if not self._exit_zone_confirmed(car_m, heading_deg, zone, left_blinker, right_blinker):
             blocked_by_exit = True
             break
       if blocked_by_exit:
+        continue
+      if not in_exit_zone and (left_blinker or right_blinker) and not allow_blinker:
         continue
       # Verify the lower speed limit persists for >= min_persist_m (ignore tiny glitches)
       persist_m = 0.0
@@ -1086,7 +1092,10 @@ class TomTomSpeedLimitClient:
     right_blinker: bool = False,
   ) -> tuple[float, float] | None:
     """Non-blocking RAM read for an upcoming persistent speed-limit drop along the active TomTom route."""
-    if not self.api_key or (blinker_on and not allow_blinker):
+    if not self.api_key:
+      return None
+    # Legacy callers passing only blinker_on=True without side flags still suppress drops unless allow_blinker=True
+    if blinker_on and not allow_blinker and not (left_blinker or right_blinker):
       return None
     if _has_excluded_token((road_name or "").strip()):
       return None
@@ -1095,7 +1104,12 @@ class TomTomSpeedLimitClient:
     if route_map is None:
       return None
     return route_map.lookup_upcoming_drop(
-      lat, lon, heading_deg, left_blinker=left_blinker, right_blinker=right_blinker,
+      lat,
+      lon,
+      heading_deg,
+      left_blinker=left_blinker,
+      right_blinker=right_blinker,
+      allow_blinker=(allow_blinker or not blinker_on),
     )
 
   def lookup_ahead_rise_mph(
@@ -1180,13 +1194,14 @@ class TomTomSpeedLimitClient:
       route_mph, off_m = route_map.lookup(lat, lon, heading_deg)
       if route_mph is not None:
         v_ego_mph = v_ego_ms * MS_TO_MPH
-        # Missed-exit / parallel-ramp safety guard: reject steep downward route drops (> 20 mph below
-        # ref_mph or < 35 mph while cruising > 50 mph) when off centerline (> 12 m) or still on an
-        # interstate without blinker commitment, falling through to off-route replan + revgeo/VDOT.
+        # Missed-exit / parallel-ramp safety guard: reject steep downward route drops (>= 20 mph below
+        # ref_mph, >= 15 mph when off centerline > 12 m, or <= 35 mph while cruising > 50 mph) when off
+        # centerline (> 12 m) or still on an interstate without blinker commitment, falling back to revgeo/VDOT.
         is_interstate_name = bool(re.search(r"\b(I|INTERSTATE)[\s\-]*\d+", road_clean, re.IGNORECASE))
         steep_drop = (
-          (ref_mph > 0.0 and (ref_mph - route_mph) > MAX_OVERRIDE_DELTA_MPH)
-          or (v_ego_mph > 50.0 and route_mph < 35.0)
+          (ref_mph > 0.0 and (ref_mph - route_mph) >= MAX_OVERRIDE_DELTA_MPH)
+          or (off_m > 12.0 and ref_mph > 0.0 and (ref_mph - route_mph) >= 15.0)
+          or (v_ego_mph > 50.0 and route_mph <= 35.0)
         )
         if steep_drop and (off_m > 12.0 or (is_interstate_name and not blinker_on and v_ego_mph > 45.0)):
           route_mph = None

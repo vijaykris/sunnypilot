@@ -179,6 +179,8 @@ class PacificaAccAssist:
     self._prev_lead_drel: float = 999.0
     self._anti_surge_timer_s: float = 0.0
     self._anti_surge_cap_mph: int | None = None
+    self._lead_vanished_stop_s: float = 0.0
+    self._lead_vanished_stop_armed: bool = False
     # Feature 3 state
     self._red_light_s: float = 0.0
     self._red_light_cooldown_s: float = 0.0
@@ -201,6 +203,8 @@ class PacificaAccAssist:
     self._prev_lead_drel = 999.0
     self._anti_surge_timer_s = 0.0
     self._anti_surge_cap_mph = None
+    self._lead_vanished_stop_s = 0.0
+    self._lead_vanished_stop_armed = False
     self._red_light_s = 0.0
     self._blinker_steer_s = 0.0
     self._blinker_decel_s = 0.0
@@ -373,15 +377,35 @@ class PacificaAccAssist:
       )
     )
 
+    stop_predicted = (
+      profile is not None
+      and profile[3] < RED_LIGHT_V7S_MAX_MS
+      and profile[4] < RED_LIGHT_VEND_MAX_MS
+      and profile[5] < max_stop_dist_m
+      and v_ego <= RED_LIGHT_MAX_V_MS
+    )
+
     if lead_vanished and profile is not None:
-      v3s, _v4s, _v5s, v7s, vend, xend = profile
-      if v7s < RED_LIGHT_V7S_MAX_MS and vend < RED_LIGHT_VEND_MAX_MS and xend < max_stop_dist_m and v_ego <= RED_LIGHT_MAX_V_MS:
-        self._red_light_cooldown_s = RED_LIGHT_COOLDOWN_S
-        self.reset()
-        return AccAssistOutput(cancel_acc=True, soft_chime=True, reason="lead_vanished_stop")
-      if v3s < (v_ego + ANTI_SURGE_OPEN_ROAD_DV_MS):
+      v3s = profile[0]
+      if stop_predicted or v3s < (v_ego + ANTI_SURGE_OPEN_ROAD_DV_MS):
         self._anti_surge_timer_s = ANTI_SURGE_DURATION_S
         self._anti_surge_cap_mph = max(PAC_MIN_ACC_MPH, int(round(v_ego_mph)))
+      if stop_predicted:
+        # Arm debounced lead-vanished stop cancel (0.18 s) so a 1-frame radar track flicker holds
+        # speed via anti-surge without spuriously disengaging stock ACC.
+        self._lead_vanished_stop_armed = True
+        self._lead_vanished_stop_s = 0.0
+
+    if self._lead_vanished_stop_armed:
+      if (lead_present and lead_drel <= HOLD_LEAD_MAX_DREL_M) or not stop_predicted:
+        self._lead_vanished_stop_armed = False
+        self._lead_vanished_stop_s = 0.0
+      else:
+        self._lead_vanished_stop_s += self.dt
+        if self._lead_vanished_stop_s >= 0.18:
+          self._red_light_cooldown_s = RED_LIGHT_COOLDOWN_S
+          self.reset()
+          return AccAssistOutput(cancel_acc=True, soft_chime=True, reason="lead_vanished_stop")
 
     if holding_lead_now:
       self._holding_lead_s = min(self._holding_lead_s + self.dt, 5.0)

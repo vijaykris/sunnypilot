@@ -265,11 +265,14 @@ class HighwaySpeedCountdown:
       self.prev_long_enabled = False
       return CountdownOutput(state="idle", target_v_ms=None, suppress_sla=False)
 
-    if not self.prev_long_enabled:
+    just_engaged = not self.prev_long_enabled
+    if just_engaged:
       self._engage_t = now
     self.prev_long_enabled = True
+    # Ignore cancel_btn_pressed only on the single rising engage tick; _engage_held_mask + ev.pressed
+    # already block engage-button release edges, so intentional SET-/SET+ trims even 0.25 s after engage take effect.
+    effective_btn_cancel = bool(btn_canceled and not just_engaged)
     cluster_changed = self.prev_cluster_mph is not None and v_cruise_cluster_mph != self.prev_cluster_mph
-    engage_grace = (now - self._engage_t) < 0.6
     post_apply_or_engage_grace = (
       (now - self._last_apply_exit_t) < 1.0
       or (now - self._engage_t) < 1.0
@@ -288,15 +291,14 @@ class HighwaySpeedCountdown:
 
     # In immediate mode (countdown_duration_s == 0), a genuine manual speed edit in idle suppresses
     # re-applying the SAME speed zone indefinitely so we never fight the driver's manual trim.
-    # Ignore engage-button release (< 0.6 s after engage) and internal VCruiseHelper cluster syncs
-    # during the 1.0 s grace window after engaging or exiting applying.
+    # Ignore internal VCruiseHelper cluster syncs during the 1.0 s grace window after engaging or exiting applying.
     manual_trim_in_idle = bool(
-      (btn_canceled and not engage_grace)
+      effective_btn_cancel
       or (cluster_changed and not post_apply_or_engage_grace)
     )
     if self.countdown_duration_s <= 0.0 and self.state == "idle" and is_highway and manual_trim_in_idle:
       self.suppressed_target_mph = int(target_mph)
-      if btn_canceled and not engage_grace:
+      if effective_btn_cancel:
         self.last_manual_change_t = now
 
     # --- State: COUNTING (3-2-1 opt-out countdown) ---

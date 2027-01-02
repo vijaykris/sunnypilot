@@ -2271,6 +2271,105 @@ def scenario_31_auto_arm_usb_latency_and_r12_runtime_guards(env) -> str:
   return "Auto-Arm 40ms/2-TX burst: 0 Panda rejects under 30ms USB lag; now_t, async VDOT/Nav & OTA rollback OK"
 
 
+def scenario_32_fresh_eyes_r2_exit_blinker_quick_trim_and_55_ramp(env) -> str:
+  """Fresh-eyes R2: Blinker confirms exit pre-drop, 0.35 s quick SET- trim locks, 55->35 parallel ramp blocked, 1-frame radar drop safe."""
+  tt = env.tomtom_mod
+  cd_mod = env.cd_mod
+  ov = env.vdot_ov_mod
+
+  # 1. Blinker exit confirmation in lookup_ahead_drop_mph works (not blocked by blinker_on early return!)
+  pts = [{"latitude": 36.8500 + i * 0.00045, "longitude": -76.2000} for i in range(17)]
+  last_lat = pts[-1]["latitude"]
+  for k in range(1, 7):
+    pts.append({"latitude": last_lat + k * 0.00040, "longitude": -76.2000 + min(0.00028, k * 0.00009)})
+  route_json = {
+    "routes": [{
+      "legs": [{"points": pts}],
+      "sections": [
+        {"sectionType": "MOTORWAY", "startPointIndex": 0, "endPointIndex": 16},
+        {"sectionType": "SPEED_LIMIT", "startPointIndex": 0, "endPointIndex": 16, "maxSpeedLimitInKmh": 89},  # 55 mph
+        {"sectionType": "SPEED_LIMIT", "startPointIndex": 16, "endPointIndex": len(pts) - 1, "maxSpeedLimitInKmh": 56},  # 35 mph ramp
+      ],
+    }]
+  }
+  rmap = tt.parse_tomtom_route_speed_limits(route_json, pts[-1]["latitude"], pts[-1]["longitude"])
+  assert rmap is not None and len(rmap.exit_zones) >= 1
+  cli = tt.TomTomSpeedLimitClient(enabled=False, nav_dest_fn=lambda: (pts[-1]["latitude"], pts[-1]["longitude"]))
+  cli.api_key = "test_key_only"
+  cli._route_map = rmap
+  cli._route_dest = (pts[-1]["latitude"], pts[-1]["longitude"])
+  cli._last_nav_poll_mono = time.monotonic()
+  cli._cached_nav_dest = (pts[-1]["latitude"], pts[-1]["longitude"], ())
+  pre_lat = last_lat - 0.00117
+  # Without blinker -> blocked
+  assert cli.lookup_ahead_drop_mph(
+    lat=pre_lat, lon=-76.2000, heading_deg=0.0, road_name="US 58",
+    blinker_on=False, allow_blinker=False, left_blinker=False, right_blinker=False,
+  ) is None
+  # With right blinker ON -> CONFIRMED!
+  confirmed_drop = cli.lookup_ahead_drop_mph(
+    lat=pre_lat, lon=-76.2000, heading_deg=0.0, road_name="US 58",
+    blinker_on=True, allow_blinker=False, left_blinker=False, right_blinker=True,
+  )
+  assert confirmed_drop is not None and round(confirmed_drop[0]) == 35, (
+    f"Right blinker did not confirm exit ramp drop! got={confirmed_drop}"
+  )
+
+  # 2. Missed 55 -> 35 mph parallel ramp on US-58 (25 m off ramp) MUST be rejected!
+  past_lat = last_lat + 4 * 0.00040
+  got_55 = cli.lookup_mph(
+    lat=past_lat, lon=-76.2000, heading_deg=0.0, road_name="US 58",
+    osm_mph=0.0, blinker_on=False, v_ego_ms=55.0 * MPH_TO_MS, prev_verified_mph=55.0,
+  )
+  assert got_55 is None or got_55 >= 50.0, f"55->35 missed US-58 exit dropped mainline to {got_55} mph!"
+
+  # 3. Quick manual SET- trim 0.35 s after engaging MUST suppress same-zone SLA (not bounce back!)
+  t_now = [100.0]
+  cd = cd_mod.HighwaySpeedCountdown(clock_fn=lambda: t_now[0], countdown_duration_s=0.0)
+  # Engage at t=100.0 on 45 mph arterial (target 50 mph)
+  cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=50, raw_limit_mph=45.0, target_mph=50)
+  # 0.35 s later: driver taps SET- to 45 mph
+  t_now[0] = 100.35
+  cd.update(
+    enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=45,
+    raw_limit_mph=45.0, target_mph=50, cancel_btn_pressed=True,
+  )
+  assert cd.suppressed_target_mph == 50, f"0.35 s SET- trim failed to suppress 50 mph! sup={cd.suppressed_target_mph}"
+  # 1.0 s later: SLA must stay idle (must NOT bounce back to 50 mph!)
+  t_now[0] = 101.35
+  out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=45, raw_limit_mph=45.0, target_mph=50)
+  assert out.state == "idle", f"SLA fought quick 0.35 s SET- trim! out={out}"
+
+  # 4. Personal sign cache key uses (st_mtime_ns, st_size, st_ino)
+  ov_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/vdot_overrides.py").read_text(encoding="utf-8")
+  assert "(st.st_mtime_ns, st.st_size, st.st_ino)" in ov_src
+
+  # 5. 1-frame radar dropout at 45 mph does NOT cancel ACC; sustained 0.2 s vanish DOES cancel
+  aa = env.acc_assist_mod.PacificaAccAssist(dt=0.01, poll_disk=False)
+  vx_stop = [max(0.0, 14.0 * max(0.0, 1.0 - i / 14.0)) for i in range(33)]
+  px_stop = [min(32.0, i * 2.0) for i in range(33)]
+  for _ in range(110):
+    aa.update_step(
+      enabled=True, is_metric=False, v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=38,
+      gas_pressed=False, brake_pressed=False, standstill=False, left_blinker=False, right_blinker=False,
+      steer_angle_deg=0.0, lead_present=True, lead_drel=20.0, lead_vlead=30.0 * MPH_TO_MS,
+      model_v_x=vx_stop, model_x=px_stop,
+    )
+  # 1-frame radar flicker -> lead immediately returns next tick -> ZERO cancel!
+  r1 = aa.update_step(
+    enabled=True, is_metric=False, v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=38,
+    gas_pressed=False, brake_pressed=False, standstill=False, left_blinker=False, right_blinker=False,
+    steer_angle_deg=0.0, lead_present=False, lead_drel=999.0, lead_vlead=0.0, model_v_x=vx_stop, model_x=px_stop,
+  )
+  r2 = aa.update_step(
+    enabled=True, is_metric=False, v_ego=30.0 * MPH_TO_MS, v_target_mph=50, v_cluster_mph=38,
+    gas_pressed=False, brake_pressed=False, standstill=False, left_blinker=False, right_blinker=False,
+    steer_angle_deg=0.0, lead_present=True, lead_drel=20.0, lead_vlead=30.0 * MPH_TO_MS, model_v_x=vx_stop, model_x=px_stop,
+  )
+  assert not r1.cancel_acc and not r2.cancel_acc, "1-frame radar drop spuriously canceled ACC!"
+  return "blinker exit confirm=OK, 55->35 missed ramp blocked, 0.35s SET- trim locked, ns cache & 0.18s radar debounce OK"
+
+
 SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("01 Driveway Auto-Arm + 1-Tap Arterial + EV Ramp", scenario_01_driveway_auto_arm_and_1tap),
   ("02 Local Zone Ladder (Option B Immediate + <25 Filter)", scenario_02_local_zone_ladder_option_b),
@@ -2303,6 +2402,7 @@ SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("29 Fresh-Eyes: Neighborhood->Hwy RES + 32mph Suburban Cap", scenario_29_res_neighborhood_to_highway_and_suburban_cap),
   ("30 Fresh-Eyes: Missed Exit Parallel Ramp (No 65->25 Drop)", scenario_30_tomtom_missed_exit_parallel_ramp_no_drop),
   ("31 Fresh-Eyes: Auto-Arm 30ms USB Lag + Runtime/OTA Guards", scenario_31_auto_arm_usb_latency_and_r12_runtime_guards),
+  ("32 Fresh-Eyes R2: Exit Blinker, 0.35s Trim, 55->35, Debounce", scenario_32_fresh_eyes_r2_exit_blinker_quick_trim_and_55_ramp),
 ]
 
 

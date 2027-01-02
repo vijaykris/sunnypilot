@@ -205,7 +205,14 @@ class SpeedLimitResolver:
       )
       try:
         drop = self._tomtom_client.lookup_ahead_drop_mph(
-          **drop_kw, left_blinker=left_blinker, right_blinker=right_blinker,
+          lat=float(gps_data.latitude),
+          lon=float(gps_data.longitude),
+          heading_deg=heading_deg,
+          road_name=road_name,
+          blinker_on=blinker_on,
+          allow_blinker=glide_latched,
+          left_blinker=left_blinker,
+          right_blinker=right_blinker,
         )
       except TypeError:
         drop = self._tomtom_client.lookup_ahead_drop_mph(**drop_kw)

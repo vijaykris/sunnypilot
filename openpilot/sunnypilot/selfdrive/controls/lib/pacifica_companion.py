@@ -450,6 +450,9 @@ def _save_sign_map(rows: list[dict[str, Any]], path: Path = DEFAULT_SIGN_MAP_PAT
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+    ov_mod = sys.modules.get("openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.vdot_overrides")
+    if ov_mod is not None and hasattr(ov_mod, "_PERSONAL_CACHE"):
+      ov_mod._PERSONAL_CACHE.pop(str(path), None)
 
 
 def upsert_sign(
