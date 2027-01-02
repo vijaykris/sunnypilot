@@ -39,7 +39,7 @@ except Exception:
 SLA_COUNTDOWN_SHM_PATH = Path("/dev/shm/pacifica_sla_countdown.json")
 SLA_CANCEL_SHM_PATH = Path("/dev/shm/pacifica_sla_cancel")
 
-COUNTDOWN_DURATION_S = 3.0
+COUNTDOWN_DURATION_S = 0.0  # Immediate auto-adjust (Option B); set > 0.0 to re-enable opt-out countdown
 HIGHWAY_MIN_LIMIT_MPH = 24.5  # >= 25 mph (covers local 25-45 mph + highways; ignores < 25 mph / bad 15.5 mph OSM tags)
 MIN_DELTA_MPH = 3
 MIN_VALID_CLUSTER_MPH = 20
@@ -77,10 +77,12 @@ class HighwaySpeedCountdown:
     countdown_path: Path = SLA_COUNTDOWN_SHM_PATH,
     cancel_path: Path = SLA_CANCEL_SHM_PATH,
     clock_fn: Callable[[], float] = time.monotonic,
+    countdown_duration_s: float = COUNTDOWN_DURATION_S,
   ) -> None:
     self.countdown_path = Path(countdown_path)
     self.cancel_path = Path(cancel_path)
     self._clock = clock_fn
+    self.countdown_duration_s = max(0.0, float(countdown_duration_s))
 
     self.state: str = "idle"
     self.countdown_from_mph: int = 0
@@ -145,7 +147,7 @@ class HighwaySpeedCountdown:
       "from_mph": int(from_mph),
       "to_mph": int(to_mph),
       "rem_s": round(max(0.0, rem_s), 2),
-      "total_s": COUNTDOWN_DURATION_S,
+      "total_s": self.countdown_duration_s,
     }
     try:
       tmp = self.countdown_path.with_suffix(".tmp")
@@ -176,6 +178,29 @@ class HighwaySpeedCountdown:
     self.countdown_to_mph = 0
     self.chime_triggered = False
     self._clear_shm()
+
+  def _enter_applying(self, now: float, dash_mph: int, v_cruise_cluster_mph: int, target_mph: int) -> CountdownOutput:
+    self.state = "applying"
+    self.applying_from_mph = int(dash_mph)
+    self.applying_target_mph = int(target_mph)
+    self.applying_start_t = now
+    self.applying_last_progress_t = now
+    self.applying_best_err = abs(self.applying_target_mph - dash_mph)
+    self._vcruise_synced = abs(v_cruise_cluster_mph - self.applying_target_mph) <= 1
+    self._vcruise_synced_mph = int(v_cruise_cluster_mph) if self._vcruise_synced else None
+    self._dash_close_since_t = -1.0
+    self.chime_triggered = False
+    self._clear_shm()
+    sync_sla = not self._vcruise_synced
+    return CountdownOutput(
+      state="applying",
+      target_v_ms=float(self.applying_target_mph) * CV.MPH_TO_MS,
+      suppress_sla=(not sync_sla),
+      sync_sla_active=sync_sla,
+      from_mph=self.applying_from_mph,
+      to_mph=self.applying_target_mph,
+      rem_s=0.0,
+    )
 
   def _reset_session(self) -> None:
     self.state = "idle"
@@ -241,6 +266,13 @@ class HighwaySpeedCountdown:
 
     is_highway = raw_limit_mph >= HIGHWAY_MIN_LIMIT_MPH and target_mph > 0
 
+    # In immediate mode (countdown_duration_s == 0), a manual speed edit in idle suppresses
+    # re-applying the SAME speed zone indefinitely so we never fight the driver's manual trim.
+    if self.countdown_duration_s <= 0.0 and self.state == "idle" and is_highway and (cluster_changed or btn_canceled):
+      self.suppressed_target_mph = int(target_mph)
+      if btn_canceled:
+        self.last_manual_change_t = now
+
     # --- State: COUNTING (3-2-1 opt-out countdown) ---
     if self.state == "counting":
       driver_canceled = (
@@ -267,29 +299,9 @@ class HighwaySpeedCountdown:
         self._clear_shm()
         return CountdownOutput(state="idle", target_v_ms=None, suppress_sla=is_highway)
 
-      rem_s = COUNTDOWN_DURATION_S - (now - self.countdown_start_t)
+      rem_s = self.countdown_duration_s - (now - self.countdown_start_t)
       if rem_s <= 0.0:
-        self.state = "applying"
-        self.applying_from_mph = dash_mph
-        self.applying_target_mph = self.countdown_to_mph
-        self.applying_start_t = now
-        self.applying_last_progress_t = now
-        self.applying_best_err = abs(self.applying_target_mph - dash_mph)
-        self._vcruise_synced = abs(v_cruise_cluster_mph - self.applying_target_mph) <= 1
-        self._vcruise_synced_mph = int(v_cruise_cluster_mph) if self._vcruise_synced else None
-        self._dash_close_since_t = -1.0
-        self.chime_triggered = False
-        self._clear_shm()
-        sync_sla = not self._vcruise_synced
-        return CountdownOutput(
-          state="applying",
-          target_v_ms=float(self.applying_target_mph) * CV.MPH_TO_MS,
-          suppress_sla=(not sync_sla),
-          sync_sla_active=sync_sla,
-          from_mph=self.applying_from_mph,
-          to_mph=self.applying_target_mph,
-          rem_s=0.0,
-        )
+        return self._enter_applying(now, dash_mph, v_cruise_cluster_mph, self.countdown_to_mph)
 
       self._write_shm(now, self.countdown_from_mph, self.countdown_to_mph, rem_s)
       return CountdownOutput(
@@ -380,9 +392,12 @@ class HighwaySpeedCountdown:
       self.cand_target_mph = None
       self.cand_since_t = now
 
-    # Re-arm after cancel ONLY on a DIFFERENT steady highway zone + post-cancel cooldown
+    # Re-arm after cancel or manual trim ONLY on a DIFFERENT steady speed zone
     if self.suppressed_target_mph is not None and is_highway and target_mph != self.suppressed_target_mph:
-      if (now - self.cand_since_t) >= STABLE_AFTER_CANCEL_S and (now - self.last_cancel_t) >= POST_CANCEL_COOLDOWN_S:
+      if self.last_cancel_t > 0.0:
+        if (now - self.cand_since_t) >= STABLE_AFTER_CANCEL_S and (now - self.last_cancel_t) >= POST_CANCEL_COOLDOWN_S:
+          self.suppressed_target_mph = None
+      elif (now - self.cand_since_t) >= STABLE_NORMAL_S and (now - self.last_manual_change_t) >= MANUAL_CRUISE_HOLD_S:
         self.suppressed_target_mph = None
 
     delta = abs(target_mph - v_cruise_cluster_mph)
@@ -407,27 +422,7 @@ class HighwaySpeedCountdown:
       and (long_override or (v_ego_mph is not None and float(v_ego_mph) >= v_cruise_cluster_mph + 3.0))
     )
     if accel_merge_up:
-      self.state = "applying"
-      self.applying_from_mph = dash_mph
-      self.applying_target_mph = int(target_mph)
-      self.applying_start_t = now
-      self.applying_last_progress_t = now
-      self.applying_best_err = abs(self.applying_target_mph - dash_mph)
-      self._vcruise_synced = abs(v_cruise_cluster_mph - self.applying_target_mph) <= 1
-      self._vcruise_synced_mph = int(v_cruise_cluster_mph) if self._vcruise_synced else None
-      self._dash_close_since_t = -1.0
-      self.chime_triggered = False
-      self._clear_shm()
-      sync_sla = not self._vcruise_synced
-      return CountdownOutput(
-        state="applying",
-        target_v_ms=float(self.applying_target_mph) * CV.MPH_TO_MS,
-        suppress_sla=(not sync_sla),
-        sync_sla_active=sync_sla,
-        from_mph=self.applying_from_mph,
-        to_mph=self.applying_target_mph,
-        rem_s=0.0,
-      )
+      return self._enter_applying(now, dash_mph, v_cruise_cluster_mph, target_mph)
 
     stable_req = STABLE_AFTER_CANCEL_S if self.last_cancel_t > 0.0 else STABLE_NORMAL_S
     can_start = (
@@ -444,13 +439,15 @@ class HighwaySpeedCountdown:
       and (now - self.cand_since_t) >= stable_req
     )
     if can_start:
+      if self.countdown_duration_s <= 0.0:
+        return self._enter_applying(now, dash_mph, v_cruise_cluster_mph, target_mph)
       self.state = "counting"
       self.countdown_from_mph = int(v_cruise_cluster_mph)
       self.countdown_to_mph = int(target_mph)
       self.countdown_start_t = now
       self.chime_triggered = True
       self._shm_active = False
-      self._write_shm(now, self.countdown_from_mph, self.countdown_to_mph, COUNTDOWN_DURATION_S)
+      self._write_shm(now, self.countdown_from_mph, self.countdown_to_mph, self.countdown_duration_s)
       return CountdownOutput(
         state="counting",
         target_v_ms=None,
@@ -458,7 +455,7 @@ class HighwaySpeedCountdown:
         chime=True,
         from_mph=self.countdown_from_mph,
         to_mph=self.countdown_to_mph,
-        rem_s=COUNTDOWN_DURATION_S,
+        rem_s=self.countdown_duration_s,
       )
 
     return CountdownOutput(state="idle", target_v_ms=None, suppress_sla=suppress_sla)

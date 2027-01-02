@@ -2992,14 +2992,41 @@ def test_highway_sla_countdown():
     shm_cd = td_p / "cd.json"
     shm_cancel = td_p / "cancel"
     now = [100.0]
-    cd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd_imm = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    assert cd_imm.countdown_duration_s == 0.0
+
+    # Option B default: immediate auto-adjust (no 3-2-1 popup, no chime) after 0.5 s settle for both UP & DOWN
+    out = cd_imm.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=45, raw_limit_mph=45.0, target_mph=50)
+    assert out.state == "idle"
+    now[0] += 0.6
+    out = cd_imm.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=45, raw_limit_mph=45.0, target_mph=50)
+    assert out.state == "applying" and out.chime is False and round(out.target_v_ms * MS_TO_MPH) == 50 and not shm_cd.is_file()
+    out = cd_imm.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=50, raw_limit_mph=45.0, target_mph=50)
+    assert out.state == "idle"
+
+    # Manual trim in SAME zone (50 -> 45) suppresses 50 indefinitely (never fights driver!), then NEW zone re-arms immediately
+    now[0] += 2.0
+    out = cd_imm.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=45, raw_limit_mph=45.0, target_mph=50)
+    assert out.state == "idle" and cd_imm.suppressed_target_mph == 50
+    now[0] += 120.0
+    out = cd_imm.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=45, raw_limit_mph=45.0, target_mph=50)
+    assert out.state == "idle" and out.suppress_sla is True
+    # Enter brand-new 35 mph zone (target 39) -> re-arms and applies immediately after 0.5 s settle
+    out = cd_imm.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=45, raw_limit_mph=35.0, target_mph=39)
+    assert out.state == "idle"
+    now[0] += 0.6
+    out = cd_imm.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=45, raw_limit_mph=35.0, target_mph=39)
+    assert out.state == "applying" and round(out.target_v_ms * MS_TO_MPH) == 39
+
+    # Legacy optional 3-2-1 countdown mode (countdown_duration_s=3.0)
+    cd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
 
     # Neighborhood / bad OSM < 25 mph (e.g., 15.5 mph) NEVER triggers 3-2-1 countdown
     out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=35, raw_limit_mph=15.5, target_mph=17)
     assert out.state == "idle" and not out.chime
 
     # Local 45 -> 35 mph drop (50 -> 39 mph) DOES trigger 3-2-1 countdown after 0.5 s debounce
-    cd_loc = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd_loc = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     out = cd_loc.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=50, raw_limit_mph=35.0, target_mph=39)
     assert out.state == "idle" and out.suppress_sla is True
     now[0] += 0.6
@@ -3010,7 +3037,7 @@ def test_highway_sla_countdown():
     assert out.state == "applying" and round(out.target_v_ms * MS_TO_MPH) == 39
 
     # Fresh highway session at 70 mph -> drop 70 -> 60 starts after 0.5 s stability debounce with single chime
-    cd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     out = cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
     assert out.state == "idle" and out.suppress_sla is True
     now[0] += 0.6
@@ -3062,7 +3089,7 @@ def test_highway_sla_countdown():
 
     # Gas pedal cancels slowdown immediately
     cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
-    cd_gas = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd_gas = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     cd_gas.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
     now[0] += 0.6
     assert cd_gas.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60).state == "counting"
@@ -3134,7 +3161,7 @@ def test_audit_fixes_regressions(env):
     now = [200.0]
 
     # 1. update_buttons catches 100 Hz RES / SET+ / SET- even when cancel_btn_pressed=False
-    cd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     # Ensure cancel mask works with stubbed ButtonType
     cd._cancel_btn_mask = (1 << 1) | (1 << 2) | (1 << 3)
     cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
@@ -3146,7 +3173,7 @@ def test_audit_fixes_regressions(env):
     assert out.state == "idle" and out.suppress_sla is True
 
     # 2. Upward EV Smooth Ramp 55 -> 70 taking 14 s with steady progress stays in "applying"
-    cd2 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd2 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     cd2.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
     now[0] += 0.6
     assert cd2.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70).state == "counting"
@@ -3160,7 +3187,7 @@ def test_audit_fixes_regressions(env):
     assert cd2.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=65.0, target_mph=70).state == "idle"
 
     # 2b. Real Pacifica split: v_cruise_cluster syncs to 72 via sync_sla_active while physical dash climbs 60 -> 72
-    cd_split = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd_split = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     cd_split.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, physical_cluster_mph=60, raw_limit_mph=65.0, target_mph=72)
     now[0] += 0.6
     assert cd_split.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, physical_cluster_mph=60, raw_limit_mph=65.0, target_mph=72).state == "counting"
@@ -3178,7 +3205,7 @@ def test_audit_fixes_regressions(env):
     assert "sync_sla_active" in lp_src and "physical_cluster_mph" in lp_src
 
     # 2c. +/-1 mph rounding (+10% on 55 mph -> target 60, VCruiseHelper rounds 97.4 kph -> 61) settles cleanly!
-    cd_rnd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd_rnd = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     cd_rnd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
     now[0] += 0.6
     assert cd_rnd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=70, raw_limit_mph=55.0, target_mph=60).state == "counting"
@@ -3192,7 +3219,7 @@ def test_audit_fixes_regressions(env):
     assert o_r2.state == "idle" and cd_rnd.suppressed_target_mph is None
 
     # 2d. Lower speed limit arriving mid-apply immediately aborts stale upward dial without suppressing new limit
-    cd_drop = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd_drop = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     cd_drop.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, physical_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
     now[0] += 0.6
     assert cd_drop.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, physical_cluster_mph=55, raw_limit_mph=65.0, target_mph=70).state == "counting"
@@ -3203,7 +3230,7 @@ def test_audit_fixes_regressions(env):
     assert o_abort.state == "idle" and cd_drop.suppressed_target_mph is None
 
     # 2e. Unsynced vCruise with physical dash at target suppresses target (never loops back to 3-2-1!)
-    cd_unsync = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd_unsync = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     cd_unsync.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
     now[0] += 0.6
     assert cd_unsync.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, physical_cluster_mph=70, raw_limit_mph=55.0, target_mph=60).state == "counting"
@@ -3217,7 +3244,7 @@ def test_audit_fixes_regressions(env):
     assert lp_src.count("SpeedLimitResolver()") == 1
 
     # True stall during applying exits cleanly & suppresses same target without double countdown or quiet-mode strike
-    cd3 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd3 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     cd3.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
     now[0] += 0.6
     cd3.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
@@ -3232,13 +3259,13 @@ def test_audit_fixes_regressions(env):
     assert cd3.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=60, raw_limit_mph=65.0, target_mph=70).state == "idle"
 
     # 3. curve_active=True blocks upward countdown; cluster 0 or 90 never starts a countdown
-    cd4 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd4 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     cd4.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70, curve_active=True)
     now[0] += 1.0
     assert cd4.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70, curve_active=True).state == "idle"
     assert cd4.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, raw_limit_mph=65.0, target_mph=70, curve_active=False).state == "counting"
 
-    cd5 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd5 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     for bad_spd in (0, 15, 90):
       cd5.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=bad_spd, raw_limit_mph=65.0, target_mph=70)
       now[0] += 1.0
@@ -3249,7 +3276,7 @@ def test_audit_fixes_regressions(env):
     fixed_mtime = int(now[0])
     shm_cancel.write_text("100.001\n", encoding="utf-8")
     os.utime(shm_cancel, (fixed_mtime, fixed_mtime))
-    cd6 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0])
+    cd6 = cd_mod.HighwaySpeedCountdown(countdown_path=shm_cd, cancel_path=shm_cancel, clock_fn=lambda: now[0], countdown_duration_s=3.0)
     cd6.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60)
     now[0] += 0.6
     assert cd6.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=70, raw_limit_mph=55.0, target_mph=60).state == "counting"
@@ -3936,6 +3963,7 @@ def test_round6_audit_regressions(env):
       countdown_path=Path(td) / "cd.json",
       cancel_path=Path(td) / "cancel",
       clock_fn=lambda: now[0],
+      countdown_duration_s=3.0,
     )
     # 55 -> 70 mph highway increase
     cd.update(enabled=True, long_enabled=True, long_override=False, v_cruise_cluster_mph=55, physical_cluster_mph=55, raw_limit_mph=65.0, target_mph=70)
@@ -4187,6 +4215,7 @@ def test_v6_bookmark_forcedecel_and_cancel_burst_safety(env):
       countdown_path=Path(td) / "cd.json",
       cancel_path=Path(td) / "cancel",
       clock_fn=lambda: now[0],
+      countdown_duration_s=3.0,
     )
     out = cd.update(
       enabled=True, long_enabled=True, long_override=True,
