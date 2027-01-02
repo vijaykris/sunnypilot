@@ -158,7 +158,8 @@ class SpeedLimitResolver:
       self._route_glide_latched_limit = 0.
       return
 
-    speed_limit = map_data.speedLimit if map_data.speedLimitValid else 0.
+    # Intentionally ignore raw OSM map_data.speedLimit (crowd-sourced OSM speed tags are unreliable).
+    # Keep only offline map_data.roadName for road-name locking in Personal Signs -> TomTom -> VDOT.
     blinker_on = False
     try:
       cs = sm['carState']
@@ -171,7 +172,7 @@ class SpeedLimitResolver:
       float(gps_data.latitude),
       float(gps_data.longitude),
       road_name,
-      float(speed_limit),
+      0.0,
       heading_deg=heading_deg,
       blinker_on=blinker_on,
       v_ego_ms=float(self.v_ego),
@@ -204,7 +205,7 @@ class SpeedLimitResolver:
         if rise is not None:
           route_ahead_ms = float(rise[0]) * CV.MPH_TO_MS
           route_ahead_dist = float(rise[1])
-    next_speed_limit = map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.
+    next_speed_limit = 0.
 
     self._calculate_map_data_limits(
       sm,
@@ -222,12 +223,6 @@ class SpeedLimitResolver:
     route_ahead_limit: float = 0.,
     route_ahead_distance: float = 0.,
   ) -> None:
-    gps_data = sm[self._gps_location_service]
-    map_data = sm['liveMapDataSP']
-
-    distance_since_fix = self.v_ego * self._gps_fix_age_s(sm, gps_data)
-    distance_to_speed_limit_ahead = max(0., map_data.speedLimitAheadDistance - distance_since_fix)
-
     self.limit_solutions[SpeedLimitSource.map] = speed_limit
     self.distance_solutions[SpeedLimitSource.map] = 0.
 

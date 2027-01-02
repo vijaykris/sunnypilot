@@ -1527,7 +1527,7 @@ def test_pacifica_companion_and_personal_signs():
       webrtc_stop_fn=lambda: stop_calls.append(1),
     )
     live_before = st_e.get_live()
-    assert live_before["speed_limit_mph"] == 35 and live_before["speed_limit_source"] == "osm" and live_before["personal_sign_id"] == ""
+    assert live_before["speed_limit_mph"] == 0 and live_before["speed_limit_source"] == "" and live_before["personal_sign_id"] == ""
     created_e = comp.upsert_sign(speed_mph=45, lat=36.8600, lon=-76.1800, heading_deg=180.0, road_name="Shore Dr", path=smap_e)
     live_after = st_e.get_live()
     assert live_after["speed_limit_mph"] == 45 and live_after["speed_limit_source"] == "personal" and live_after["personal_sign_id"] == created_e["id"]
@@ -4165,9 +4165,35 @@ def test_local_sla_and_engage_speed_limit_adoption(env):
     hx.update_v_cruise(make_cs(22, **kw), enabled=True, is_metric=False)
     assert to_mph(hx) == 25, f"{case_name} should fall back to 25 mph, got {to_mph(hx)}"
 
-  # 5. SpeedLimitResolver never uses unfiltered OSM speedLimitAhead (only route-locked TomTom ahead drops)
+  # 5. SpeedLimitResolver never uses raw OSM speedLimit or speedLimitAhead (only roadName -> Personal/TomTom/VDOT)
   slr_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py").read_text(encoding="utf-8")
   assert "self.limit_solutions[SpeedLimitSource.map] = next_speed_limit" not in slr_src
+  assert "map_data.speedLimit if map_data.speedLimitValid" not in slr_src
+  assert "map_data.speedLimitAhead if map_data.speedLimitAheadValid" not in slr_src
+  import time
+  slr_mod = _load_module(
+    "slr_no_osm_test",
+    REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_resolver.py",
+  )
+  res_no_osm = slr_mod.SpeedLimitResolver()
+  res_no_osm.v_ego = 20.0
+  res_no_osm._tomtom_client = None
+  res_no_osm._vdot_index = None
+  sm_osm_only = {
+    "carState": types.SimpleNamespace(leftBlinker=False, rightBlinker=False, vEgo=20.0),
+    "carStateSP": types.SimpleNamespace(speedLimit=0.0),
+    res_no_osm._gps_location_service: types.SimpleNamespace(
+      hasFix=True, unixTimestampMillis=int(time.time() * 1000),
+      latitude=36.8400, longitude=-76.1500, bearingDeg=90.0,
+    ),
+    "liveMapDataSP": types.SimpleNamespace(
+      speedLimit=15.5 * MPH_TO_MS, speedLimitValid=True,
+      speedLimitAhead=15.5 * MPH_TO_MS, speedLimitAheadValid=True, speedLimitAheadDistance=20.0,
+      roadName="South Plaza Trail",
+    ),
+  }
+  res_no_osm._get_from_map_data(sm_osm_only)
+  assert res_no_osm.limit_solutions[slr_mod.SpeedLimitSource.map] == 0.0, "Raw OSM speed limit must never leak into SpeedLimitResolver!"
 
 
 def test_v6_bookmark_forcedecel_and_cancel_burst_safety(env):

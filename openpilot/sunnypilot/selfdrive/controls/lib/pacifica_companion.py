@@ -3262,8 +3262,8 @@ class SpeedTimeline:
     hdg = round(float(snap.get("heading_deg") or 0.0) % 360.0, 1)
     sl_mph = int(snap.get("speed_limit_mph") or 0)
     sl_src = str(snap.get("speed_limit_source") or "")
-    base_mph = int(snap.get("resolved_speed_limit_mph") or snap.get("osm_speed_limit_mph") or 0)
-    base_src = "map" if int(snap.get("resolved_speed_limit_mph") or 0) > 0 else ("osm" if int(snap.get("osm_speed_limit_mph") or 0) > 0 else "")
+    base_mph = int(snap.get("resolved_speed_limit_mph") or 0)
+    base_src = "map" if base_mph > 0 else ""
     if sl_src != "personal" and sl_mph > 0:
       base_mph = sl_mph
       base_src = sl_src
@@ -4185,10 +4185,6 @@ class CompanionState:
     elif int(snap.get("resolved_speed_limit_mph") or 0) > 0:
       snap["speed_limit_mph"] = int(snap["resolved_speed_limit_mph"])
       snap["speed_limit_source"] = "map"
-      snap["personal_sign_id"] = ""
-    elif int(snap.get("osm_speed_limit_mph") or 0) > 0:
-      snap["speed_limit_mph"] = int(snap["osm_speed_limit_mph"])
-      snap["speed_limit_source"] = "osm"
       snap["personal_sign_id"] = ""
     elif int(snap.get("speed_limit_mph") or 0) > 0 and self._telemetry_fn is not None:
       snap["speed_limit_source"] = snap.get("speed_limit_source") or "osm"
