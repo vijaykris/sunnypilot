@@ -600,7 +600,7 @@ class MockTomTomClient:
     self._route_map = route_map
     self.ctx: RoadContext | None = None
 
-  def lookup_mph(self, *, lat, lon, heading_deg, road_name, osm_mph, blinker_on=False, v_ego_ms=0.0):
+  def lookup_mph(self, *, lat, lon, heading_deg, road_name, osm_mph, blinker_on=False, v_ego_ms=0.0, prev_verified_mph=0.0):
     if self._route_map is not None:
       rm, _dist = self._route_map.lookup(lat, lon, heading_deg)
       if rm is not None:
@@ -631,6 +631,7 @@ class MockTomTomClient:
       osm_mph=osm_mph,
       blinker_on=blinker_on,
       v_ego_ms=v_ego_ms,
+      prev_verified_mph=prev_verified_mph,
     )
 
   def lookup_ahead_drop_mph(self, *, lat, lon, heading_deg, road_name="", blinker_on=False):
@@ -1940,6 +1941,105 @@ def scenario_25_unmapped_connector_prerise_and_r9_guards(env) -> str:
     sim.close()
 
 
+def scenario_26_zero_osm_vdot45_wide_interstate_and_lane_change(env) -> str:
+  """Zero-OSM standalone VDOT 45 mph + slow traffic jam + wide 22 m interstate snap + blinker lane change."""
+  # Part A: Offline VA 45 mph VDOT arterial (both numbered VA 165 and named Main Blvd) + slow highway jam
+  vdot_segs = [
+    [45, "165", "VA", "N", [[3685000, -7620000], [3686000, -7620000]]],
+    [65, "64", "I", "E", [[3687000, -7620000], [3688000, -7620000]]],
+  ]
+  sim_vdot = PacificaHILSim(
+    env, init_v_mph=32.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=35,
+    vdot_segments=vdot_segs, tomtom_available=False,
+  )
+  try:
+    # 1. Offline 45 mph VA arterial at 32 mph (osm_mph=0) -> resolves 45 mph (target 50 mph)!
+    _run_for(sim_vdot, 8.0, lambda _: RoadContext(lat=36.8550, lon=-76.2000, heading_deg=0.0, road_name="VA 165"))
+    assert round(sim_vdot.lp_sp.resolver.speed_limit * MS_TO_MPH) == 45, (
+      f"Offline 45 mph VDOT segment failed! lim={sim_vdot.lp_sp.resolver.speed_limit * MS_TO_MPH:.1f}"
+    )
+    # 2. Named non-numbered VA arterial ("Main Blvd") within 14 m -> still resolves 45 mph!
+    _run_for(sim_vdot, 2.0, lambda _: RoadContext(lat=36.8550, lon=-76.2000, heading_deg=0.0, road_name="Main Blvd"))
+    assert round(sim_vdot.lp_sp.resolver.speed_limit * MS_TO_MPH) == 45, "Non-numbered VA arterial failed VDOT!"
+    # 3. Highway traffic jam: establish I-64 65 mph at 55 mph, then slow to 22 mph -> stays locked at 65 mph!
+    sim_vdot.v_ego = 55.0 * MPH_TO_MS
+    _run_for(sim_vdot, 1.5, lambda _: RoadContext(lat=36.8750, lon=-76.2000, heading_deg=0.0, road_name="I 64"))
+    assert round(sim_vdot.lp_sp.resolver.speed_limit * MS_TO_MPH) == 65
+    sim_vdot.v_ego = 22.0 * MPH_TO_MS
+    _run_for(sim_vdot, 1.5, lambda _: RoadContext(lat=36.8750, lon=-76.2000, heading_deg=0.0, road_name="I 64", left_blinker=True))
+    assert round(sim_vdot.lp_sp.resolver.speed_limit * MS_TO_MPH) == 65, "VDOT dropped 65 mph in slow traffic / lane change!"
+    sim_vdot.assert_universal_invariants("26a_vdot_standalone")
+  finally:
+    sim_vdot.close()
+
+  # Part B: Wide 6-8 lane interstate (22 m snap distance > 18 m local cap) + lane-change blinker on TomTom RevGeo
+  sim_tt = PacificaHILSim(env, init_v_mph=65.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=72)
+  try:
+    _run_for(sim_tt, 1.5, lambda _: RoadContext(
+      road_name="I 64", tomtom_revgeo_mph=65.0, tomtom_revgeo_uses=("LIMITEDACCESS",), tomtom_revgeo_snap_m=22.0,
+    ))
+    assert round(sim_tt.lp_sp.resolver.speed_limit * MS_TO_MPH) == 65, "Wide 22 m interstate rejected!"
+    # Signal lane change on I-64 -> MUST keep 65 mph (not wipe to 0)!
+    _run_for(sim_tt, 2.0, lambda _: RoadContext(
+      road_name="I 64", tomtom_revgeo_mph=65.0, tomtom_revgeo_uses=("LIMITEDACCESS",),
+      tomtom_revgeo_snap_m=22.0, left_blinker=True,
+    ))
+    assert round(sim_tt.lp_sp.resolver.speed_limit * MS_TO_MPH) == 65, "Lane change wiped TomTom highway limit to 0!"
+    sim_tt.assert_universal_invariants("26b_wide_interstate_blinker")
+    return "VDOT 45mph + jam + wide 22m I-64 + blinker lane-change all rock-solid (zero OSM)"
+  finally:
+    sim_tt.close()
+
+
+def scenario_27_dest_change_short_exit_and_r10_guards(env) -> str:
+  """Explicit dest change uses 2.5 s debounce; short-hop exit at 92% gets exit_zone; separate _locate cursors; updated/VDOT guards."""
+  tt = env.tomtom_mod
+
+  # 1. Explicit destination change within 5 s of previous route fetch is NOT blocked by 30 s replan cooldown
+  dests = [(36.9000, -76.2000)]
+  cli = tt.TomTomSpeedLimitClient(enabled=False, nav_dest_fn=lambda: dests[0])
+  cli.api_key = "test_key_only"
+  now0 = 1000.0
+  cli._maybe_update_route_state(now0, 36.8500, -76.2000)
+  assert cli._pending_route_req is not None
+  cli._pending_route_req = None
+  # Change destination just 4 s later (< 30 s ROUTE_REPLAN_COOLDOWN_S, > 2.5 s ROUTE_DEST_CHANGE_COOLDOWN_S)
+  dests[0] = (37.1000, -76.5000)
+  cli._maybe_update_route_state(now0 + 4.0, 36.8500, -76.2000)
+  assert cli._pending_route_req is not None and cli._route_dest == (37.1000, -76.5000), (
+    "Explicit destination change was blocked by 30 s replan cooldown!"
+  )
+
+  # 2. Short 2-mile highway hop where MOTORWAY ends at 92% of route (> 150 m from dest) still creates exit_zone
+  # 3200 m north motorway + 260 m east exit ramp (exit at ~92.5% of total length!)
+  pts = [{"latitude": 36.8500 + i * 0.00090, "longitude": -76.2000} for i in range(33)]
+  last_lat = pts[-1]["latitude"]
+  for k in range(1, 5):
+    pts.append({"latitude": last_lat, "longitude": -76.2000 + k * 0.00070})
+  short_route = {
+    "routes": [{
+      "legs": [{"points": pts}],
+      "sections": [
+        {"sectionType": "MOTORWAY", "startPointIndex": 0, "endPointIndex": 32},
+        {"sectionType": "SPEED_LIMIT", "startPointIndex": 0, "endPointIndex": 32, "maxSpeedLimitInKmh": 105},
+        {"sectionType": "SPEED_LIMIT", "startPointIndex": 32, "endPointIndex": len(pts) - 1, "maxSpeedLimitInKmh": 56},
+      ],
+    }]
+  }
+  rmap = tt.parse_tomtom_route_speed_limits(short_route, pts[-1]["latitude"], pts[-1]["longitude"])
+  assert rmap is not None and len(rmap.exit_zones) >= 1, "Short-hop motorway exit at 92.5% missed exit_zones!"
+
+  # 3. Separate _last_idx_mph and _last_idx_any cursors stay decoupled
+  assert hasattr(rmap, "_last_idx_mph") and hasattr(rmap, "_last_idx_any")
+
+  # 4. Static checks for updated.py Popen cleanup + incremental UTF-8 + Agnos throttle & VDOT finally retry reset
+  upd_src = (REPO_ROOT / "openpilot/system/updated/updated.py").read_text(encoding="utf-8")
+  assert "getincrementaldecoder" in upd_src and "proc.terminate()" in upd_src and "now - self._last_t >= 0.4" in upd_src
+  vdot_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/vdot_statewide.py").read_text(encoding="utf-8")
+  assert "self._next_refresh_retry_mono = time.monotonic() + 300.0" in vdot_src
+  return "dest-change 2.5s debounce, 92.5% short-hop exit zone, dual cursors, updated/VDOT guards OK"
+
+
 SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("01 Driveway Auto-Arm + 1-Tap Arterial + EV Ramp", scenario_01_driveway_auto_arm_and_1tap),
   ("02 Local Zone Ladder (Option B Immediate + <25 Filter)", scenario_02_local_zone_ladder_option_b),
@@ -1966,6 +2066,8 @@ SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("23 RES Stale Highway Guard on Unmapped 22 mph Street", scenario_23_res_stale_highway_on_unmapped_side_street),
   ("24 Manual ACC_OnOff Yield + Post-Apply Zone Grace", scenario_24_manual_acc_on_race_and_post_apply_zone),
   ("25 Unmapped Connector Pre-Rise + ts=0 + Selfdrive Guards", scenario_25_unmapped_connector_prerise_and_r9_guards),
+  ("26 Zero-OSM VDOT 45 + Traffic Jam + Wide I-64 + Blinker", scenario_26_zero_osm_vdot45_wide_interstate_and_lane_change),
+  ("27 Dest Change 2.5s + Short Exit + Dual Cursors + Guards", scenario_27_dest_change_short_exit_and_r10_guards),
 ]
 
 

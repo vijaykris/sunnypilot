@@ -48,7 +48,7 @@ VA_LON_MIN, VA_LON_MAX = -83.70, -75.20
 
 MIN_MAINLINE_OSM_MPH = 45.0
 MIN_UNTAGGED_EGO_MPH = 45.0
-MIN_UNTAGGED_FILL_MPH = 50
+MIN_UNTAGGED_FILL_MPH = 45
 MAX_OVERRIDE_DELTA_MPH = 20.0
 MAX_DIST_LOCKED_M = 22.0
 MAX_DIST_UNTAGGED_M = 18.0
@@ -244,6 +244,7 @@ class StatewideVDOTIndex:
     self._updated_at: int = 0
     self._loaded: bool = False
     self._refresh_started: bool = False
+    self._next_refresh_retry_mono: float = 0.0
 
     self._load_from_disk()
     if auto_refresh:
@@ -300,7 +301,8 @@ class StatewideVDOTIndex:
     return (now_wall - self._updated_at) > REFRESH_MAX_AGE_S
 
   def ensure_fresh_async(self) -> None:
-    if self._refresh_started or not self.is_stale():
+    now_m = time.monotonic()
+    if self._refresh_started or now_m < self._next_refresh_retry_mono or not self.is_stale():
       return
     self._refresh_started = True
     t = threading.Thread(target=self._refresh_worker, name="vdot_statewide_sync", daemon=True)
@@ -308,18 +310,23 @@ class StatewideVDOTIndex:
 
   def _refresh_worker(self) -> None:
     backoff_s = 15.0
-    for _ in range(8):
-      if not self.is_stale():
-        return
-      try:
-        data = download_statewide_vdot_cache(self.cache_path)
-        segs = data.get("segments") or []
-        if segs:
-          self.load_segments(segs, int(data.get("updated_at") or int(time.time())))
+    try:
+      for _ in range(8):
+        if not self.is_stale():
           return
-      except Exception:
-        time.sleep(backoff_s)
-        backoff_s = min(1800.0, backoff_s * 2.5)
+        try:
+          data = download_statewide_vdot_cache(self.cache_path)
+          segs = data.get("segments") or []
+          if segs:
+            self.load_segments(segs, int(data.get("updated_at") or int(time.time())))
+            return
+        except Exception:
+          time.sleep(backoff_s)
+          backoff_s = min(1800.0, backoff_s * 2.5)
+    finally:
+      # Allow future ensure_fresh_async() calls to retry after offline boots once network returns
+      self._next_refresh_retry_mono = time.monotonic() + 300.0
+      self._refresh_started = False
 
   def lookup_mph(
     self,
@@ -331,12 +338,13 @@ class StatewideVDOTIndex:
     osm_mph: float,
     blinker_on: bool = False,
     v_ego_ms: float = 0.0,
+    prev_verified_mph: float = 0.0,
   ) -> float | None:
     """Return official VDOT posted speed limit (mph) if all safety locks pass, else None.
 
-    Supports both correcting mismatched OSM highway limits (osm_mph >= 45) and filling
-    missing/untagged highway segments (osm_mph == 0) under stricter speed, route-digit,
-    blinker, distance (<= 18 m), and heading (<= 15 deg) locks.
+    Supports both correcting mismatched OSM highway limits (osm_mph >= 45) and standalone
+    OSM-free operation (osm_mph == 0) using route/street-name, speed/prev-limit, blinker,
+    distance, and heading locks.
     """
     if not self._loaded:
       return None
@@ -344,16 +352,30 @@ class StatewideVDOTIndex:
       return None
 
     untagged_mode = osm_mph <= 0.0
-    if untagged_mode:
-      if blinker_on or (v_ego_ms * CV.MS_TO_MPH) < MIN_UNTAGGED_EGO_MPH:
-        return None
-    elif osm_mph < MIN_MAINLINE_OSM_MPH:
-      return None
-
+    v_ego_mph = v_ego_ms * CV.MS_TO_MPH
     osm_cls, osm_nums, excluded = _parse_osm_road(road_name)
     if excluded:
       return None
-    if untagged_mode and not osm_nums:
+    has_digits = bool(osm_nums)
+    road_clean = (road_name or "").strip()
+
+    if untagged_mode:
+      if not road_clean:
+        return None
+      # In standalone (no-OSM) mode:
+      # - Keep strict blinker rejection on cold-start (prev_verified_mph == 0), while allowing
+      #   lane changes once we already have a verified highway/arterial speed limit.
+      if blinker_on and prev_verified_mph <= 0.0:
+        return None
+      # - Require either highway ego speed (>= 45 mph), already-locked highway traffic jam
+      #   (prev_verified_mph >= 45 mph), or a named 45-55 mph arterial/numbered route at >= 25 mph.
+      if not has_digits and v_ego_mph < 30.0 and prev_verified_mph < 40.0:
+        return None
+      if has_digits and v_ego_mph < MIN_UNTAGGED_EGO_MPH and prev_verified_mph < 45.0:
+        # Allow 45 mph arterials (e.g. VA-165 / US-58) at >= 25 mph, but reject slow on-ramps (< 45 mph) for >= 50 mph highways
+        if v_ego_mph < 25.0:
+          return None
+    elif osm_mph < MIN_MAINLINE_OSM_MPH:
       return None
 
     cy = int(math.floor(lat / GRID_CELL_DEG))
@@ -373,10 +395,9 @@ class StatewideVDOTIndex:
     if not candidates:
       return None
 
-    has_digits = bool(osm_nums)
     if untagged_mode:
-      max_dist = MAX_DIST_UNTAGGED_M
-      max_hdg = MAX_HEADING_UNTAGGED_DEG
+      max_dist = MAX_DIST_UNTAGGED_M if has_digits else 14.0
+      max_hdg = MAX_HEADING_UNTAGGED_DEG if has_digits else 12.0
     else:
       max_dist = MAX_DIST_LOCKED_M if has_digits else MAX_DIST_NAMED_M
       max_hdg = MAX_HEADING_LOCKED_DEG if has_digits else MAX_HEADING_NAMED_DEG
@@ -386,8 +407,16 @@ class StatewideVDOTIndex:
     for mph, rnum, rcls, _rdir, coords_e5, lat0, lat1, lon0, lon1 in candidates:
       if lat < lat0 - pad or lat > lat1 + pad or lon < lon0 - pad or lon > lon1 + pad:
         continue
-      if untagged_mode and mph < MIN_UNTAGGED_FILL_MPH:
-        continue
+      if untagged_mode:
+        if mph < MIN_UNTAGGED_FILL_MPH:
+          continue
+        # Protect slow on-ramps / side streets on cold start (prev_verified_mph == 0):
+        # >= 50 mph highways require v_ego >= 45 mph (or already-locked highway prev_verified_mph >= 45);
+        # non-numbered arterials cap at 55 mph.
+        if mph >= 50 and v_ego_mph < MIN_UNTAGGED_EGO_MPH and prev_verified_mph < 45.0:
+          continue
+        if not has_digits and mph > 55:
+          continue
       if has_digits:
         if not rnum or rnum not in osm_nums:
           continue
@@ -419,6 +448,8 @@ class StatewideVDOTIndex:
       # Exit/lane-change guard: never raise speed limit above OSM while turn signal is active
       if blinker_on and best_mph > osm_mph:
         return None
+    elif blinker_on and best_mph > prev_verified_mph:
+      return None
 
     return float(best_mph)
 

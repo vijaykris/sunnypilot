@@ -3788,15 +3788,16 @@ def test_round4_audit_regressions(env):
     def put(self, k, v): self.vals.append((k, v))
   # Extract and test _AgnosProgressTee directly without importing full updated.py daemon deps
   tee_src = upd_src.split("class _AgnosProgressTee:", 1)[1].split("\n\ndef set_consistent_flag", 1)[0]
-  ns = {"re": __import__("re"), "Params": object}
+  ns = {"re": __import__("re"), "time": __import__("time"), "Params": object}
   exec("class _AgnosProgressTee:" + tee_src, ns)
   fp_upd = _FakeP()
   fs = _FakeStdout()
   tee = ns["_AgnosProgressTee"](fs, fp_upd)
   assert tee.encoding == "utf-8" and tee.isatty() is False
-  tee.write("Installing system_a: 42%\rInstalling system_a: 85%\r")
+  tee.write("Installing system_a: 42%\rInstalling system_a: 85%\rInstalling system_a: 100%\r")
   assert ("UpdaterState", "agnos system_a 42%") in fp_upd.vals
-  assert ("UpdaterState", "agnos system_a 85%") in fp_upd.vals
+  assert ("UpdaterState", "agnos system_a 85%") not in fp_upd.vals  # 0.4 s throttle suppresses rapid intermediate writes
+  assert ("UpdaterState", "agnos system_a 100%") in fp_upd.vals  # 100% always flushes immediately
 
   # 4. _read_hybrid_shm_patch clears engine_rpm and brake_pad on stale SHM
   comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")

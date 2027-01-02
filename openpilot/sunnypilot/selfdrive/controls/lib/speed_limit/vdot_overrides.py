@@ -212,6 +212,7 @@ def apply_vdot_speed_limit_override(
   statewide_index=None,
   tomtom_client=None,
   personal_map_path: Path | None = None,
+  prev_verified_mph: float = 0.0,
 ) -> float:
   """TomTom-first speed-limit resolver: Personal confirmed exceptions -> Live TomTom -> Statewide VDOT -> spot overrides -> OSM.
 
@@ -240,7 +241,7 @@ def apply_vdot_speed_limit_override(
 
   # Tier 1: Live TomTom Reverse Geocode over hotspot (all named roads 25-80 mph, road-name + snap locked)
   if tomtom_client is not None and heading_deg is not None and getattr(tomtom_client, "available", False):
-    tt_mph = tomtom_client.lookup_mph(
+    tt_kw = dict(
       lat=lat,
       lon=lon,
       heading_deg=heading_deg,
@@ -249,12 +250,16 @@ def apply_vdot_speed_limit_override(
       blinker_on=blinker_on,
       v_ego_ms=v_ego_ms,
     )
+    try:
+      tt_mph = tomtom_client.lookup_mph(**tt_kw, prev_verified_mph=prev_verified_mph)
+    except TypeError:
+      tt_mph = tomtom_client.lookup_mph(**tt_kw)
     if tt_mph is not None:
       return float(tt_mph) * CV.MPH_TO_MS
 
   # Tier 2: Statewide Virginia VDOT spatial index (offline fallback, exit/overpass/express-lane safe)
   if statewide_index is not None and heading_deg is not None and getattr(statewide_index, "loaded", False):
-    vdot_mph = statewide_index.lookup_mph(
+    vdot_kw = dict(
       lat=lat,
       lon=lon,
       heading_deg=heading_deg,
@@ -263,6 +268,10 @@ def apply_vdot_speed_limit_override(
       blinker_on=blinker_on,
       v_ego_ms=v_ego_ms,
     )
+    try:
+      vdot_mph = statewide_index.lookup_mph(**vdot_kw, prev_verified_mph=prev_verified_mph)
+    except TypeError:
+      vdot_mph = statewide_index.lookup_mph(**vdot_kw)
     if vdot_mph is not None:
       return float(vdot_mph) * CV.MPH_TO_MS
 

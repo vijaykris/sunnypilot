@@ -45,6 +45,7 @@ NAV_POLL_INTERVAL_S = 3.0
 ROUTE_REPLAN_OFF_M = 65.0
 ROUTE_REPLAN_HOLD_S = 8.0
 ROUTE_REPLAN_COOLDOWN_S = 30.0
+ROUTE_DEST_CHANGE_COOLDOWN_S = 2.5
 MAX_ABANDON_REPLANS = 3
 ABANDON_AWAY_DELTA_M = 400.0
 ROUTE_DEST_ARRIVED_M = 150.0
@@ -266,7 +267,8 @@ class TomTomRouteSpeedMap:
     self.curve_speeds = curve_speeds if curve_speeds is not None else [None] * len(segments)
     # Each exit zone: (split_m, z_start_m, z_end_m, side, pre_exit_heading_deg)
     self.exit_zones = exit_zones if exit_zones is not None else []
-    self._last_idx = -1
+    self._last_idx_mph = -1
+    self._last_idx_any = -1
     self._last_t = 0.0
     self._last_mph: float | None = None
     self._active_curve_v: float | None = None
@@ -333,18 +335,25 @@ class TomTomRouteSpeedMap:
     if n == 0:
       return (None, -1, 0.0, float("inf"))
     cos_lat = math.cos(math.radians(lat))
-    if self._last_idx >= 0:
-      lo = max(0, self._last_idx - 25)
-      hi = min(n, self._last_idx + 80)
+    cur_idx = self._last_idx_mph if require_mph else self._last_idx_any
+    if cur_idx >= 0:
+      lo = max(0, cur_idx - 25)
+      hi = min(n, cur_idx + 80)
       mph, idx, t, _md, any_d = self._scan_range(lo, hi, lat, lon, heading_deg, cos_lat, require_mph=require_mph)
       if idx >= 0:
-        self._last_idx = idx
+        if require_mph:
+          self._last_idx_mph = idx
+        else:
+          self._last_idx_any = idx
         self._last_t = t
         self._last_mph = mph
         return (mph, idx, t, any_d)
     mph, idx, t, _md, any_d = self._scan_range(0, n, lat, lon, heading_deg, cos_lat, require_mph=require_mph)
     if idx >= 0:
-      self._last_idx = idx
+      if require_mph:
+        self._last_idx_mph = idx
+      else:
+        self._last_idx_any = idx
       self._last_t = t
       self._last_mph = mph
     return (mph, idx, t, any_d)
@@ -610,7 +619,7 @@ def parse_tomtom_route_speed_limits(
       if not isinstance(inst, dict):
         continue
       maneuver = str(inst.get("maneuver") or "").upper()
-      if "EXIT" not in maneuver:
+      if not any(tok in maneuver for tok in ("EXIT", "RAMP", "OFFRAMP")):
         continue
       pidx = inst.get("pointIndex")
       if pidx is None:
@@ -622,12 +631,13 @@ def parse_tomtom_route_speed_limits(
       side = "left" if "LEFT" in maneuver else "right"
       _add_exit_zone(pt_cum_m[idx_i], side)
 
-    # Infer exit zones where a MOTORWAY section ends before the final 10% of the route
+    # Infer exit zones where a MOTORWAY section ends at least 150 m before destination
+    # (works on short 2-mile highway hops where the exit is > 90% of total route length).
     for mend in motorway_ends:
       if mend <= 0 or mend >= len(pt_cum_m) - 1:
         continue
       split_m = pt_cum_m[mend]
-      if split_m >= cum_m * 0.90:
+      if (cum_m - split_m) < 150.0:
         continue
       pre_hdg = _pre_heading_at(split_m)
       post_hdg = pre_hdg
@@ -668,9 +678,11 @@ def parse_tomtom_response(
   osm_mph: float,
   blinker_on: bool = False,
   v_ego_ms: float = 0.0,
+  prev_verified_mph: float = 0.0,
 ) -> float | None:
   """Validate a TomTom reverseGeocode JSON response against all safety locks; return mph or None."""
   untagged_mode = osm_mph <= 0.0
+  ref_mph = float(osm_mph) if osm_mph > 0.0 else float(prev_verified_mph)
   road_stripped = (osm_road_name or "").strip()
   unnamed_mode = not road_stripped
 
@@ -707,12 +719,19 @@ def parse_tomtom_response(
     return None
 
   # 3. Untagged highway fill safety lock: prevent slow cars on side roads getting 60+ mph
+  # (if we already had a verified >= 50 mph highway limit on this drive, stay locked in slow traffic jams!)
   if untagged_mode and tt_mph >= MIN_HIGHWAY_FILL_MPH:
-    if blinker_on or (v_ego_ms * MS_TO_MPH) < MIN_HIGHWAY_FILL_EGO_MPH or "LIMITEDACCESS" not in road_uses:
+    highway_locked_ego = (v_ego_ms * MS_TO_MPH) >= MIN_HIGHWAY_FILL_EGO_MPH or prev_verified_mph >= 50.0
+    blinker_upward_block = blinker_on and (ref_mph <= 0.0 or tt_mph > ref_mph)
+    if blinker_upward_block or not highway_locked_ego or "LIMITEDACCESS" not in road_uses:
       return None
 
-  # 4. Snap-distance guard (strict on local & unnamed roads)
-  is_tagged_highway = (not unnamed_mode) and tt_mph >= 45 and osm_mph >= 45.0
+  # 4. Snap-distance guard (full 25 m on wide 6-8 lane interstates/numbered highways even with osm_mph=0)
+  is_tagged_highway = (
+    (not unnamed_mode)
+    and tt_mph >= 45
+    and (osm_mph >= 45.0 or "LIMITEDACCESS" in road_uses or bool(_extract_digits(road_stripped)))
+  )
   if unnamed_mode:
     max_snap = MAX_SNAP_DIST_UNNAMED_M
   elif is_tagged_highway:
@@ -758,14 +777,16 @@ def parse_tomtom_response(
         if not (osm_all and osm_all == tt_all):
           return None
 
-  # 7. Sanity jump cap & blinker upward guard
+  # 7. Sanity jump cap & blinker upward guard (uses osm_mph if given, else prev_verified_mph)
   if not untagged_mode:
     if abs(tt_mph - osm_mph) > MAX_OVERRIDE_DELTA_MPH:
       return None
     if blinker_on and tt_mph > osm_mph:
       return None
   elif blinker_on and tt_mph >= 45:
-    return None
+    # Keep already-established highway/arterial limit during lane changes; only block upward snaps
+    if prev_verified_mph <= 0.0 or tt_mph > prev_verified_mph:
+      return None
 
   return float(tt_mph)
 
@@ -992,7 +1013,9 @@ class TomTomSpeedLimitClient:
         if dest_changed and had_dest:
           self._route_map = None
           self._off_route_since_mono = 0.0
-        if now >= self._route_backoff_until_mono and ((not had_dest) or (now - self._last_route_req_mono) >= ROUTE_REPLAN_COOLDOWN_S):
+        # Explicit destination/via changes use a short 2.5 s debounce; off-route retries keep 30 s cooldown
+        req_cooldown = ROUTE_DEST_CHANGE_COOLDOWN_S if (dest_changed or via_changed) else ROUTE_REPLAN_COOLDOWN_S
+        if now >= self._route_backoff_until_mono and ((not had_dest) or (now - self._last_route_req_mono) >= req_cooldown):
           if had_dest and (dest_changed or via_changed):
             self._route_map = None
             self._off_route_since_mono = 0.0
@@ -1082,6 +1105,7 @@ class TomTomSpeedLimitClient:
     osm_mph: float,
     blinker_on: bool = False,
     v_ego_ms: float = 0.0,
+    prev_verified_mph: float = 0.0,
   ) -> float | None:
     """Non-blocking lookup: route-corridor primary when NavDestination is active, reverseGeocode fallback otherwise."""
     if not self.api_key:
@@ -1091,6 +1115,7 @@ class TomTomSpeedLimitClient:
       return None
 
     now = time.monotonic()
+    ref_mph = float(osm_mph) if osm_mph > 0.0 else float(prev_verified_mph)
     route_map, route_dest, route_via = self._maybe_update_route_state(now, lat, lon)
     if route_map is not None:
       route_mph, off_m = route_map.lookup(lat, lon, heading_deg)
@@ -1099,9 +1124,9 @@ class TomTomSpeedLimitClient:
           self._off_route_since_mono = 0.0
           self._off_route_replans = 0
           self._off_route_last_dest_m = 0.0
-        if blinker_on and osm_mph > 0.0 and route_mph > osm_mph:
+        if blinker_on and ref_mph > 0.0 and route_mph > ref_mph:
           return None
-        if osm_mph > 0.0 and (route_mph - osm_mph) > MAX_OVERRIDE_DELTA_MPH and (v_ego_ms * MS_TO_MPH) < 45.0:
+        if ref_mph > 0.0 and (route_mph - ref_mph) > MAX_OVERRIDE_DELTA_MPH and (v_ego_ms * MS_TO_MPH) < 45.0:
           return None
         return float(route_mph)
       dest_dist_m = _dist_m(lat, lon, route_dest[0], route_dest[1]) if route_dest is not None else 0.0
@@ -1186,6 +1211,7 @@ class TomTomSpeedLimitClient:
       osm_mph=osm_mph,
       blinker_on=blinker_on,
       v_ego_ms=v_ego_ms,
+      prev_verified_mph=prev_verified_mph,
     )
 
 

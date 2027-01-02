@@ -170,6 +170,11 @@ class SpeedLimitResolver:
       pass
     road_name = str(getattr(map_data, "roadName", "") or "")
     heading_deg = float(getattr(gps_data, "bearingDeg", 0.0))
+    prev_verified_mph = (
+      float(self.speed_limit_last) * CV.MS_TO_MPH
+      if (self.speed_limit_last_valid and self.speed_limit_last > 0.0)
+      else 0.0
+    )
     speed_limit = apply_vdot_speed_limit_override(
       float(gps_data.latitude),
       float(gps_data.longitude),
@@ -180,6 +185,7 @@ class SpeedLimitResolver:
       v_ego_ms=float(self.v_ego),
       statewide_index=self._vdot_index,
       tomtom_client=self._tomtom_client,
+      prev_verified_mph=prev_verified_mph,
     )
     route_ahead_ms = 0.
     route_ahead_dist = 0.

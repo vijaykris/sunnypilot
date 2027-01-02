@@ -75,6 +75,7 @@ def run(cmd: list[str], cwd: str | None = None) -> str:
 
 def run_with_progress(cmd: list[str], cwd: str | None, params: Params, prefix: str = "downloading") -> str:
   """Run a command streaming \\r/\\n progress lines and mirror percentage into UpdaterState."""
+  import codecs
   proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
   assert proc.stdout is not None
   chunks: list[str] = []
@@ -82,6 +83,7 @@ def run_with_progress(cmd: list[str], cwd: str | None, params: Params, prefix: s
   last_state = ""
   last_t = 0.0
   prog_re = re.compile(r"(Receiving objects|Resolving deltas|Downloading|Fetching):\s*(\d+)%")
+  decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
   def _handle_line(line: str) -> None:
     nonlocal last_state, last_t
@@ -100,22 +102,43 @@ def run_with_progress(cmd: list[str], cwd: str | None, params: Params, prefix: s
       except Exception:
         pass
 
-  fd = proc.stdout.fileno()
-  while True:
-    raw = os.read(fd, 256)
-    if not raw:
-      break
-    text = raw.decode("utf-8", errors="replace")
-    chunks.append(text)
-    buf += text
-    parts = re.split(r"[\r\n]", buf)
-    buf = parts[-1]
-    for line in parts[:-1]:
-      _handle_line(line)
-  if buf:
-    _handle_line(buf)
+  try:
+    fd = proc.stdout.fileno()
+    while True:
+      raw = os.read(fd, 256)
+      if not raw:
+        break
+      text = decoder.decode(raw, final=False)
+      if text:
+        chunks.append(text)
+        buf += text
+        parts = re.split(r"[\r\n]", buf)
+        buf = parts[-1]
+        for line in parts[:-1]:
+          _handle_line(line)
+    tail = decoder.decode(b"", final=True)
+    if tail:
+      chunks.append(tail)
+      buf += tail
+    if buf:
+      _handle_line(buf)
+    rc = proc.wait()
+  finally:
+    try:
+      proc.stdout.close()
+    except Exception:
+      pass
+    if proc.poll() is None:
+      try:
+        proc.terminate()
+        proc.wait(timeout=2.0)
+      except Exception:
+        try:
+          proc.kill()
+          proc.wait(timeout=2.0)
+        except Exception:
+          pass
 
-  rc = proc.wait()
   output = "".join(chunks)
   if rc != 0:
     raise subprocess.CalledProcessError(rc, cmd, output=output)
@@ -133,6 +156,7 @@ class _AgnosProgressTee:
     self._params = params
     self._buf = ""
     self._last_state = ""
+    self._last_t = 0.0
 
   def __getattr__(self, name: str):
     return getattr(self._orig, name)
@@ -146,9 +170,12 @@ class _AgnosProgressTee:
       for line in parts[:-1]:
         m = self._RE.search(line)
         if m:
-          state = f"agnos {m.group(1)} {int(m.group(2))}%"
-          if state != self._last_state:
+          pct = int(m.group(2))
+          state = f"agnos {m.group(1)} {pct}%"
+          now = time.monotonic()
+          if state != self._last_state and (now - self._last_t >= 0.4 or pct == 100):
             self._last_state = state
+            self._last_t = now
             try:
               self._params.put("UpdaterState", state)
             except Exception:
