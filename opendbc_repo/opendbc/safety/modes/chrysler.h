@@ -195,7 +195,8 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // FORCE CANCEL: only the cancel button press is allowed (plus Pacifica ACC distance buttons when engaged)
+  // FORCE CANCEL: only the cancel button press is allowed (plus Pacifica ACC distance buttons when engaged,
+  // and one-way ACC_OnOff only when ACC Main is currently off)
   if ((msg->addr == chrysler_get_addrs()->CRUISE_BUTTONS) || (msg->addr == chrysler_get_addrs()->CRUISE_BUTTONS_ALT)) {
     const bool is_cancel = msg->data[0] == 1U;
     const bool is_accel = msg->data[0] == 0x04U;
@@ -203,7 +204,8 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
     const bool is_resume = msg->data[0] == 0x10U;
     const bool is_dist_dec = (safety_setup.chrysler_platform == CHRYSLER_PACIFICA) && (msg->data[0] == 0x02U) && ((msg->data[1] & 0x0FU) == 0U);
     const bool is_dist_inc = (safety_setup.chrysler_platform == CHRYSLER_PACIFICA) && (msg->data[0] == 0x00U) && ((msg->data[1] & 0x0FU) == 0x01U);
-    const bool allowed = is_cancel || ((is_resume || is_accel || is_decel || is_dist_dec || is_dist_inc) && safety.controls_allowed);
+    const bool is_acc_on = (safety_setup.chrysler_platform == CHRYSLER_PACIFICA) && (msg->data[0] == 0x80U) && ((msg->data[1] & 0x0FU) == 0U) && !safety.acc_main_on;
+    const bool allowed = is_cancel || is_acc_on || ((is_resume || is_accel || is_decel || is_dist_dec || is_dist_inc) && safety.controls_allowed);
     if (!allowed) {
       tx = false;
     }

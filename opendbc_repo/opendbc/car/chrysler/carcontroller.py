@@ -43,6 +43,13 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self._ad_pulse_active = False
     self._cancel_burst_count = 0
     self._cancel_backoff_until_frame = 0
+    self._acc_auto_arm_enabled = CP.carFingerprint not in (RAM_CARS | CUSW_CARS)
+    self._acc_auto_arm_done = not self._acc_auto_arm_enabled
+    self._acc_arm_drive_frames = 0
+    self._acc_arm_attempts = 0
+    self._acc_arm_pulse_frames = 0
+    self._acc_arm_cooldown_frames = 0
+    self._acc_arm_btn_frame = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, CC, CC_SP, CS)
@@ -161,6 +168,53 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
             self.packer, CS.cruise_btns, CS.button_counter + btn_offset, 0,
             dist_inc=ad.dist_inc, dist_dec=ad.dist_dec,
           ))
+
+    # One-shot Auto-Arm ACC Main (Pacifica only):
+    # After shifting into Drive continuously for >= 2.0 s with ACC Main off, send up to 2 short
+    # ACC_OnOff pulses so ACC Main is armed and ready for 1-tap SET/RES. Once ACC Main is ever seen
+    # active (or non-adaptive cruise is active, or max attempts reached), stop permanently for this
+    # ignition cycle so we never fight the driver turning ACC Main off manually.
+    if not self._acc_auto_arm_done:
+      if CS.out.cruiseState.available or CS.out.cruiseState.enabled or CS.out.cruiseState.nonAdaptive:
+        self._acc_auto_arm_done = True
+        self._acc_arm_pulse_frames = 0
+      elif CS.out.accFaulted or CS.out.gearShifter != structs.CarState.GearShifter.drive:
+        self._acc_arm_drive_frames = 0
+        self._acc_arm_pulse_frames = 0
+        if self._acc_arm_attempts >= 2:
+          self._acc_auto_arm_done = True
+      else:
+        self._acc_arm_drive_frames += 1
+        if self._acc_arm_cooldown_frames > 0:
+          self._acc_arm_cooldown_frames -= 1
+        driver_btn = bool(CS.out.buttonEvents) or bool(getattr(CS, "manual_distance_pressed", False))
+        busy_arm = bool(btn_sent_this_frame or driver_btn or CC.cruiseControl.cancel or CC.cruiseControl.resume)
+        if self._acc_arm_pulse_frames > 0:
+          self._acc_arm_pulse_frames -= 1
+          if not busy_arm and CS.button_counter != self._last_tx_btn_counter:
+            self._last_tx_btn_counter = CS.button_counter
+            btn_offset = [1, 1, 0, None][self._acc_arm_btn_frame % 4]
+            self._acc_arm_btn_frame += 1
+            if btn_offset is not None:
+              btn_sent_this_frame = True
+              can_sends.append(chryslercan.create_cruise_buttons(
+                self.packer, CS.cruise_btns, CS.button_counter + btn_offset, 0,
+                acc_on=True,
+              ))
+          if self._acc_arm_pulse_frames == 0:
+            if self._acc_arm_attempts >= 2:
+              self._acc_auto_arm_done = True
+            else:
+              self._acc_arm_cooldown_frames = 150  # 1.5 s before retry attempt 2
+        elif (
+          self._acc_arm_drive_frames >= 200
+          and self.frame >= 200
+          and self._acc_arm_cooldown_frames == 0
+          and not busy_arm
+        ):
+          self._acc_arm_attempts += 1
+          self._acc_arm_pulse_frames = 15  # 150 ms pulse (~3 CAN ticks)
+          self._acc_arm_btn_frame = 0
 
     self.frame += 1
 

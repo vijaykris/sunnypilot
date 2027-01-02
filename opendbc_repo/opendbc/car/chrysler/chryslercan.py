@@ -67,7 +67,7 @@ def create_lkas_command(packer, CP, apply_torque, lkas_control_bit):
 
 
 def create_cruise_buttons(packer, cruise_msg, frame, bus, cancel=False, resume=False, accel=False, decel=False,
-                          dist_inc=False, dist_dec=False):
+                          dist_inc=False, dist_dec=False, acc_on=False):
   values = {
     "ACC_Cancel": cancel,
     "ACC_Resume": resume,
@@ -77,6 +77,8 @@ def create_cruise_buttons(packer, cruise_msg, frame, bus, cancel=False, resume=F
     "ACC_Distance_Dec": dist_dec,
     "COUNTER": frame % 0x10,
   }
+  if acc_on:
+    values["ACC_OnOff"] = True
   return packer.make_can_msg(cruise_msg, bus, values)
 
 

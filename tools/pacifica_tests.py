@@ -4229,6 +4229,214 @@ def test_v6_bookmark_forcedecel_and_cancel_burst_safety(env):
   assert rise is not None and rise[0] == 55.0 and 50.0 <= rise[1] <= 120.0, f"Unexpected pre-rise: {rise}"
 
 
+def test_auto_arm_acc_main(env):
+  import sys
+  import types
+
+  # 1. Verify Panda H7 C safety rule gates ACC_OnOff on CHRYSLER_PACIFICA, 0x80, and !safety.acc_main_on
+  ch_h = (REPO_ROOT / "opendbc_repo/opendbc/safety/modes/chrysler.h").read_text(encoding="utf-8")
+  assert (
+    "const bool is_acc_on = (safety_setup.chrysler_platform == CHRYSLER_PACIFICA) && "
+    "(msg->data[0] == 0x80U) && ((msg->data[1] & 0x0FU) == 0U) && !safety.acc_main_on;"
+  ) in ch_h
+  assert "const bool allowed = is_cancel || is_acc_on ||" in ch_h
+
+  # 2. Verify chryslercan.create_cruise_buttons sets ACC_OnOff only when acc_on=True
+  class _FakePacker:
+    def __init__(self, _dbc=None):
+      self.calls = []
+    def make_can_msg(self, name, bus, values):
+      msg = (name, bus, dict(values))
+      self.calls.append(msg)
+      return msg
+
+  # Build minimal opendbc stubs so chryslercan + carcontroller load cleanly in unit tests
+  saved_mods = {}
+  def _set_mod(name, mod):
+    if name not in saved_mods:
+      saved_mods[name] = sys.modules.get(name)
+    sys.modules[name] = mod
+
+  try:
+    gear_ns = types.SimpleNamespace(park="park", reverse="reverse", neutral="neutral", drive="drive")
+    send_btn_ns = types.SimpleNamespace(none=0, increase=1, decrease=2)
+    structs_ns = types.SimpleNamespace(
+      CarControl=types.SimpleNamespace(HUDControl=types.SimpleNamespace(VisualAlert=types.SimpleNamespace(ldw=1, steerRequired=2))),
+      CarState=types.SimpleNamespace(GearShifter=gear_ns, ButtonEvent=types.SimpleNamespace(Type=env.ButtonType)),
+      IntelligentCruiseButtonManagement=types.SimpleNamespace(SendButtonState=send_btn_ns),
+    )
+    od_can = types.ModuleType("opendbc.can")
+    od_can.CANPacker = _FakePacker
+    od_car = types.ModuleType("opendbc.car")
+    od_car.Bus = types.SimpleNamespace(pt=0, cam=2)
+    od_car.DT_CTRL = 0.01
+    od_car.structs = structs_ns
+    od_crc = types.ModuleType("opendbc.car.crc")
+    od_crc.CRC8J1850 = [0] * 256
+    od_lat = types.ModuleType("opendbc.car.lateral")
+    od_lat.apply_meas_steer_torque_limits = lambda new, last, meas, params: new
+    od_val = types.ModuleType("opendbc.car.chrysler.values")
+    od_val.CUSW_CARS = {"CUSW_TEST"}
+    od_val.RAM_CARS = {"RAM_TEST"}
+    od_val.RAM_DT = {"RAM_TEST"}
+    od_val.ChryslerFlags = types.SimpleNamespace(HIGHER_MIN_STEERING_SPEED=1)
+    class _CCParams:
+      STEER_STEP = 2
+      STEER_MAX = 261
+      def __init__(self, _cp): pass
+    od_val.CarControllerParams = _CCParams
+    od_if = types.ModuleType("opendbc.car.interfaces")
+    class _CCBase:
+      def __init__(self, dbc_names, CP, CP_SP):
+        self.CP = CP
+        self.CP_SP = CP_SP
+        self.frame = 0
+    od_if.CarControllerBase = _CCBase
+    od_sp_ext = types.ModuleType("opendbc.sunnypilot.car.chrysler.carcontroller_ext")
+    class _CCExt:
+      def __init__(self, CP, CP_SP): pass
+      @staticmethod
+      def get_lkas_control_bit(self, CS, CC, cur): return cur
+    od_sp_ext.CarControllerExt = _CCExt
+    od_sp_icbm = types.ModuleType("opendbc.sunnypilot.car.chrysler.icbm")
+    class _ICBMIf:
+      def __init__(self, CP, CP_SP): pass
+      @staticmethod
+      def update_icbm(self, CS, CC_SP, packer, frame, last_btn): return []
+    od_sp_icbm.IntelligentCruiseButtonManagementInterface = _ICBMIf
+    od_sp_mads = types.ModuleType("opendbc.sunnypilot.car.chrysler.mads")
+    class _MadsCC:
+      def __init__(self): self.mads = types.SimpleNamespace(enable_mads=False, paused=False)
+      @staticmethod
+      def update_mads(self, CC, CC_SP, CS): pass
+      @staticmethod
+      def create_lkas_heartbit(packer, hb, mads): return ("LKAS_HEARTBIT", 0, {})
+    od_sp_mads.MadsCarController = _MadsCC
+    od_sp_val = types.ModuleType("opendbc.sunnypilot.car.chrysler.values_ext")
+    od_sp_val.ChryslerFlagsSP = types.SimpleNamespace(NO_MIN_STEERING_SPEED=1)
+
+    for nm, m in [
+      ("opendbc", types.ModuleType("opendbc")),
+      ("opendbc.can", od_can),
+      ("opendbc.car", od_car),
+      ("opendbc.car.crc", od_crc),
+      ("opendbc.car.lateral", od_lat),
+      ("opendbc.car.chrysler", types.ModuleType("opendbc.car.chrysler")),
+      ("opendbc.car.chrysler.values", od_val),
+      ("opendbc.car.interfaces", od_if),
+      ("opendbc.sunnypilot", types.ModuleType("opendbc.sunnypilot")),
+      ("opendbc.sunnypilot.car", types.ModuleType("opendbc.sunnypilot.car")),
+      ("opendbc.sunnypilot.car.chrysler", types.ModuleType("opendbc.sunnypilot.car.chrysler")),
+      ("opendbc.sunnypilot.car.chrysler.carcontroller_ext", od_sp_ext),
+      ("opendbc.sunnypilot.car.chrysler.icbm", od_sp_icbm),
+      ("opendbc.sunnypilot.car.chrysler.mads", od_sp_mads),
+      ("opendbc.sunnypilot.car.chrysler.values_ext", od_sp_val),
+    ]:
+      _set_mod(nm, m)
+
+    ccan_mod = _load_module("opendbc.car.chrysler.chryslercan", REPO_ROOT / "opendbc_repo/opendbc/car/chrysler/chryslercan.py")
+    _set_mod("opendbc.car.chrysler.chryslercan", ccan_mod)
+    sys.modules["opendbc.car.chrysler"].chryslercan = ccan_mod
+
+    fp = _FakePacker()
+    m_off = ccan_mod.create_cruise_buttons(fp, "CRUISE_BUTTONS", 3, 0)
+    assert "ACC_OnOff" not in m_off[2]
+    m_on = ccan_mod.create_cruise_buttons(fp, "CRUISE_BUTTONS", 3, 0, acc_on=True)
+    assert m_on[2].get("ACC_OnOff") is True and m_on[2]["COUNTER"] == 3
+
+    cc_mod = _load_module("pacifica_cc_auto_arm_test", REPO_ROOT / "opendbc_repo/opendbc/car/chrysler/carcontroller.py")
+
+    def _make_cc_cs(gear="drive", available=False, enabled=False, faulted=False, non_adaptive=False, btn_ctr=0):
+      class _Act:
+        torque = 0.0
+        torqueOutputCan = 0.0
+        def as_builder(self): return self
+      CC = types.SimpleNamespace(
+        enabled=enabled, latActive=False,
+        cruiseControl=types.SimpleNamespace(cancel=False, resume=False, override=False),
+        hudControl=types.SimpleNamespace(visualAlert=0),
+        actuators=_Act(),
+      )
+      CC_SP = types.SimpleNamespace(
+        intelligentCruiseButtonManagement=types.SimpleNamespace(sendButton=send_btn_ns.none),
+      )
+      CS = types.SimpleNamespace(
+        out=types.SimpleNamespace(
+          gearShifter=gear,
+          cruiseState=types.SimpleNamespace(available=available, enabled=enabled, nonAdaptive=non_adaptive),
+          accFaulted=faulted,
+          vEgo=5.0,
+          steeringTorqueEps=0.0,
+          buttonEvents=[],
+        ),
+        button_counter=btn_ctr,
+        cruise_btns="CRUISE_BUTTONS",
+        lkas_car_model=-1,
+        auto_high_beam=0,
+        lkas_heartbit=0,
+        acc_distance_bars=1,
+        manual_distance_pressed=False,
+      )
+      return CC, CC_SP, CS
+
+    CP = types.SimpleNamespace(carFingerprint="CHRYSLER_PACIFICA_2020_HYBRID", flags=0, minSteerSpeed=0.0)
+    CP_SP = types.SimpleNamespace(flags=0)
+    ctrl = cc_mod.CarController({0: "chrysler_pacifica"}, CP, CP_SP)
+    ctrl._auto_distance = None  # isolate Auto-Arm test
+
+    # Park & Reverse never fire ACC_OnOff
+    for i in range(250):
+      CC, CC_SP, CS = _make_cc_cs(gear="park" if i < 125 else "reverse", btn_ctr=(i // 2) % 16)
+      _, sends = ctrl.update(CC, CC_SP, CS, i * 10_000_000)
+      assert not any(s[0] == "CRUISE_BUTTONS" and s[2].get("ACC_OnOff") for s in sends)
+
+    # First 199 frames in Drive: still waiting for 2.0 s settle
+    for i in range(199):
+      CC, CC_SP, CS = _make_cc_cs(gear="drive", btn_ctr=(i // 2) % 16)
+      _, sends = ctrl.update(CC, CC_SP, CS, 0)
+      assert not any(s[0] == "CRUISE_BUTTONS" and s[2].get("ACC_OnOff") for s in sends)
+
+    # Next 16 frames: attempt 1 fires ACC_OnOff pulses cleanly
+    acc_on_sends = []
+    for i in range(16):
+      CC, CC_SP, CS = _make_cc_cs(gear="drive", btn_ctr=((200 + i) // 2) % 16)
+      _, sends = ctrl.update(CC, CC_SP, CS, 0)
+      acc_on_sends.extend([s for s in sends if s[0] == "CRUISE_BUTTONS" and s[2].get("ACC_OnOff")])
+    assert len(acc_on_sends) >= 3, f"Expected ACC_OnOff pulse after 2.0 s in Drive, got {acc_on_sends}"
+
+    # Once Chrysler acknowledges cruiseState.available=True, stop permanently — even if driver later turns ACC OFF!
+    CC, CC_SP, CS = _make_cc_cs(gear="drive", available=True, btn_ctr=1)
+    ctrl.update(CC, CC_SP, CS, 0)
+    assert ctrl._acc_auto_arm_done is True
+    for i in range(300):
+      CC, CC_SP, CS = _make_cc_cs(gear="drive", available=False, btn_ctr=(i // 2) % 16)
+      _, sends = ctrl.update(CC, CC_SP, CS, 0)
+      assert not any(s[0] == "CRUISE_BUTTONS" and s[2].get("ACC_OnOff") for s in sends), "Must never fight manual ACC off!"
+
+    # Max 2 attempts cap when ACC never responds (and never fires when accFaulted)
+    ctrl2 = cc_mod.CarController({0: "chrysler_pacifica"}, CP, CP_SP)
+    ctrl2._auto_distance = None
+    for i in range(250):
+      CC, CC_SP, CS = _make_cc_cs(gear="drive", faulted=True, btn_ctr=(i // 2) % 16)
+      _, sends = ctrl2.update(CC, CC_SP, CS, 0)
+      assert not any(s[0] == "CRUISE_BUTTONS" and s[2].get("ACC_OnOff") for s in sends)
+    for i in range(600):
+      CC, CC_SP, CS = _make_cc_cs(gear="drive", faulted=False, btn_ctr=(i // 2) % 16)
+      ctrl2.update(CC, CC_SP, CS, 0)
+    assert ctrl2._acc_arm_attempts == 2 and ctrl2._acc_auto_arm_done is True
+
+    # RAM platform disables Auto-Arm
+    CP_ram = types.SimpleNamespace(carFingerprint="RAM_TEST", flags=0, minSteerSpeed=0.0)
+    ctrl_ram = cc_mod.CarController({0: "ram"}, CP_ram, CP_SP)
+    assert ctrl_ram._acc_auto_arm_enabled is False and ctrl_ram._acc_auto_arm_done is True
+  finally:
+    for nm, old in saved_mods.items():
+      if old is None:
+        sys.modules.pop(nm, None)
+      else:
+        sys.modules[nm] = old
+
+
 def main():
   env = _install_stubs()
   tests = [
@@ -4256,6 +4464,7 @@ def main():
     test_round7_audit_regressions,
     test_local_sla_and_engage_speed_limit_adoption,
     test_v6_bookmark_forcedecel_and_cancel_burst_safety,
+    test_auto_arm_acc_main,
   ]
   for fn in tests:
     fn(env)
