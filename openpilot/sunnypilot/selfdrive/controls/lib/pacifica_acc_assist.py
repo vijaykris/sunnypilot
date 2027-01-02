@@ -436,7 +436,10 @@ class PacificaAccAssist:
       hard_kw = EV_HV_HARD_KW
       kw_tau = EV_CAN_KW_TAU_S
     else:
-      est_kw = self.estimate_ev_power_kw(v_ego, a_ego, climb_mps=climb_mps)
+      # When V6 is already running (not EV mode) and cruising steadily up a hill (a_ego <= 0.15),
+      # exclude gravitational hill-climb power so mountain grades never bleed highway cruise speed down.
+      eff_climb = climb_mps if (is_ev_power_mode or a_ego > 0.15) else 0.0
+      est_kw = self.estimate_ev_power_kw(v_ego, a_ego, climb_mps=eff_climb)
       raw_kw = min(250.0, max(0.0, float(est_kw))) if math.isfinite(est_kw) else 0.0
       soft_kw = EV_POWER_SOFT_KW
       hard_kw = EV_POWER_HARD_KW
@@ -469,8 +472,9 @@ class PacificaAccAssist:
       if desired_cap >= v_target_mph and self._ev_power_kw_filt < soft_kw and self._ev_pulldown_cd_s <= 0.0:
         self._ev_ramp_cap_mph = None
       elif self._ev_ramp_cap_mph is None:
+        accel_gap = (v_target_mph - v_ego_mph) >= 4.0 or a_ego > 0.2
         if (
-          self._ev_power_kw_filt >= soft_kw
+          (self._ev_power_kw_filt >= soft_kw and accel_gap)
           or (v_target_mph - v_ego_mph) > max(EV_RAMP_PULLDOWN_GAP_MPH, eff_lead + 2.0)
           or (v_cluster_mph - v_ego_mph) > max(EV_RAMP_PULLDOWN_GAP_MPH, eff_lead + 2.0)
         ):

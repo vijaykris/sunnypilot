@@ -3592,6 +3592,16 @@ class SoftwareUpdateManager:
           self._set_status(state="error", error="compile check failed", message="Compile check failed - rolled back")
           return self.status()
 
+      if not self.is_parked():
+        self._rollback(old_sha)
+        merged = False
+        self._set_status(
+          state="idle",
+          error="Shift to PARK first",
+          message="Shifted out of Park before reboot - rolled back",
+        )
+        return self.status()
+
       try:
         (self.repo_dir / ".overlay_init").unlink(missing_ok=True)
       except Exception:
@@ -3611,21 +3621,12 @@ class SoftwareUpdateManager:
       except Exception:
         pass
 
-      if self.is_parked():
-        self._set_status(
-          state="rebooting",
-          commit=remote_sha[:7],
-          message=f"Updated to {remote_sha[:7]} - rebooting...",
-        )
-        self._reboot_fn()
-      else:
-        self._rollback(old_sha)
-        merged = False
-        self._set_status(
-          state="idle",
-          error="Shift to PARK first",
-          message="Shifted out of Park before reboot - rolled back",
-        )
+      self._set_status(
+        state="rebooting",
+        commit=remote_sha[:7],
+        message=f"Updated to {remote_sha[:7]} - rebooting...",
+      )
+      self._reboot_fn()
       return self.status()
     except Exception as e:
       if merged and old_sha:

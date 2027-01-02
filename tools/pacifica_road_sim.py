@@ -2370,6 +2370,44 @@ def scenario_32_fresh_eyes_r2_exit_blinker_quick_trim_and_55_ramp(env) -> str:
   return "blinker exit confirm=OK, 55->35 missed ramp blocked, 0.35s SET- trim locked, ns cache & 0.18s radar debounce OK"
 
 
+def scenario_33_level2_vdot_boot_race_v6_mountain_and_ota_markers(env) -> str:
+  """Level 2: VDOT boot race won't re-download fresh cache; V6 6.5% mountain cruise holds 72 mph; 2s steer lock & OTA marker order OK."""
+  vdot = env.vdot_sw_mod
+  aa_mod = env.acc_assist_mod
+
+  # 1. VDOT boot-load guard: ensure_fresh_async() returns early while _boot_load_done is False
+  idx = vdot.StatewideVDOTIndex(cache_path=Path("/tmp/nonexistent_l2_vdot.json.gz"), auto_refresh=False)
+  idx._auto_refresh = True
+  idx._boot_load_done = False
+  idx.ensure_fresh_async()
+  assert not idx._refresh_started, "VDOT spawned download thread before async disk boot-load completed!"
+
+  # 2. Steady 68 mph V6 cruise up a 6.5% mountain grade (v_target=72, a_ego=0, RPM=2800) must NOT pull down cruise speed!
+  aa = aa_mod.PacificaAccAssist(dt=0.01, poll_disk=False)
+  climb_mps = (68.0 * MPH_TO_MS) * 0.065  # ~1.98 m/s vertical climb (6.5% grade)
+  for _ in range(300):
+    out = aa.update_step(
+      enabled=True, is_metric=False, v_ego=68.0 * MPH_TO_MS, v_target_mph=72, v_cluster_mph=72,
+      gas_pressed=False, brake_pressed=False, standstill=False, left_blinker=False, right_blinker=False,
+      steer_angle_deg=0.0, lead_present=False, lead_drel=999.0, lead_vlead=0.0,
+      model_v_x=None, model_x=None,
+      a_ego=0.0, climb_mps=climb_mps, hv_power_kw=None, engine_rpm=2800, ev_soc_pct=1,
+    )
+    assert out.cluster_speed_cap_mph is None, (
+      f"V6 steady mountain grade cruise got pulled down to {out.cluster_speed_cap_mph} mph!"
+    )
+
+  # 3. OTA Park-exit check happens BEFORE unlinking .overlay_init / .overlay_consistent
+  comp_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/controls/lib/pacifica_companion.py").read_text(encoding="utf-8")
+  assert comp_src.index("Shifted out of Park before reboot - rolled back") < comp_src.index('".overlay_init"'), (
+    "OTA check_and_update still unlinks .overlay_init before checking is_parked()!"
+  )
+  # 4. ChryslerMinSteerSpeedHysteresis enforces 2.0 s cooldown lockstep + mid-curve drop cue
+  cs_src = (REPO_ROOT / "openpilot/sunnypilot/selfdrive/car/car_specific.py").read_text(encoding="utf-8")
+  assert "CHRYSLER_MIN_STEER_REENABLE_COOLDOWN_S = 2.0" in cs_src and "MID_CURVE_DROP_STEER_DEG = 15.0" in cs_src
+  return "VDOT boot-race guard, V6 6.5% mountain steady 72mph, 2.0s EPS lockstep & OTA marker order all OK"
+
+
 SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("01 Driveway Auto-Arm + 1-Tap Arterial + EV Ramp", scenario_01_driveway_auto_arm_and_1tap),
   ("02 Local Zone Ladder (Option B Immediate + <25 Filter)", scenario_02_local_zone_ladder_option_b),
@@ -2403,6 +2441,7 @@ SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("30 Fresh-Eyes: Missed Exit Parallel Ramp (No 65->25 Drop)", scenario_30_tomtom_missed_exit_parallel_ramp_no_drop),
   ("31 Fresh-Eyes: Auto-Arm 30ms USB Lag + Runtime/OTA Guards", scenario_31_auto_arm_usb_latency_and_r12_runtime_guards),
   ("32 Fresh-Eyes R2: Exit Blinker, 0.35s Trim, 55->35, Debounce", scenario_32_fresh_eyes_r2_exit_blinker_quick_trim_and_55_ramp),
+  ("33 Level 2: VDOT Boot Race, V6 Hill Cruise, 2s EPS & OTA", scenario_33_level2_vdot_boot_race_v6_mountain_and_ota_markers),
 ]
 
 

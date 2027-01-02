@@ -244,6 +244,7 @@ class StatewideVDOTIndex:
     self._grid: dict[tuple[int, int], list[list[Any]]] = {}
     self._updated_at: int = 0
     self._loaded: bool = False
+    self._boot_load_done: bool = not auto_refresh
     self._refresh_started: bool = False
     self._next_refresh_retry_mono: float = 0.0
 
@@ -255,7 +256,10 @@ class StatewideVDOTIndex:
       self._load_from_disk()
 
   def _startup_load_and_refresh(self) -> None:
-    self._load_from_disk()
+    try:
+      self._load_from_disk()
+    finally:
+      self._boot_load_done = True
     self.ensure_fresh_async()
 
   @property
@@ -309,10 +313,13 @@ class StatewideVDOTIndex:
     return (now_wall - self._updated_at) > REFRESH_MAX_AGE_S
 
   def ensure_fresh_async(self) -> None:
-    now_m = time.monotonic()
-    if self._refresh_started or now_m < self._next_refresh_retry_mono or not self.is_stale():
+    if not self._boot_load_done:
       return
-    self._refresh_started = True
+    now_m = time.monotonic()
+    with self._lock:
+      if self._refresh_started or now_m < self._next_refresh_retry_mono or not self.is_stale():
+        return
+      self._refresh_started = True
     t = threading.Thread(target=self._refresh_worker, name="vdot_statewide_sync", daemon=True)
     t.start()
 
@@ -333,8 +340,9 @@ class StatewideVDOTIndex:
           backoff_s = min(1800.0, backoff_s * 2.5)
     finally:
       # Allow future ensure_fresh_async() calls to retry after offline boots once network returns
-      self._next_refresh_retry_mono = time.monotonic() + 300.0
-      self._refresh_started = False
+      with self._lock:
+        self._next_refresh_retry_mono = time.monotonic() + 300.0
+        self._refresh_started = False
 
   def lookup_mph(
     self,

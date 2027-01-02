@@ -338,16 +338,18 @@ def test_chrysler_min_steer_hysteresis(env):
   cp_wp_mod = types.SimpleNamespace(**{**cp_pacifica.__dict__, "minSteerSpeed": 0.0})
   cp_toyota = types.SimpleNamespace(**{**cp_pacifica.__dict__, "brand": "toyota"})
 
-  def cs(v, standstill=False, tmp_fault=False, perm_fault=False):
+  def cs(v, standstill=False, tmp_fault=False, perm_fault=False, steer_deg=0.0):
     return types.SimpleNamespace(
       vEgo=v,
       standstill=standstill,
       steerFaultTemporary=tmp_fault,
       steerFaultPermanent=perm_fault,
+      steeringAngleDeg=steer_deg,
       gearShifter=env.GearShifter.drive,
     )
 
-  h = mod.ChryslerMinSteerSpeedHysteresis(cp_pacifica)
+  t_now = [100.0]
+  h = mod.ChryslerMinSteerSpeedHysteresis(cp_pacifica, clock_fn=lambda: t_now[0])
   assert h.enabled and abs(h.drop_speed - 14.7) < 1e-6
   assert not mod.ChryslerMinSteerSpeedHysteresis(cp_wp_mod).enabled
   assert not mod.ChryslerMinSteerSpeedHysteresis(cp_toyota).enabled
@@ -359,22 +361,37 @@ def test_chrysler_min_steer_hysteresis(env):
   assert h.update(cs(16.0)) is False
   assert h.update(cs(14.75)) is False
   assert h.update(cs(14.65)) is True
-  # Must exceed 17.5 again to re-enable
+  # 2.0 s Chrysler EPS re-enable lockout: accelerating back > 17.5 within 2.0 s stays True (no ghost-green!)
+  t_now[0] += 1.0
+  assert h.update(cs(17.6)) is True
+  t_now[0] += 1.1
   assert h.update(cs(16.5)) is True
   assert h.update(cs(17.6)) is False
-  # Faults & standstill immediately reset hysteresis
+  # Faults & standstill immediately reset hysteresis + start 2.0 s cooldown
   assert h.update(cs(16.5, tmp_fault=True)) is True
   assert h.update(cs(16.5)) is True
+  t_now[0] += 2.1
   assert h.update(cs(17.6)) is False
   assert h.update(cs(16.5, standstill=True)) is True
 
-  # CarSpecificEventsSP suppresses belowSteerSpeed completely (no chime, no banner, no Screen Off wake)
+  # CarSpecificEventsSP stays silent on straight decelerations (0 noise/0 screen wake),
+  # and pulses belowSteerSpeed briefly (1.5 s) ONLY when lateral steering drops mid-curve (|steer| > 15 deg)
   csp = mod.CarSpecificEventsSP(cp_pacifica, types.SimpleNamespace())
+  csp.chrysler_steer_hysteresis._clock = lambda: t_now[0]
   ev = env.FakeEvents()
   for v_test in (18.0, 15.5, 14.5, 5.0):
     ev.add(env.EventName.belowSteerSpeed)
-    csp.update(cs(v_test), ev)
-    assert not ev.has(env.EventName.belowSteerSpeed), f"belowSteerSpeed leaked at v={v_test}"
+    csp.update(cs(v_test, steer_deg=2.0), ev)
+    assert not ev.has(env.EventName.belowSteerSpeed), f"belowSteerSpeed leaked on straight at v={v_test}"
+  # Mid-curve drop at 32 mph (|steer| = 22 deg): brief alert fires, then expires after 1.5 s
+  t_now[0] += 3.0
+  csp.update(cs(18.0, steer_deg=22.0), ev)
+  assert not ev.has(env.EventName.belowSteerSpeed)
+  csp.update(cs(14.5, steer_deg=22.0), ev)
+  assert ev.has(env.EventName.belowSteerSpeed), "Mid-curve lateral torque drop failed to emit brief cue!"
+  t_now[0] += 1.6
+  csp.update(cs(14.0, steer_deg=22.0), ev)
+  assert not ev.has(env.EventName.belowSteerSpeed), "Mid-curve alert did not expire after 1.5 s!"
 
   # Semantic guard: controlsd.py still calls is_below_min_steer_speed(CS)
   controlsd_src = (REPO_ROOT / "openpilot/selfdrive/controls/controlsd.py").read_text()
