@@ -74,9 +74,11 @@ def lookup_personal_sign_entry(
   heading_deg: float | None = None,
   *,
   road_name: str = "",
-  path: Path = PERSONAL_SIGN_MAP_PATH,
+  path: Path | None = None,
   max_dist_m: float = MAX_MATCH_DIST_M,
 ) -> dict | None:
+  if path is None:
+    path = PERSONAL_SIGN_MAP_PATH
   if not (math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
     return None
   rows = _load_personal_sign_map(path)
@@ -137,7 +139,7 @@ def lookup_personal_sign_mph(
   heading_deg: float | None = None,
   *,
   road_name: str = "",
-  path: Path = PERSONAL_SIGN_MAP_PATH,
+  path: Path | None = None,
   max_dist_m: float = MAX_MATCH_DIST_M,
 ) -> int | None:
   entry = lookup_personal_sign_entry(
@@ -209,7 +211,7 @@ def apply_vdot_speed_limit_override(
   v_ego_ms: float = 0.0,
   statewide_index=None,
   tomtom_client=None,
-  personal_map_path: Path = PERSONAL_SIGN_MAP_PATH,
+  personal_map_path: Path | None = None,
 ) -> float:
   """TomTom-first speed-limit resolver: Personal confirmed exceptions -> Live TomTom -> Statewide VDOT -> spot overrides -> OSM.
 

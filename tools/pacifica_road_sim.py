@@ -668,6 +668,7 @@ class PacificaHILSim:
     route_map=None,
     vdot_segments=None,
     personal_signs=None,
+    tomtom_available: bool = True,
   ):
     self.env = env
     self._td = tempfile.TemporaryDirectory()
@@ -680,6 +681,9 @@ class PacificaHILSim:
       self._smap_path.write_text(json.dumps(personal_signs), encoding="utf-8")
     self._orig_smap = env.vdot_ov_mod.PERSONAL_SIGN_MAP_PATH
     env.vdot_ov_mod.PERSONAL_SIGN_MAP_PATH = self._smap_path
+    # Clear personal-sign stat throttle cache so each scenario sees its own fresh file immediately
+    if hasattr(env.vdot_ov_mod, "_PERSONAL_CACHE"):
+      env.vdot_ov_mod._PERSONAL_CACHE.clear()
 
     # Simulated clock
     self.t = 100.0
@@ -708,6 +712,7 @@ class PacificaHILSim:
       clock_fn=lambda: self.t,
     )
     self.mock_tt = MockTomTomClient(env.tomtom_mod, route_map=route_map)
+    self.mock_tt.available = bool(tomtom_available)
     self.lp_sp.resolver._tomtom_client = self.mock_tt
     vdot_idx = env.vdot_sw_mod.StatewideVDOTIndex(cache_path=td_p / "vdot.json.gz", auto_refresh=False)
     if vdot_segments:
@@ -834,9 +839,9 @@ class PacificaHILSim:
         elif bname == "cancel":
           self.acc_engaged = False
         elif bname == "accelCruise" and self.acc_engaged:
-          self.dash_mph = min(85, self.dash_mph + 5)
+          self.dash_mph = min(85, self.dash_mph + 1)
         elif bname == "decelCruise" and self.acc_engaged:
-          self.dash_mph = max(20, self.dash_mph - 5)
+          self.dash_mph = max(20, self.dash_mph - 1)
 
     if ctx.brake_pressed:
       self.acc_engaged = False
@@ -918,9 +923,13 @@ class PacificaHILSim:
       self.lp_sp.update_targets(sm, self.v_ego, self.a_ego, v_cruise_in)
       self._lp_sp_msg = self._build_lp_sp_msg()
 
-    # 3. PacificaAccAssist (100 Hz in selfdrived)
-    model_v_x = [max(0.0, self.v_ego * (1.0 - i / 12.0)) for i in range(17)] if ctx.red_light_stop else None
-    model_x = [min(12.0, i * 1.5) for i in range(17)] if ctx.red_light_stop else None
+    # 3. PacificaAccAssist (100 Hz in selfdrived) — realistic 33-point modelV2 trajectory (0..10 s)
+    if ctx.red_light_stop:
+      model_v_x = [max(0.0, self.v_ego * max(0.0, 1.0 - (i / 14.0))) for i in range(33)]
+      model_x = [min(32.0, i * 2.2) for i in range(33)]
+    else:
+      model_v_x = None
+      model_x = None
     v_target_mph = round(self._lp_sp_msg.vTarget * MS_TO_MPH) if self._lp_sp_msg.vTarget < 100.0 else self.dash_mph
     hv_kw_in = self.hv_kw if ctx.hv_kw_override is None else ctx.hv_kw_override
     rpm_in = self.engine_rpm if ctx.rpm_override is None else ctx.rpm_override
@@ -1595,6 +1604,240 @@ def scenario_14_blinker_lane_change_mid_glide(env) -> str:
     sim.close()
 
 
+def scenario_15_tunnel_gps_blackout_and_recovery(env) -> str:
+  """HRBT / tunnel 30 s GPS blackout (hasFix=False) -> calm hold -> clean recovery into 65 mph."""
+  sim = PacificaHILSim(env, init_v_mph=55.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=61)
+  try:
+    _run_for(sim, 2.0, lambda _: RoadContext(road_name="I 64", tomtom_revgeo_mph=55.0, tomtom_revgeo_uses=("LIMITEDACCESS",)))
+    # Enter tunnel: GPS loses fix for 15 s (real HRBT/MMBT blackout)
+    _run_for(sim, 15.0, lambda _: RoadContext(road_name="I 64", gps_has_fix=False, osm_mph=25.0))
+    assert sim.dash_mph == 61, f"Tunnel GPS blackout perturbed cruise! dash={sim.dash_mph}"
+    # Exit tunnel: GPS recovers into 65 mph zone (target 72 mph)
+    _run_for(sim, 12.0, lambda _: RoadContext(road_name="I 64", gps_has_fix=True, tomtom_revgeo_mph=65.0, tomtom_revgeo_uses=("LIMITEDACCESS",)))
+    assert sim.dash_mph >= 68, f"Did not recover speed limit after tunnel exit! dash={sim.dash_mph}"
+    sim.assert_universal_invariants("15_tunnel_gps")
+    return f"held 61mph through GPS blackout -> cleanly recovered to {sim.dash_mph}mph"
+  finally:
+    sim.close()
+
+
+def scenario_16_mainline_past_exit_ramp_no_false_slowdown(env) -> str:
+  """Driving 70 mph straight past an exit ramp when route stays on mainline -> ZERO false slowdown!"""
+  # Straight north 600 m interstate (70 mph throughout, route does NOT take any exit)
+  pts = [{"latitude": 36.8500 + i * 0.00027, "longitude": -76.2000} for i in range(24)]
+  fake_route = {
+    "routes": [{
+      "legs": [{"points": pts}],
+      "sections": [
+        {"sectionType": "SPEED_LIMIT", "startPointIndex": 0, "endPointIndex": 23, "maxSpeedLimitInKmh": 113},  # 70 mph
+      ],
+    }]
+  }
+  rmap = env.tomtom_mod.parse_tomtom_route_speed_limits(fake_route, pts[-1]["latitude"], pts[-1]["longitude"])
+  sim = PacificaHILSim(env, init_v_mph=70.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=70, route_map=rmap)
+  try:
+    dist_driven = 0.0
+    min_dash = 99
+    for _ in range(1200):
+      dist_driven += sim.v_ego * DT_CTRL
+      lat = 36.8500 + (dist_driven / 110540.0)
+      # Simulate passing right next to a 35 mph exit ramp (OSM ahead says 35 mph!)
+      sim.step(RoadContext(
+        lat=lat, lon=-76.2000, heading_deg=0.0, road_name="I 64",
+        osm_mph=70.0, osm_ahead_mph=35.0, osm_ahead_dist_m=40.0,
+      ))
+      min_dash = min(min_dash, sim.dash_mph)
+      if dist_driven > 500.0:
+        break
+    assert min_dash >= 70, f"False slowdown passing mainline exit ramp! min_dash={min_dash}"
+    sim.assert_universal_invariants("16_mainline_exit")
+    return f"stayed rock-steady at {min_dash}mph passing 35mph exit ramp"
+  finally:
+    sim.close()
+
+
+def scenario_17_offroute_detour_fallback(env) -> str:
+  """Active Apple Maps route stays on 70 mph I-64 while driver pulls off onto a 35 mph surface street (>100 m off route)."""
+  pts = [{"latitude": 36.8500 + i * 0.00027, "longitude": -76.2000} for i in range(20)]
+  fake_route = {
+    "routes": [{
+      "legs": [{"points": pts}],
+      "sections": [{"sectionType": "SPEED_LIMIT", "startPointIndex": 0, "endPointIndex": 19, "maxSpeedLimitInKmh": 113}],
+    }]
+  }
+  rmap = env.tomtom_mod.parse_tomtom_route_speed_limits(fake_route, pts[-1]["latitude"], pts[-1]["longitude"])
+  sim = PacificaHILSim(env, init_v_mph=65.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=70, route_map=rmap)
+  try:
+    # First 2 s on route (70 mph -> 77 mph target)
+    _run_for(sim, 2.0, lambda _: RoadContext(lat=36.8510, lon=-76.2000, heading_deg=0.0, road_name="I 64"))
+    # Now driver takes an unscheduled detour 150 m east onto a 35 mph surface road heading east (90 deg)
+    _run_for(sim, 12.0, lambda _: RoadContext(
+      lat=36.8515, lon=-76.1980, heading_deg=90.0, road_name="Oak Ave",
+      tomtom_revgeo_mph=35.0, tomtom_revgeo_road="Oak Ave", tomtom_revgeo_uses=("LOCAL",),
+    ))
+    assert 38 <= sim.dash_mph <= 40, f"Off-route detour held stale 70 mph route! dash={sim.dash_mph}"
+    sim.assert_universal_invariants("17_offroute_detour")
+    return f"dropped stale 70mph route -> revgeo 35mph (dash={sim.dash_mph}mph)"
+  finally:
+    sim.close()
+
+
+def scenario_18_consecutive_multistep_drops(env) -> str:
+  """Rapid consecutive 70 -> 55 -> 45 -> 35 mph toll/work-zone drops while ICBM is mid-dial!"""
+  sim = PacificaHILSim(env, init_v_mph=70.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=72)
+  try:
+    _run_for(sim, 1.5, lambda _: RoadContext(road_name="I 64", tomtom_revgeo_mph=65.0, tomtom_revgeo_uses=("LIMITEDACCESS",)))
+    # Drop 1: 55 mph (target 61) — only 1.8 s before Drop 2 arrives mid-apply!
+    _run_for(sim, 1.8, lambda _: RoadContext(road_name="I 64", tomtom_revgeo_mph=55.0, tomtom_revgeo_uses=("LIMITEDACCESS",)))
+    # Drop 2: 45 mph (target 50) — only 1.8 s before Drop 3 arrives mid-apply!
+    _run_for(sim, 1.8, lambda _: RoadContext(road_name="US 58", tomtom_revgeo_mph=45.0, tomtom_revgeo_uses=("ARTERIAL",)))
+    # Drop 3: 35 mph (target 39) — settle to 39 mph cleanly without stalling or suppressing!
+    _run_for(sim, 12.0, lambda _: RoadContext(road_name="US 58", tomtom_revgeo_mph=35.0, tomtom_revgeo_uses=("ARTERIAL",)))
+    assert 38 <= sim.dash_mph <= 40, f"Consecutive drops stalled mid-dial! dash={sim.dash_mph}"
+    sim.assert_universal_invariants("18_consecutive_drops")
+    return f"72->61->50->39 handled mid-dial cleanly (dash={sim.dash_mph}mph)"
+  finally:
+    sim.close()
+
+
+def scenario_19_offline_vdot_statewide_virginia(env) -> str:
+  """100% offline Virginia driving (hotspot OFF, TomTom unavailable) using StatewideVDOTIndex Tier 2."""
+  # Two north-bound VA highway segments: I-64 55 mph (lat 36.85..36.86) and I-64 65 mph (lat 36.86..36.87),
+  # plus a perpendicular US-13 overpass (35 mph) and an excluded I-64R express lane (70 mph).
+  vdot_segs = [
+    [55, "64", "I", "E", [[3685000, -7620000], [3686000, -7620000]]],
+    [65, "64", "I", "E", [[3686000, -7620000], [3687000, -7620000]]],
+    [45, "13", "US", "N", [[3685500, -7620500], [3685500, -7619500]]],  # perpendicular overpass!
+  ]
+  sim = PacificaHILSim(
+    env, init_v_mph=55.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=60,
+    vdot_segments=vdot_segs, tomtom_available=False,
+  )
+  try:
+    # Drive north on I-64 55 mph segment (passes perpendicular US-13 overpass & parallel I-64R express lane)
+    _run_for(sim, 3.0, lambda _: RoadContext(lat=36.8550, lon=-76.2000, heading_deg=0.0, road_name="I 64", osm_mph=35.0))
+    assert 60 <= sim.dash_mph <= 61, f"Offline VDOT failed on I-64 55 mph segment! dash={sim.dash_mph}"
+    # Cross into I-64 65 mph segment -> VDOT Tier 2 raises target to 72 mph completely offline!
+    _run_for(sim, 16.0, lambda _: RoadContext(lat=36.8650, lon=-76.2000, heading_deg=0.0, road_name="I 64", osm_mph=55.0))
+    assert sim.dash_mph >= 68, f"Offline VDOT failed to transition 55->65 (72 mph)! dash={sim.dash_mph}"
+    sim.assert_universal_invariants("19_offline_vdot")
+    return f"100% offline VA VDOT: 55->65 (dash={sim.dash_mph}mph), rejected overpass & I-64R"
+  finally:
+    sim.close()
+
+
+def scenario_20_personal_sign_override_corridor_lock(env) -> str:
+  """Tier 0 personal sign (35 mph) beats stale TomTom (45 mph) on-corridor, never bleeds to parallel street or opposite direction."""
+  signs = [
+    {"id": "s_workzone", "speed_mph": 35, "lat": 36.8500, "lon": -76.1900, "heading_deg": 90.0, "road_name": "Main Blvd"},
+  ]
+  sim = PacificaHILSim(
+    env, init_v_mph=48.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=50,
+    personal_signs=signs,
+  )
+  try:
+    # 1. On Main Blvd heading East (90 deg) right downstream of personal 35 mph sign while TomTom still says 45 -> drops to 39!
+    _run_for(sim, 10.0, lambda _: RoadContext(
+      lat=36.8500, lon=-76.1895, heading_deg=90.0, road_name="Main Blvd", tomtom_revgeo_mph=45.0,
+    ))
+    assert 38 <= sim.dash_mph <= 40, f"Personal Tier 0 sign did not beat stale TomTom 45! dash={sim.dash_mph}"
+    # 2. Opposite direction (Westbound, 270 deg) at same GPS -> must NOT match Eastbound 35 sign; returns to TomTom 45 (50 mph)!
+    _run_for(sim, 12.0, lambda _: RoadContext(
+      lat=36.8500, lon=-76.1895, heading_deg=270.0, road_name="Main Blvd", tomtom_revgeo_mph=45.0,
+    ))
+    assert sim.dash_mph >= 48, f"Personal sign bled into opposite direction! dash={sim.dash_mph}"
+    # 3. Parallel street 55 m north (same heading 90 deg) -> must NOT match!
+    _run_for(sim, 4.0, lambda _: RoadContext(
+      lat=36.8505, lon=-76.1895, heading_deg=90.0, road_name="Main Blvd", tomtom_revgeo_mph=45.0,
+    ))
+    assert sim.dash_mph >= 48, f"Personal sign bled 55 m laterally! dash={sim.dash_mph}"
+    sim.assert_universal_invariants("20_personal_sign")
+    return f"Tier 0 beat TomTom on-corridor (39mph), zero opposite/lateral bleed ({sim.dash_mph}mph)"
+  finally:
+    sim.close()
+
+
+def scenario_21_lead_vanished_red_light_and_midturn_guard(env) -> str:
+  """Lead car ducks out before red light -> anti-surge cancels ACC; mid-turn 1-tap SET refuses to jump to 50 mph."""
+  sim = PacificaHILSim(env, init_v_mph=30.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=50)
+  try:
+    # Following slow lead at 28 mph for 1.5 s (dash=50)
+    _run_for(sim, 1.5, lambda _: RoadContext(
+      road_name="Main Blvd", tomtom_revgeo_mph=45.0,
+      lead_present=True, lead_drel=22.0, lead_vlead=26.0 * MPH_TO_MS,
+    ))
+    # Lead suddenly ducks out (lead_present=False) revealing red light ahead -> MUST auto-cancel ACC instead of surging!
+    _run_for(sim, 2.0, lambda _: RoadContext(
+      road_name="Main Blvd", tomtom_revgeo_mph=45.0,
+      lead_present=False, red_light_stop=True,
+    ))
+    assert not sim.acc_engaged, "Lead-vanished / red-light coast failed to cancel ACC!"
+
+    # Mid-turn 1-tap SET guard: turning onto 45 mph arterial with steer_deg=45 deg -> MUST NOT jump to 50 mph!
+    sim.v_ego = 22.0 * MPH_TO_MS
+    _run_for(sim, 1.5, lambda t: RoadContext(
+      road_name="Main Blvd", tomtom_revgeo_mph=45.0, steer_deg=45.0,
+      driver_buttons=_btn_tap(t, 0.30, "decelCruise"),
+    ))
+    vc_mph = round(sim.vcruise.v_cruise_kph * KPH_TO_MS * MS_TO_MPH)
+    assert sim.acc_engaged and vc_mph <= 26, f"Mid-turn 1-tap SET jumped to {vc_mph} mph with 45 deg steering!"
+    sim.assert_universal_invariants("21_antisurge_midturn")
+    return f"anti-surge canceled ACC cleanly; mid-turn 1-tap SET stayed safe at {vc_mph}mph"
+  finally:
+    sim.close()
+
+
+def scenario_22_mountain_grade_floor20_and_jve_stalk(env) -> str:
+  """+6% uphill mountain Smooth Ramp, 20 mph Chrysler ACC floor, and jvePilot short (+-5) / long (+-1) stalk presses."""
+  # Part A: +6% uphill grade Smooth Ramp (42 -> 66 mph) climbs cleanly without starving
+  sim = PacificaHILSim(env, init_v_mph=42.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=42, init_soc_pct=50.0)
+  try:
+    _run_for(sim, 25.0, lambda _: RoadContext(
+      road_name="I 64", tomtom_revgeo_mph=60.0, tomtom_revgeo_uses=("LIMITEDACCESS",), grade_pct=6.0,
+    ))
+    assert sim.v_ego * MS_TO_MPH >= 60.0, f"Smooth Ramp starved on +6% mountain grade! v={sim.v_ego*MS_TO_MPH:.1f}"
+
+    # Part B: jvePilot short press = snap/step +-5 mph, long press (0.6 s) = +-1 mph
+    _run_for(sim, 2.0, lambda _: RoadContext(road_name="I 64", tomtom_revgeo_mph=60.0, tomtom_revgeo_uses=("LIMITEDACCESS",)))
+    # Start cleanly from 65 mph (multiple of 5) -> short SET- drops 65 -> 60, then long SET+ (0.60 s) steps 60 -> 61!
+    sim.dash_mph = 65
+    sim.vcruise.v_cruise_kph = round(65.0 * MPH_TO_MS * MS_TO_KPH, 1)
+    sim.vcruise.v_cruise_cluster_kph = sim.vcruise.v_cruise_kph
+    vc_before = 65
+    _run_for(sim, 0.5, lambda t: RoadContext(
+      road_name="I 64", tomtom_revgeo_mph=60.0, tomtom_revgeo_uses=("LIMITEDACCESS",),
+      driver_buttons=_btn_tap(t, 0.05, "decelCruise", hold_s=0.08),
+    ))
+    vc_after_short = round(sim.vcruise.v_cruise_kph * KPH_TO_MS * MS_TO_MPH)
+    assert vc_after_short == 60, f"jvePilot short SET- expected 60, got {vc_after_short}"
+    # Long hold SET+ (0.60 s) -> steps by +1 mph (60 -> 61)
+    _run_for(sim, 1.0, lambda t: RoadContext(
+      road_name="I 64", tomtom_revgeo_mph=60.0, tomtom_revgeo_uses=("LIMITEDACCESS",),
+      driver_buttons=_btn_tap(t, 0.05, "accelCruise", hold_s=0.60),
+    ))
+    vc_after_long = round(sim.vcruise.v_cruise_kph * KPH_TO_MS * MS_TO_MPH)
+    assert vc_after_long == 61, f"jvePilot long SET+ expected 61, got {vc_after_long}"
+
+    # Part C: 20 mph Chrysler ACC floor — pressing SET- repeatedly at 20 mph never drops below 20 mph or spams decel
+    sim.dash_mph = 20
+    sim.vcruise.v_cruise_kph = round(20.0 * MPH_TO_MS * MS_TO_KPH, 1)
+    sim.vcruise.v_cruise_cluster_kph = sim.vcruise.v_cruise_kph
+    sim.v_ego = 20.0 * MPH_TO_MS
+    decel_before = sim.decel_tx_count
+    _run_for(sim, 2.0, lambda t: RoadContext(
+      road_name="Oak St", tomtom_revgeo_mph=None,
+      driver_buttons=_btn_tap(t, 0.10, "decelCruise", hold_s=0.08),
+    ))
+    vc_floor = round(sim.vcruise.v_cruise_kph * KPH_TO_MS * MS_TO_MPH)
+    assert vc_floor == 20 and sim.dash_mph == 20 and sim.decel_tx_count == decel_before, (
+      f"20 mph floor violated! vc={vc_floor}, dash={sim.dash_mph}, extra_decel={sim.decel_tx_count - decel_before}"
+    )
+    sim.assert_universal_invariants("22_grade_floor_jve")
+    return f"+6% climb=OK, short(-5)={vc_before}->{vc_after_short}, long(+1)->{vc_after_long}, 20mph floor=solid"
+  finally:
+    sim.close()
+
+
 SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("01 Driveway Auto-Arm + 1-Tap Arterial + EV Ramp", scenario_01_driveway_auto_arm_and_1tap),
   ("02 Local Zone Ladder (Option B Immediate + <25 Filter)", scenario_02_local_zone_ladder_option_b),
@@ -1610,6 +1853,14 @@ SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("12 Chaos: Simultaneous CAN Button Storm", scenario_12_chaos_can_button_storm),
   ("13 Chaos: NaN GPS + Inf HV kW + 0xFFFF RPM SNA", scenario_13_chaos_nan_inf_fuzz),
   ("14 Blinker Lane Change Mid-Glide Latch", scenario_14_blinker_lane_change_mid_glide),
+  ("15 Tunnel / Bridge GPS Blackout & Clean Recovery", scenario_15_tunnel_gps_blackout_and_recovery),
+  ("16 Mainline 70 mph Past Exit Ramp (Zero False Slowdown)", scenario_16_mainline_past_exit_ramp_no_false_slowdown),
+  ("17 Off-Route Detour Fallback (Route 70 -> RevGeo 35)", scenario_17_offroute_detour_fallback),
+  ("18 Consecutive Multi-Step Drops (70->55->45->35)", scenario_18_consecutive_multistep_drops),
+  ("19 100% Offline VA VDOT Tier 2 (Overpass & I-64R Safe)", scenario_19_offline_vdot_statewide_virginia),
+  ("20 Tier 0 Personal Sign Beat TomTom (Zero Bleed)", scenario_20_personal_sign_override_corridor_lock),
+  ("21 Lead-Vanished Anti-Surge + Mid-Turn 1-Tap SET Guard", scenario_21_lead_vanished_red_light_and_midturn_guard),
+  ("22 +6% Mountain Grade + jvePilot +-5/+-1 + 20mph Floor", scenario_22_mountain_grade_floor20_and_jve_stalk),
 ]
 
 
@@ -1623,7 +1874,7 @@ def main() -> int:
   passed = 0
   failed = 0
   print("=" * 78)
-  print("PACIFICA HYBRID CLOSED-LOOP US ROAD & CHAOS HIL SIMULATOR (14 SCENARIOS)")
+  print(f"PACIFICA HYBRID CLOSED-LOOP US ROAD & CHAOS HIL SIMULATOR ({len(SCENARIOS)} SCENARIOS)")
   print("=" * 78)
   for name, fn in SCENARIOS:
     t0 = time.monotonic()

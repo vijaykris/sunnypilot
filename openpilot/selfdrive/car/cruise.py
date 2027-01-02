@@ -231,7 +231,8 @@ class VCruiseHelper(VCruiseHelperSP):
     # On SET- (decelCruise), only jump up to vEgo when foot is actively pressing the gas pedal.
     v_ego_kph = CS.vEgo * CV.MS_TO_KPH
     jump_to_ego = (
-      v_ego_kph > pre_button_v_cruise_kph
+      not long_press
+      and v_ego_kph > pre_button_v_cruise_kph
       and (
         button_type in (ButtonType.accelCruise, ButtonType.setCruise)
         or (button_type == ButtonType.decelCruise and CS.gasPressed)
