@@ -117,15 +117,17 @@ def lookup_personal_sign_entry(
     if r_hdg is not None:
       try:
         r_hdg_f = float(r_hdg)
-        if heading_deg is not None and _angular_diff_deg(float(heading_deg), r_hdg_f) > 45.0:
+        if not math.isfinite(r_hdg_f):
+          continue
+        if heading_deg is not None and not (_angular_diff_deg(float(heading_deg), r_hdg_f) <= 45.0):
           continue
         h_rad = math.radians(r_hdg_f)
         along_m = dx * math.sin(h_rad) + dy * math.cos(h_rad)
         cross_m = abs(dx * math.cos(h_rad) - dy * math.sin(h_rad))
-        if not (-MAX_PERSONAL_BACK_M <= along_m <= max_dist_m) or cross_m > MAX_PERSONAL_CROSS_TRACK_M:
+        if not (-MAX_PERSONAL_BACK_M <= along_m <= max_dist_m) or not (cross_m <= MAX_PERSONAL_CROSS_TRACK_M):
           continue
       except Exception:
-        pass
+        continue
     dist = math.hypot(dx, dy)
     if dist < best_dist:
       best_dist = dist
@@ -220,11 +222,16 @@ def apply_vdot_speed_limit_override(
   """
   if not math.isfinite(osm_speed_limit_ms):
     osm_speed_limit_ms = 0.0
+  if not math.isfinite(v_ego_ms):
+    v_ego_ms = 0.0
+  if not math.isfinite(prev_verified_mph):
+    prev_verified_mph = 0.0
   if not (math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
     return osm_speed_limit_ms
   if osm_speed_limit_ms < 0.0 or (abs(lat) < 1.0 and abs(lon) < 1.0):
     return osm_speed_limit_ms
   osm_mph = osm_speed_limit_ms * CV.MS_TO_MPH
+  heading_valid = heading_deg is not None and math.isfinite(float(heading_deg))
 
   # Tier 0: Personal confirmed exceptions (/data/pacifica_sign_map.json, road-name + 22 m lateral corridor locked)
   personal_mph = lookup_personal_sign_mph(
@@ -240,11 +247,11 @@ def apply_vdot_speed_limit_override(
     return float(personal_mph) * CV.MPH_TO_MS
 
   # Tier 1: Live TomTom Reverse Geocode over hotspot (all named roads 25-80 mph, road-name + snap locked)
-  if tomtom_client is not None and heading_deg is not None and getattr(tomtom_client, "available", False):
+  if tomtom_client is not None and heading_valid and getattr(tomtom_client, "available", False):
     tt_kw = dict(
       lat=lat,
       lon=lon,
-      heading_deg=heading_deg,
+      heading_deg=float(heading_deg),
       road_name=road_name,
       osm_mph=osm_mph,
       blinker_on=blinker_on,
@@ -258,11 +265,14 @@ def apply_vdot_speed_limit_override(
       return float(tt_mph) * CV.MPH_TO_MS
 
   # Tier 2: Statewide Virginia VDOT spatial index (offline fallback, exit/overpass/express-lane safe)
-  if statewide_index is not None and heading_deg is not None and getattr(statewide_index, "loaded", False):
+  if statewide_index is not None and not getattr(statewide_index, "loaded", False):
+    if getattr(statewide_index, "_auto_refresh", False) and hasattr(statewide_index, "ensure_fresh_async"):
+      statewide_index.ensure_fresh_async()
+  if statewide_index is not None and heading_valid and getattr(statewide_index, "loaded", False):
     vdot_kw = dict(
       lat=lat,
       lon=lon,
-      heading_deg=heading_deg,
+      heading_deg=float(heading_deg),
       road_name=road_name,
       osm_mph=osm_mph,
       blinker_on=blinker_on,

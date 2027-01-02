@@ -718,10 +718,12 @@ def parse_tomtom_response(
   if unnamed_mode and tt_mph > 55:
     return None
 
-  # 3. Untagged highway fill safety lock: prevent slow cars on side roads getting 60+ mph
-  # (if we already had a verified >= 50 mph highway limit on this drive, stay locked in slow traffic jams!)
+  # 3. Untagged highway fill safety lock: prevent slow cars on side/frontage roads getting 60+ mph
+  # (stay locked in slow highway traffic jams >= 15 mph, releasing < 30 mph when signaling an exit)
   if untagged_mode and tt_mph >= MIN_HIGHWAY_FILL_MPH:
-    highway_locked_ego = (v_ego_ms * MS_TO_MPH) >= MIN_HIGHWAY_FILL_EGO_MPH or prev_verified_mph >= 50.0
+    v_ego_mph = v_ego_ms * MS_TO_MPH
+    prev_hwy_ok = prev_verified_mph >= 50.0 and v_ego_mph >= 15.0 and (not blinker_on or v_ego_mph >= 30.0)
+    highway_locked_ego = v_ego_mph >= MIN_HIGHWAY_FILL_EGO_MPH or prev_hwy_ok
     blinker_upward_block = blinker_on and (ref_mph <= 0.0 or tt_mph > ref_mph)
     if blinker_upward_block or not highway_locked_ego or "LIMITEDACCESS" not in road_uses:
       return None
@@ -743,7 +745,7 @@ def parse_tomtom_response(
   if "," in pos_str:
     try:
       slat, slon = (float(x) for x in pos_str.split(",", 1))
-      if _dist_m(query_lat, query_lon, slat, slon) > max_snap:
+      if not (math.isfinite(slat) and math.isfinite(slon) and _dist_m(query_lat, query_lon, slat, slon) <= max_snap):
         return None
     except Exception:
       if not is_tagged_highway:
@@ -1110,6 +1112,16 @@ class TomTomSpeedLimitClient:
     """Non-blocking lookup: route-corridor primary when NavDestination is active, reverseGeocode fallback otherwise."""
     if not self.api_key:
       return None
+    if not (
+      math.isfinite(lat)
+      and math.isfinite(lon)
+      and math.isfinite(heading_deg)
+      and math.isfinite(v_ego_ms)
+      and math.isfinite(osm_mph)
+    ):
+      return None
+    if not math.isfinite(prev_verified_mph):
+      prev_verified_mph = 0.0
     road_clean = (road_name or "").strip()
     if _has_excluded_token(road_clean):
       return None
@@ -1195,9 +1207,9 @@ class TomTomSpeedLimitClient:
     c_mono, c_lat, c_lon, c_hdg, c_road, raw_data = cached
     if (now - c_mono) > CACHE_MAX_AGE_S:
       return None
-    if _dist_m(c_lat, c_lon, lat, lon) > CACHE_MAX_DIST_M:
+    if not (_dist_m(c_lat, c_lon, lat, lon) <= CACHE_MAX_DIST_M):
       return None
-    if _heading_diff_deg(c_hdg, heading_deg) > CACHE_MAX_HEADING_DIFF_DEG:
+    if not (_heading_diff_deg(c_hdg, heading_deg) <= CACHE_MAX_HEADING_DIFF_DEG):
       return None
     if c_road != road_clean:
       if not (c_road and road_clean and (_core_road_tokens(c_road) & _core_road_tokens(road_clean))):

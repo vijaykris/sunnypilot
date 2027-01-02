@@ -61,7 +61,7 @@ _EXCLUDED_VDOT_TOKENS = (
   "EXPRESS", "HOV", "HOT", "RAMP", "LOOP", "CONN", "COLLECTOR", "FRONTAGE", "SPUR",
 )
 _EXCLUDED_OSM_ROAD_TOKENS = (
-  "RAMP", "EXIT", "EXPRESS", "HOV", "HOT", "TOLL",
+  "RAMP", "EXIT", "EXPRESS", "HOV", "HOT", "TOLL", "FRONTAGE",
 )
 _ROUTE_PARSE_RE = re.compile(r"\b(I|IS|US|VA|SR|SC|FR|RT)[\s\-]*0*(\d+)([NSEWR])?\b", re.IGNORECASE)
 _DIGITS_RE = re.compile(r"\d+")
@@ -239,6 +239,7 @@ class StatewideVDOTIndex:
 
   def __init__(self, cache_path: Path = DEFAULT_CACHE_PATH, auto_refresh: bool = True) -> None:
     self.cache_path = cache_path
+    self._auto_refresh = auto_refresh
     self._lock = threading.Lock()
     self._grid: dict[tuple[int, int], list[list[Any]]] = {}
     self._updated_at: int = 0
@@ -346,8 +347,20 @@ class StatewideVDOTIndex:
     OSM-free operation (osm_mph == 0) using route/street-name, speed/prev-limit, blinker,
     distance, and heading locks.
     """
+    if self._auto_refresh:
+      self.ensure_fresh_async()
     if not self._loaded:
       return None
+    if not (
+      math.isfinite(lat)
+      and math.isfinite(lon)
+      and math.isfinite(heading_deg)
+      and math.isfinite(v_ego_ms)
+      and math.isfinite(osm_mph)
+    ):
+      return None
+    if not math.isfinite(prev_verified_mph):
+      prev_verified_mph = 0.0
     if not (VA_LAT_MIN <= lat <= VA_LAT_MAX and VA_LON_MIN <= lon <= VA_LON_MAX):
       return None
 
@@ -358,6 +371,13 @@ class StatewideVDOTIndex:
       return None
     has_digits = bool(osm_nums)
     road_clean = (road_name or "").strip()
+    # Highway prev-limit carryover: stay locked in slow interstate traffic jams (>= 15 mph on I-*),
+    # or on non-interstate routes at >= 25 mph (releasing below 30 mph when signaling an exit/turn)
+    # so exiting a 65 mph interstate onto a 20 mph parallel frontage road drops the highway lock.
+    prev_hwy_ok = prev_verified_mph >= 45.0 and (
+      (has_digits and osm_cls == "I" and v_ego_mph >= 15.0)
+      or (v_ego_mph >= 25.0 and (not blinker_on or v_ego_mph >= 30.0))
+    )
 
     if untagged_mode:
       if not road_clean:
@@ -367,11 +387,11 @@ class StatewideVDOTIndex:
       #   lane changes once we already have a verified highway/arterial speed limit.
       if blinker_on and prev_verified_mph <= 0.0:
         return None
-      # - Require either highway ego speed (>= 45 mph), already-locked highway traffic jam
-      #   (prev_verified_mph >= 45 mph), or a named 45-55 mph arterial/numbered route at >= 25 mph.
+      # - Require either highway ego speed (>= 45 mph), already-locked highway traffic jam,
+      #   or a named 45-55 mph arterial/numbered route at >= 25 mph.
       if not has_digits and v_ego_mph < 30.0 and prev_verified_mph < 40.0:
         return None
-      if has_digits and v_ego_mph < MIN_UNTAGGED_EGO_MPH and prev_verified_mph < 45.0:
+      if has_digits and v_ego_mph < MIN_UNTAGGED_EGO_MPH and not prev_hwy_ok:
         # Allow 45 mph arterials (e.g. VA-165 / US-58) at >= 25 mph, but reject slow on-ramps (< 45 mph) for >= 50 mph highways
         if v_ego_mph < 25.0:
           return None
@@ -410,13 +430,16 @@ class StatewideVDOTIndex:
       if untagged_mode:
         if mph < MIN_UNTAGGED_FILL_MPH:
           continue
-        # Protect slow on-ramps / side streets on cold start (prev_verified_mph == 0):
-        # >= 50 mph highways require v_ego >= 45 mph (or already-locked highway prev_verified_mph >= 45);
-        # non-numbered arterials cap at 55 mph.
-        if mph >= 50 and v_ego_mph < MIN_UNTAGGED_EGO_MPH and prev_verified_mph < 45.0:
+        # Protect slow on-ramps / frontage / side streets:
+        # >= 50 mph highways require v_ego >= 45 mph (or active highway carryover prev_hwy_ok);
+        # non-numbered roads cap at 55 mph and require >= 40 mph ego before matching a numbered VDOT route.
+        if mph >= 50 and v_ego_mph < MIN_UNTAGGED_EGO_MPH and not prev_hwy_ok:
           continue
-        if not has_digits and mph > 55:
-          continue
+        if not has_digits:
+          if mph > 55:
+            continue
+          if rnum and v_ego_mph < 40.0:
+            continue
       if has_digits:
         if not rnum or rnum not in osm_nums:
           continue
@@ -424,9 +447,9 @@ class StatewideVDOTIndex:
           continue
 
       dist_m, seg_brg = _pt_to_polyline_dist_and_bearing(lat, lon, coords_e5)
-      if dist_m > max_dist:
+      if not (dist_m <= max_dist):
         continue
-      if _angle_diff_undirected(heading_deg, seg_brg) > max_hdg:
+      if not (_angle_diff_undirected(heading_deg, seg_brg) <= max_hdg):
         continue
       matches.append((dist_m, mph))
 

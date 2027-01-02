@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import math
 import sys
 import tempfile
@@ -2040,6 +2041,96 @@ def scenario_27_dest_change_short_exit_and_r10_guards(env) -> str:
   return "dest-change 2.5s debounce, 92.5% short-hop exit zone, dual cursors, updated/VDOT guards OK"
 
 
+def scenario_28_r11_nan_heading_frontage_and_vdot_retry(env) -> str:
+  """Round 11: NaN heading fails closed across all tiers, VDOT retry triggers from lookup, frontage/exit locks hold."""
+  tt = env.tomtom_mod
+  vdot = env.vdot_sw_mod
+  ov = env.vdot_ov_mod
+
+  # 1. NaN heading_deg fails closed across Personal Signs, Statewide VDOT, and TomTom
+  sign_path = Path(tempfile.gettempdir()) / "pacifica_sim_r11_signs.json"
+  sign_path.write_text(json.dumps([
+    {"lat": 36.8550, "lon": -76.2000, "speed_mph": 45, "heading_deg": 0.0, "road_name": "Main Blvd"},
+  ]), encoding="utf-8")
+  try:
+    assert ov.lookup_personal_sign_mph(36.8550, -76.2000, heading_deg=float("nan"), road_name="Main Blvd", path=sign_path) is None, (
+      "NaN heading bypassed personal sign heading lock!"
+    )
+    assert ov.lookup_personal_sign_mph(36.8550, -76.2000, heading_deg=0.0, road_name="Main Blvd", path=sign_path) == 45
+  finally:
+    sign_path.unlink(missing_ok=True)
+
+  idx = vdot.StatewideVDOTIndex(cache_path=Path("/tmp/nonexistent_r11_vdot.json.gz"), auto_refresh=False)
+  idx.load_segments([
+    [55, "58", "US", "E", [[3685000, -7620000], [3686000, -7620000]]],
+    [65, "64", "I", "E", [[3687000, -7620000], [3688000, -7620000]]],
+  ], updated_at=1_750_000_000)
+  assert idx.lookup_mph(
+    lat=36.8550, lon=-76.2000, heading_deg=float("nan"), road_name="US 58", osm_mph=0.0, v_ego_ms=50.0 * MPH_TO_MS,
+  ) is None, "NaN heading bypassed VDOT heading lock!"
+
+  cli = tt.TomTomSpeedLimitClient(enabled=False)
+  cli.api_key = "test_key_only"
+  assert cli.lookup_mph(
+    lat=36.8550, lon=-76.2000, heading_deg=float("nan"), road_name="I 64", osm_mph=0.0, v_ego_ms=60.0 * MPH_TO_MS,
+  ) is None, "NaN heading bypassed TomTom lookup!"
+  nan_pos_resp = {
+    "addresses": [{
+      "position": "nan,nan",
+      "roadUse": ["LIMITEDACCESS"],
+      "address": {"speedLimit": "65.00MPH", "routeNumbers": ["I 64"], "streetName": "I 64"},
+    }]
+  }
+  assert tt.parse_tomtom_response(
+    nan_pos_resp, query_lat=36.8550, query_lon=-76.2000, osm_road_name="I 64", osm_mph=0.0, v_ego_ms=60.0 * MPH_TO_MS,
+  ) is None, "NaN TomTom snap position bypassed max_snap!"
+
+  # 2. VDOT auto-refresh retries from lookup_mph() & apply_vdot_speed_limit_override() once cooldown expires
+  unloaded = vdot.StatewideVDOTIndex(cache_path=Path("/tmp/nonexistent_r11_retry.json.gz"), auto_refresh=False)
+  unloaded._auto_refresh = True
+  refresh_calls = 0
+  def _fake_ensure():
+    nonlocal refresh_calls
+    refresh_calls += 1
+  unloaded.ensure_fresh_async = _fake_ensure
+  unloaded.lookup_mph(lat=36.8550, lon=-76.2000, heading_deg=0.0, road_name="US 58", osm_mph=0.0, v_ego_ms=50.0 * MPH_TO_MS)
+  assert refresh_calls == 1, f"lookup_mph did not invoke ensure_fresh_async! calls={refresh_calls}"
+  ov.apply_vdot_speed_limit_override(
+    36.8550, -76.2000, "US 58", 0.0, heading_deg=0.0, v_ego_ms=50.0 * MPH_TO_MS, statewide_index=unloaded,
+  )
+  assert refresh_calls == 2, f"apply_vdot_speed_limit_override skipped refresh on unloaded VDOT! calls={refresh_calls}"
+
+  # 3. Non-numbered parallel road ("Service Dr", 30 mph) within 5 m of US-58 (55 mph) must NOT snap to 55 mph
+  assert idx.lookup_mph(
+    lat=36.8550, lon=-76.2000, heading_deg=0.0, road_name="Service Dr", osm_mph=0.0, v_ego_ms=30.0 * MPH_TO_MS,
+  ) is None, "30 mph parallel Service Dr snapped to 55 mph US-58!"
+  assert idx.lookup_mph(
+    lat=36.8550, lon=-76.2000, heading_deg=0.0, road_name="Frontage Rd", osm_mph=0.0, v_ego_ms=45.0 * MPH_TO_MS,
+  ) is None, "Frontage Rd snapped to parallel VDOT highway!"
+  # Named real arterial at >= 42 mph still matches US-58 (55 mph)
+  assert idx.lookup_mph(
+    lat=36.8550, lon=-76.2000, heading_deg=0.0, road_name="Main Blvd", osm_mph=0.0, v_ego_ms=45.0 * MPH_TO_MS,
+  ) == 55.0
+
+  # 4. Stale prev_verified_mph=65 after exiting onto a slow frontage/exit road drops highway fill lock
+  hwy_resp = {
+    "addresses": [{
+      "position": "36.8750,-76.2000",
+      "roadUse": ["LIMITEDACCESS"],
+      "address": {"speedLimit": "65.00MPH", "routeNumbers": ["I 64"], "streetName": "I 64"},
+    }]
+  }
+  assert tt.parse_tomtom_response(
+    hwy_resp, query_lat=36.8750, query_lon=-76.2000, osm_road_name="I 64",
+    osm_mph=0.0, blinker_on=True, v_ego_ms=20.0 * MPH_TO_MS, prev_verified_mph=65.0,
+  ) is None, "TomTom prev_verified_mph kept 65 mph lock at 20 mph with exit blinker!"
+  assert idx.lookup_mph(
+    lat=36.8550, lon=-76.2000, heading_deg=0.0, road_name="US 58",
+    osm_mph=0.0, blinker_on=False, v_ego_ms=20.0 * MPH_TO_MS, prev_verified_mph=65.0,
+  ) is None, "VDOT prev_verified_mph kept 55 mph lock at 20 mph on non-interstate!"
+  return "NaN heading fail-closed (all 3 tiers), VDOT retry hook, frontage road & slow-exit locks OK"
+
+
 SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("01 Driveway Auto-Arm + 1-Tap Arterial + EV Ramp", scenario_01_driveway_auto_arm_and_1tap),
   ("02 Local Zone Ladder (Option B Immediate + <25 Filter)", scenario_02_local_zone_ladder_option_b),
@@ -2068,6 +2159,7 @@ SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("25 Unmapped Connector Pre-Rise + ts=0 + Selfdrive Guards", scenario_25_unmapped_connector_prerise_and_r9_guards),
   ("26 Zero-OSM VDOT 45 + Traffic Jam + Wide I-64 + Blinker", scenario_26_zero_osm_vdot45_wide_interstate_and_lane_change),
   ("27 Dest Change 2.5s + Short Exit + Dual Cursors + Guards", scenario_27_dest_change_short_exit_and_r10_guards),
+  ("28 Round 11: NaN Heading + Frontage + Exit + VDOT Retry", scenario_28_r11_nan_heading_frontage_and_vdot_retry),
 ]
 
 
