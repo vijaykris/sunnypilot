@@ -99,8 +99,25 @@ class VCruiseHelper(VCruiseHelperSP):
               and self._last_non_pcm_road_limit_mph is not None
               and abs(cur_road_lim_mph - self._last_non_pcm_road_limit_mph) >= 5
             )
+            # Safety guard on unmapped side streets (left a mapped highway -> no live speed limit):
+            # never let RES snap back to a stale highway set speed (> 45 mph) when driving slowly (< 30 mph).
+            stale_highway_on_side_street = (
+              self.sla_assist_mode
+              and sl_engage_kph is None
+              and self._last_non_pcm_road_limit_mph is not None
+              and self._last_non_pcm_v_cruise_kph is not None
+              and (self._last_non_pcm_v_cruise_kph * CV.KPH_TO_MS * CV.MS_TO_MPH) > 45.0
+              and (CS.vEgo * CV.MS_TO_MPH) < 30.0
+            )
             if sl_engage_kph is not None and (self._last_non_pcm_v_cruise_kph is None or new_road):
               self.v_cruise_kph = sl_engage_kph
+            elif stale_highway_on_side_street:
+              self._last_non_pcm_v_cruise_kph = None
+              if step_5_engage:
+                self.v_cruise_kph = self._snap_mph_up_5(CS.vEgo * CV.MS_TO_KPH)
+              else:
+                min_kph = self._min_v_cruise_kph(is_metric)
+                self.v_cruise_kph = float(np.clip(round(CS.vEgo * CV.MS_TO_KPH, 1), min_kph, V_CRUISE_MAX))
             elif self._last_non_pcm_v_cruise_kph is not None:
               self.v_cruise_kph = self._last_non_pcm_v_cruise_kph
           elif self._last_engage_button in (ButtonType.setCruise, ButtonType.accelCruise, ButtonType.decelCruise):

@@ -589,6 +589,7 @@ class RoadContext:
   rpm_override: float | None = None
   soc_override: float | None = None
   manual_acc_off_at: bool = False
+  manual_acc_main_pressed: bool = False
 
 
 class MockTomTomClient:
@@ -1008,6 +1009,7 @@ class PacificaHILSim:
       lkas_heartbit=0,
       acc_distance_bars=self.bars,
       manual_distance_pressed=False,
+      manual_acc_main_pressed=bool(ctx.manual_acc_main_pressed),
     )
 
     # 6. Chrysler CarController (100 Hz in card)
@@ -1838,6 +1840,106 @@ def scenario_22_mountain_grade_floor20_and_jve_stalk(env) -> str:
     sim.close()
 
 
+def scenario_23_res_stale_highway_on_unmapped_side_street(env) -> str:
+  """Exiting 70 mph interstate onto unmapped 22 mph side street and tapping RES must NOT snap to 70 mph!"""
+  sim = PacificaHILSim(env, init_v_mph=70.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=70)
+  try:
+    _run_for(sim, 2.0, lambda _: RoadContext(road_name="I 64", tomtom_revgeo_mph=65.0, tomtom_revgeo_uses=("LIMITEDACCESS",)))
+    # Brake & disengage while keeping ACC Main ON (just like Auto-Arm does!)
+    _run_for(sim, 1.0, lambda _: RoadContext(road_name="Oak St", brake_pressed=True, tomtom_revgeo_mph=None))
+    # Now coasting at 22 mph on an unmapped neighborhood street (no TomTom/VDOT/Personal limit) -> tap RES!
+    sim.v_ego = 22.0 * MPH_TO_MS
+    _run_for(sim, 1.5, lambda t: RoadContext(
+      road_name="Oak St", tomtom_revgeo_mph=None,
+      driver_buttons=_btn_tap(t, 0.30, "resumeCruise"),
+    ))
+    vc_mph = round(sim.vcruise.v_cruise_kph * KPH_TO_MS * MS_TO_MPH)
+    assert sim.acc_engaged and vc_mph <= 26, f"RES snapped to stale highway speed {vc_mph} mph on 22 mph side street!"
+    sim.assert_universal_invariants("23_res_side_street")
+    return f"RES on unmapped 22mph street clamped safely to {vc_mph}mph (never snapped to 70mph)"
+  finally:
+    sim.close()
+
+
+def scenario_24_manual_acc_on_race_and_post_apply_zone(env) -> str:
+  """Concurrent manual ACC_OnOff press blocks Auto-Arm; post-apply settle never self-suppresses a new zone."""
+  # Part A: Driver presses ACC_OnOff at t=1.9 s (before DAS_3 updates available=True) -> Auto-Arm must NOT fire!
+  sim = PacificaHILSim(env, init_v_mph=10.0, init_acc_main=False, init_acc_engaged=False, init_dash_mph=0)
+  try:
+    _run_for(sim, 3.0, lambda t: RoadContext(
+      gear="drive", manual_acc_main_pressed=(1.85 <= t <= 1.95),
+    ))
+    assert sim.acc_on_tx_count == 0 and sim.cc._acc_auto_arm_done is True, (
+      f"Auto-Arm collided with manual ACC_OnOff! tx={sim.acc_on_tx_count}"
+    )
+    sim.assert_universal_invariants("24a_manual_acc_on")
+  finally:
+    sim.close()
+
+  # Part B: Immediate-mode SLA exits applying -> internal 1 mph v_cruise settle right as new zone arrives must NOT self-suppress!
+  sim2 = PacificaHILSim(env, init_v_mph=45.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=45)
+  try:
+    cd = sim2.lp_sp.sla_countdown
+    # Complete apply 45 -> 50
+    _run_for(sim2, 6.0, lambda _: RoadContext(road_name="Main Blvd", tomtom_revgeo_mph=45.0))
+    assert cd.state == "idle"
+    # Simulate internal 1 mph v_cruise settle 0.2 s after exit while brand-new 55 mph zone (61 target) arrives
+    cd._last_apply_exit_t = sim2.t - 0.2
+    cd.prev_cluster_mph = 49
+    out = cd.update(
+      enabled=True, long_enabled=True, long_override=False,
+      v_cruise_cluster_mph=50, physical_cluster_mph=50, raw_limit_mph=55.0, target_mph=61,
+    )
+    assert cd.suppressed_target_mph != 61, "Post-apply settle falsely self-suppressed new 61 mph zone!"
+    sim2.assert_universal_invariants("24b_post_apply_grace")
+    return "manual ACC_OnOff yielded (0 TX); post-apply settle did not self-suppress 61mph"
+  finally:
+    sim2.close()
+
+
+def scenario_25_unmapped_connector_prerise_and_r9_guards(env) -> str:
+  """Unmapped connector (speed_limit=0) pre-triggers upcoming TomTom route rise; ts=0 GPS rejected; selfdrived guards."""
+  # Route starts with unmapped section (no speed limit section covering pts 0..3), then 55 mph from pt 3..9
+  pts = [{"latitude": 36.8500 + i * 0.00040, "longitude": -76.2000} for i in range(10)]
+  fake_route = {
+    "routes": [{
+      "legs": [{"points": pts}],
+      "sections": [
+        {"sectionType": "SPEED_LIMIT", "startPointIndex": 3, "endPointIndex": 9, "maxSpeedLimitInKmh": 89},  # 55 mph
+      ],
+    }]
+  }
+  rmap = env.tomtom_mod.parse_tomtom_route_speed_limits(fake_route, pts[-1]["latitude"], pts[-1]["longitude"])
+  assert rmap is not None
+  sim = PacificaHILSim(env, init_v_mph=35.0, init_acc_main=True, init_acc_engaged=True, init_dash_mph=35, route_map=rmap)
+  try:
+    # Uninitialized unixTimestampMillis=0 with no recv_time MUST be treated as stale (inf), never fresh!
+    age0 = sim.lp_sp.resolver._gps_fix_age_s({}, types.SimpleNamespace(unixTimestampMillis=0))
+    assert math.isinf(age0), f"Expected inf gps age for ts=0, got {age0}"
+
+    # Drive north along unmapped connector (pt 1 -> pt 3) approaching the 55 mph highway segment
+    dist_driven = 45.0
+    prerise_seen = False
+    for _ in range(300):
+      dist_driven += sim.v_ego * DT_CTRL
+      lat = 36.8500 + (dist_driven / 110540.0)
+      sim.step(RoadContext(lat=lat, lon=-76.2000, heading_deg=0.0, road_name="Connector"))
+      if sim.lp_sp.resolver.speed_limit * MS_TO_MPH >= 54.0 and dist_driven < 130.0:
+        prerise_seen = True
+      if dist_driven > 180.0:
+        break
+    assert prerise_seen, "Unmapped connector (speed_limit=0) failed to pre-trigger upcoming 55 mph TomTom rise!"
+
+    # Verify selfdrived Round 9 guards (smooth stopped-guard decay + force_hud_write when hv_kw is None)
+    sd_src = (REPO_ROOT / "openpilot/selfdrive/selfdrived/selfdrived.py").read_text(encoding="utf-8")
+    assert "self.stopped_guard_frames = max(0, self.stopped_guard_frames - 2)" in sd_src
+    assert "if force_hud_write or (hv_kw is not None and (now_t - self._hybrid_hud_write_t) >= 0.2):" in sd_src
+    sim.assert_universal_invariants("25_connector_prerise")
+    return "unmapped connector pre-triggered 55mph; ts=0 rejected; selfdrived guards verified"
+  finally:
+    sim.close()
+
+
 SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("01 Driveway Auto-Arm + 1-Tap Arterial + EV Ramp", scenario_01_driveway_auto_arm_and_1tap),
   ("02 Local Zone Ladder (Option B Immediate + <25 Filter)", scenario_02_local_zone_ladder_option_b),
@@ -1861,6 +1963,9 @@ SCENARIOS: list[tuple[str, Callable[[Any], str]]] = [
   ("20 Tier 0 Personal Sign Beat TomTom (Zero Bleed)", scenario_20_personal_sign_override_corridor_lock),
   ("21 Lead-Vanished Anti-Surge + Mid-Turn 1-Tap SET Guard", scenario_21_lead_vanished_red_light_and_midturn_guard),
   ("22 +6% Mountain Grade + jvePilot +-5/+-1 + 20mph Floor", scenario_22_mountain_grade_floor20_and_jve_stalk),
+  ("23 RES Stale Highway Guard on Unmapped 22 mph Street", scenario_23_res_stale_highway_on_unmapped_side_street),
+  ("24 Manual ACC_OnOff Yield + Post-Apply Zone Grace", scenario_24_manual_acc_on_race_and_post_apply_zone),
+  ("25 Unmapped Connector Pre-Rise + ts=0 + Selfdrive Guards", scenario_25_unmapped_connector_prerise_and_r9_guards),
 ]
 
 

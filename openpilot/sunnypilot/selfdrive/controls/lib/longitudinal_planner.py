@@ -96,6 +96,8 @@ class LongitudinalPlannerSP:
         recv_t = float(recv_times.get(gps_svc, 0.0)) if isinstance(recv_times, dict) else 0.0
         if recv_t > 0.0:
           gps_age = max(0.0, time.monotonic() - recv_t)
+        elif gps_data.unixTimestampMillis <= 0.0:
+          gps_age = float("inf")
         elif gps_data.unixTimestampMillis > 1e11:
           gps_age = abs(time.time() - gps_data.unixTimestampMillis * 1e-3)
         else:
@@ -136,7 +138,12 @@ class LongitudinalPlannerSP:
       )
       raw_lim_mph = (self.resolver.speed_limit * CV.MS_TO_MPH) if self.resolver.speed_limit_valid else 0.0
       target_lim_mph = round(self.resolver.speed_limit_final_last * CV.MS_TO_MPH) if has_speed_limit else 0
-      curve_active = bool(self._route_curve_active or self.scc.vision.is_active or self.scc.map.is_active)
+      curve_active = bool(
+        self._route_curve_active
+        or self.scc.vision.is_active
+        or self.scc.map.is_active
+        or abs(float(getattr(CS, "steeringAngleDeg", 0.0))) > 35.0
+      )
       phys_speed_ms = float(getattr(CS.cruiseState, "speedCluster", 0.0) or getattr(CS.cruiseState, "speed", 0.0) or 0.0)
       phys_cluster_mph = round(phys_speed_ms * CV.MS_TO_MPH) if phys_speed_ms > 0.0 else round(v_cruise_cluster * CV.MS_TO_MPH)
       cd = self.sla_countdown.update(

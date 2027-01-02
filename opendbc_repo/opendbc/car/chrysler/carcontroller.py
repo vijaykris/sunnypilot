@@ -50,6 +50,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self._acc_arm_pulse_frames = 0
     self._acc_arm_cooldown_frames = 0
     self._acc_arm_btn_frame = 0
+    self._acc_arm_last_tx_frame = -100
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, CC, CC_SP, CS)
@@ -175,7 +176,13 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     # active (or non-adaptive cruise is active, or max attempts reached), stop permanently for this
     # ignition cycle so we never fight the driver turning ACC Main off manually.
     if not self._acc_auto_arm_done:
-      if CS.out.cruiseState.available or CS.out.cruiseState.enabled or CS.out.cruiseState.nonAdaptive:
+      # Detect manual driver ACC_OnOff / Cruise_OnOff press (ignoring bus-0 echo of our own TX pulse)
+      manual_main_btn = (
+        bool(getattr(CS, "manual_acc_main_pressed", False))
+        and self._acc_arm_pulse_frames == 0
+        and (self.frame - self._acc_arm_last_tx_frame) > 15
+      )
+      if CS.out.cruiseState.available or CS.out.cruiseState.enabled or CS.out.cruiseState.nonAdaptive or manual_main_btn:
         self._acc_auto_arm_done = True
         self._acc_arm_pulse_frames = 0
       elif CS.out.accFaulted or CS.out.gearShifter != structs.CarState.GearShifter.drive:
@@ -197,6 +204,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
             self._acc_arm_btn_frame += 1
             if btn_offset is not None:
               btn_sent_this_frame = True
+              self._acc_arm_last_tx_frame = self.frame
               can_sends.append(chryslercan.create_cruise_buttons(
                 self.packer, CS.cruise_btns, CS.button_counter + btn_offset, 0,
                 acc_on=True,

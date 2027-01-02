@@ -30,6 +30,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.distance_button = 0
     self.distance_inc_button = 0
     self.manual_distance_pressed = False
+    self.manual_acc_main_pressed = False
     self.acc_distance_bars: int | None = None
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
@@ -50,6 +51,15 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     except KeyError:
       self.distance_inc_button = 0
     self.manual_distance_pressed = bool(self.distance_button or self.distance_inc_button)
+    try:
+      acc_on_btn = cp.vl[self.cruise_btns]["ACC_OnOff"]
+    except KeyError:
+      acc_on_btn = 0
+    try:
+      cruise_on_btn = cp.vl[self.cruise_btns]["Cruise_OnOff"]
+    except KeyError:
+      cruise_on_btn = 0
+    self.manual_acc_main_pressed = bool(acc_on_btn or cruise_on_btn)
 
     # lock info
     ret.doorOpen = any([cp.vl["BCM_1"]["DOOR_OPEN_FL"],

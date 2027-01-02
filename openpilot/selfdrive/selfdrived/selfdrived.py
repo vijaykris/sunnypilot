@@ -583,7 +583,8 @@ class SelfdriveD:
           self.events.add(EventName.buttonCancel)
           self.stopped_guard_frames = 0
       else:
-        self.stopped_guard_frames = 0
+        # Decay smoothly instead of hard-resetting so a 1-frame 20 Hz vision jitter doesn't add +0.40 s latency
+        self.stopped_guard_frames = max(0, self.stopped_guard_frames - 2)
     else:
       self.stopped_guard_frames = 0
 
@@ -694,12 +695,12 @@ class SelfdriveD:
       elif now_t >= self._assist_reason_latch_until:
         self._assist_reason_latch = ""
       hud_reason = cur_reason or self._assist_reason_latch
-      if hv_kw is not None and (force_hud_write or (now_t - self._hybrid_hud_write_t) >= 0.2):
+      if force_hud_write or (hv_kw is not None and (now_t - self._hybrid_hud_write_t) >= 0.2):
         self._hybrid_hud_write_t = now_t
         try:
           payload = {
             "t": round(now_t, 2),
-            "kw": round(self._can_hv_kw, 1),
+            "kw": round(self._can_hv_kw, 1) if hv_kw is not None else None,
             "soc": self._can_ev_soc_pct,
             "rpm": self._can_engine_rpm,
             "pad": bool(self._can_hyd_brake > 0 and (now_t - self._can_hyd_ts) <= 0.6),

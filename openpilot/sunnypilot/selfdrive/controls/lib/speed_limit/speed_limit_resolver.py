@@ -141,6 +141,8 @@ class SpeedLimitResolver:
       if recv_t > 0.0:
         return max(0.0, time.monotonic() - recv_t)
     ts_ms = float(getattr(gps_data, "unixTimestampMillis", 0.0))
+    if ts_ms <= 0.0:
+      return float("inf")
     if ts_ms > 1e11:
       return abs(time.time() - ts_ms * 1e-3)
     return max(0.0, time.monotonic() - ts_ms * 1e-3)
@@ -181,7 +183,7 @@ class SpeedLimitResolver:
     )
     route_ahead_ms = 0.
     route_ahead_dist = 0.
-    if speed_limit > 0. and self._tomtom_client is not None and hasattr(self._tomtom_client, "lookup_ahead_drop_mph"):
+    if self._tomtom_client is not None and hasattr(self._tomtom_client, "lookup_ahead_drop_mph"):
       # Keep an already-latched predictive glide active if driver signals a lane change mid-glide
       glide_latched = self._route_glide_latched_limit > 0.
       drop = self._tomtom_client.lookup_ahead_drop_mph(
@@ -226,8 +228,8 @@ class SpeedLimitResolver:
     self.limit_solutions[SpeedLimitSource.map] = speed_limit
     self.distance_solutions[SpeedLimitSource.map] = 0.
 
-    # Predictive speed-limit pre-trigger along active TomTom route (~3.5 s before sign so 3-2-1 finishes AT the sign!)
-    if route_ahead_limit > 0. and speed_limit > 0. and route_ahead_limit < speed_limit:
+    # Predictive speed-limit pre-trigger along active TomTom route (~3.5 s before sign)
+    if route_ahead_limit > 0. and (speed_limit == 0. or route_ahead_limit < speed_limit):
       already_latched = (
         self._route_glide_latched_limit > 0.
         and abs(self._route_glide_latched_limit - route_ahead_limit) < 0.25
@@ -249,8 +251,8 @@ class SpeedLimitResolver:
           self.limit_solutions[SpeedLimitSource.map] = route_ahead_limit
           self.distance_solutions[SpeedLimitSource.map] = route_ahead_distance
           return
-    elif route_ahead_limit > speed_limit and speed_limit > 0. and self.v_ego >= 5.0:
-      # Start 3-2-1 countdown ~3.5 s before entering a higher-speed road (e.g. expressway merge)
+    if route_ahead_limit > speed_limit and route_ahead_limit > 0. and self.v_ego >= 5.0:
+      # Pre-trigger ~3.5 s before entering a higher-speed road (works even from an unmapped connector!)
       pre_rise_dist = min(180.0, max(35.0, self.v_ego * 3.5))
       if route_ahead_distance <= pre_rise_dist:
         self._route_glide_latched_limit = 0.

@@ -109,6 +109,8 @@ class HighwaySpeedCountdown:
 
     self.prev_cluster_mph: int | None = None
     self.last_manual_change_t: float = -999.0
+    self._last_apply_exit_t: float = -999.0
+    self._engage_t: float = -999.0
     self.prev_long_enabled: bool = False
     self._cancel_btn_mask: int = int(_CANCEL_BUTTON_BITS)
     self._release_toggle_prev: int = 0
@@ -224,6 +226,8 @@ class HighwaySpeedCountdown:
     self.cand_since_t = 0.0
     self.prev_cluster_mph = None
     self.last_manual_change_t = -999.0
+    self._last_apply_exit_t = -999.0
+    self._engage_t = -999.0
     self._pending_cancel_btn = False
     self._clear_shm()
 
@@ -252,9 +256,15 @@ class HighwaySpeedCountdown:
       self.prev_long_enabled = False
       return CountdownOutput(state="idle", target_v_ms=None, suppress_sla=False)
 
+    if not self.prev_long_enabled:
+      self._engage_t = now
     self.prev_long_enabled = True
     cluster_changed = self.prev_cluster_mph is not None and v_cruise_cluster_mph != self.prev_cluster_mph
-    if cluster_changed and self.state != "applying":
+    post_apply_or_engage_grace = (
+      (now - self._last_apply_exit_t) < 1.0
+      or (now - self._engage_t) < 1.0
+    )
+    if cluster_changed and self.state != "applying" and not post_apply_or_engage_grace:
       self.last_manual_change_t = now
     self.prev_cluster_mph = int(v_cruise_cluster_mph)
 
@@ -266,9 +276,12 @@ class HighwaySpeedCountdown:
 
     is_highway = raw_limit_mph >= HIGHWAY_MIN_LIMIT_MPH and target_mph > 0
 
-    # In immediate mode (countdown_duration_s == 0), a manual speed edit in idle suppresses
+    # In immediate mode (countdown_duration_s == 0), a genuine manual speed edit in idle suppresses
     # re-applying the SAME speed zone indefinitely so we never fight the driver's manual trim.
-    if self.countdown_duration_s <= 0.0 and self.state == "idle" and is_highway and (cluster_changed or btn_canceled):
+    # Ignore cluster_changed during the 1.0 s grace window after engaging or exiting applying so
+    # internal VCruiseHelper syncs never self-suppress a newly arriving speed zone.
+    manual_trim_in_idle = bool(btn_canceled or (cluster_changed and not post_apply_or_engage_grace))
+    if self.countdown_duration_s <= 0.0 and self.state == "idle" and is_highway and manual_trim_in_idle:
       self.suppressed_target_mph = int(target_mph)
       if btn_canceled:
         self.last_manual_change_t = now
@@ -370,6 +383,7 @@ class HighwaySpeedCountdown:
           # Suppress same target without adding to cancel_timestamps (no double-countdown loop)
           self.suppressed_target_mph = int(self.applying_target_mph)
         self.state = "idle"
+        self._last_apply_exit_t = now
         self._clear_shm()
         return CountdownOutput(state="idle", target_v_ms=None, suppress_sla=bool(is_highway and not (reached or upward_handoff)))
       sync_sla = (not self._vcruise_synced) and ((now - self.applying_start_t) <= SYNC_SLA_MAX_S)
